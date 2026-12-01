@@ -404,6 +404,11 @@ void makeRole(WaylandWindow* window) {
     if (app->headless || window->frame != nullptr || window->popup != nullptr)
         return;
     window->configured = false;
+    // A surface takes a role only while it has no buffer: xdg_wm_base answers a buffer with invalid_surface_state, and
+    // the compositor drops the connection. The role's drop detached the buffer, but a program that hides its window
+    // from inside a frame still presents that frame afterwards, which attaches one again.
+    wl_surface_attach(window->surface, nullptr, 0, 0);
+    wl_surface_commit(window->surface);
     if (window->role == PrAppWindowRole_Popup) {
         xdg_surface* parent = window->parent != nullptr ? xdgSurfaceOf(window->parent) : nullptr;
         if (parent == nullptr)
