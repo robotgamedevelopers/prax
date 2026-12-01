@@ -13,3 +13,9 @@ if (PR_SURFACE_COMPOSITOR_SERVICES)
     target_link_libraries(pr_surface PUBLIC "-framework CompositorServices" "-framework ARKit" "-framework QuartzCore"
                                      "-framework Metal")
 endif()
+
+if (PR_DEVELOP)
+    pr_module_tests(surface
+        tests/test_surface.cpp
+    )
+endif()

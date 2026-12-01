@@ -26,7 +26,7 @@ bool prSurfaceSessionBackendIsBuilt(PrSurfaceSessionBackend backend) {
 PrStatus prSurfaceSessionCreate(PrSurfaceSessionBackend backend, const PrSurfaceSessionDesc* desc,
         PrSurfaceSession* PR_NULLABLE* PR_NONNULL out) {
     *out = nullptr;
-    PR_ASSERT(desc->near > 0 && desc->far > desc->near);
+    PR_ASSERT(desc->nearDistance > 0 && desc->farDistance > desc->nearDistance);
     switch (backend) {
         case PrSurfaceSessionBackend_Default:
         case PrSurfaceSessionBackend_CompositorServices:
