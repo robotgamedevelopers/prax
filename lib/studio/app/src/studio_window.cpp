@@ -67,6 +67,13 @@ PrStatus openTarget(StudioAppState* app, StudioWindowTarget* target, PrAppWindow
     target->intent = intent;
     target->transparent = transparent;
     PrStatus status = prAppWindowSurface(appWindow, &surface);
+    // A Wayland surface's frames are paced by the surface's own frame callbacks, which the window's backend waits for
+    // (with a timeout) before it runs a frame. A swap chain that presents each frame in turn waits for the same
+    // callbacks inside its present, with no timeout, and the compositor sends none for a surface that it does not
+    // show: a window that was hidden and shown again blocked its thread in the first present, for good. Presenting
+    // the newest frame never waits.
+    if (status == PrStatus_Ok && surface.kind == PrSurfaceKind_Wayland)
+        desc.sync = PrGpuSwapChainSync_Latest;
     if (status == PrStatus_Ok)
         status = prGpuSwapChainCreate(app->device, &surface, &desc, &target->swapChain);
     if (status != PrStatus_Ok) {
