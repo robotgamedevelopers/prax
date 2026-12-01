@@ -99,6 +99,7 @@ if (PR_DEVELOP)
         tests/test_gpu_formats.cpp
         tests/test_gpu_graph.cpp
         tests/test_gpu_passes.cpp
+        backends/shared/tests/test_gpu_shared_dxgi.cpp
         backends/shared/tests/test_gpu_shared_ranges.cpp
         tests/test_gpu_stress.cpp
         tests/test_gpu_c.c

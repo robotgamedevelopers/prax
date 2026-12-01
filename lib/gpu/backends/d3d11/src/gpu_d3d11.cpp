@@ -32,6 +32,7 @@
 #include "pr/windows_string.h"
 
 #include "gpu/backends/shared/src/gpu_shared_device.h"
+#include "gpu/backends/shared/src/gpu_shared_dxgi.h"
 
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -40,6 +41,8 @@
 #include <dcomp.h>
 #include <dxgi1_6.h>
 #include <stdio.h>
+
+static_assert(pr_impl::kGpuSharedDxgiFlagSoftware == DXGI_ADAPTER_FLAG_SOFTWARE);
 
 namespace pr_impl {
 
@@ -2937,7 +2940,8 @@ bool hasFeatures(ID3D11Device5* device) {
         SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS3, &options3, sizeof(options3)));
 }
 
-// Creates a device on the first hardware adapter, in order of performance, that has what the backend needs, with the
+// Creates a device on the first hardware adapter that does not render in software (gpu_shared_dxgi.h), in order of
+// performance, that has what the backend needs, with the
 // debug layer if `validation` and the layer is installed. Returns null if no adapter has it.
 ID3D11Device5* PR_NULLABLE createDevice(IDXGIFactory6* factory, bool validation) {
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
@@ -2947,7 +2951,7 @@ ID3D11Device5* PR_NULLABLE createDevice(IDXGIFactory6* factory, bool validation)
         DXGI_ADAPTER_DESC1 desc{};
         adapter->GetDesc1(&desc);
         ID3D11Device* device = nullptr;
-        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+        if (!gpuSharedDxgiRendersInSoftware(desc.Flags, desc.VendorId)) {
             UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
             HRESULT made = E_FAIL;
             if (validation) {

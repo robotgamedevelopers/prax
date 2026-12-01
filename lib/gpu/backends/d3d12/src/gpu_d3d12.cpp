@@ -38,6 +38,7 @@
 #include "pr/windows_string.h"
 
 #include "gpu/backends/shared/src/gpu_shared_device.h"
+#include "gpu/backends/shared/src/gpu_shared_dxgi.h"
 #include "gpu/backends/shared/src/gpu_shared_upload.h"
 
 #define NOMINMAX
@@ -47,6 +48,8 @@
 #include <dcomp.h>
 #include <dxgi1_6.h>
 #include <stdio.h>
+
+static_assert(pr_impl::kGpuSharedDxgiFlagSoftware == DXGI_ADAPTER_FLAG_SOFTWARE);
 
 namespace pr_impl {
 
@@ -3280,7 +3283,8 @@ bool hasFeatures(ID3D12Device* device) {
         options12.EnhancedBarriersSupported;
 }
 
-// Creates a device on the first adapter, in order of performance, that has what the backend needs, or returns null.
+// Creates a device on the first adapter that does not render in software (gpu_shared_dxgi.h), in order of performance,
+// that has what the backend needs, or returns null.
 ID3D12Device10* PR_NULLABLE createDevice(IDXGIFactory6* factory) {
     IDXGIAdapter1* adapter = nullptr;
     for (UINT i = 0; factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
@@ -3288,7 +3292,7 @@ ID3D12Device10* PR_NULLABLE createDevice(IDXGIFactory6* factory) {
         DXGI_ADAPTER_DESC1 desc{};
         adapter->GetDesc1(&desc);
         ID3D12Device10* device = nullptr;
-        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
+        if (!gpuSharedDxgiRendersInSoftware(desc.Flags, desc.VendorId) &&
                 SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))) &&
                 !hasFeatures(device)) {
             device->Release();
