@@ -432,8 +432,17 @@ void makeRole(WaylandWindow* window) {
     writeAppId(window->frame);
     writeLimits(window);
     // A window that the program draws the title bar of, or that has none, shows no decoration of the system's.
-    if (window->decoration != PrAppWindowDecoration_System || window->role == PrAppWindowRole_Overlay)
+    if (window->decoration != PrAppWindowDecoration_System || window->role == PrAppWindowRole_Overlay) {
+        // Hiding the frame sends the content size as the window geometry, and libdecor before 0.2.3 (Ubuntu 24.04 has
+        // 0.2.2) sends it even before the first commit, when it is 0x0. wlroots compositors (sway, Hyprland) answer an
+        // empty geometry with invalid_size and drop the client; mutter ignores it. So the frame takes the window's
+        // floating extent first, which is never empty, and the first configure replaces it as before.
+        PrUVec2 extent = limited(window, window->floating);
+        libdecor_state* initial = libdecor_state_new(int(extent.x), int(extent.y));
+        libdecor_frame_commit(window->frame, initial, nullptr);
+        libdecor_state_free(initial);
         libdecor_frame_set_visibility(window->frame, false);
+    }
     if (window->parent != nullptr && window->parent->frame != nullptr)
         libdecor_frame_set_parent(window->frame, window->parent->frame);
     if (window->maximized)
