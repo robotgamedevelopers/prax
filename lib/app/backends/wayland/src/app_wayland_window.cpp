@@ -183,6 +183,11 @@ constexpr wp_fractional_scale_v1_listener kFractionalListener = {.preferred_scal
 // ---------------------------------------------------------------------------------------------------------------------
 // Toplevels
 
+// Whether the window shows no decoration of the system's: the program draws its title bar, or it has none.
+bool hidesFrame(const WaylandWindow* window) {
+    return window->decoration != PrAppWindowDecoration_System || window->role == PrAppWindowRole_Overlay;
+}
+
 // The compositor configured the toplevel: its extent, which is the program's own for a floating window, and its state.
 // A new extent runs a frame at once, so that the content follows the window.
 void frameConfigure(libdecor_frame* frame, libdecor_configuration* configuration, void* data) {
@@ -205,6 +210,24 @@ void frameConfigure(libdecor_frame* frame, libdecor_configuration* configuration
     libdecor_state* committed = libdecor_state_new(int(extent.x), int(extent.y));
     libdecor_frame_commit(frame, committed, configuration);
     libdecor_state_free(committed);
+    // The frame of a window without the system's decoration hides now that it has a content size (makeRole). Without
+    // its decoration the content is all of what the compositor configured, so a size that the frame's borders were
+    // taken from is read and committed again.
+    if (hidesFrame(window) && libdecor_frame_is_visible(frame)) {
+        libdecor_frame_set_visibility(frame, false);
+        int wholeWidth = 0;
+        int wholeHeight = 0;
+        if (libdecor_configuration_get_content_size(configuration, frame, &wholeWidth, &wholeHeight) &&
+            wholeWidth > 0 && wholeHeight > 0 &&
+            (uint32_t(wholeWidth) != extent.x || uint32_t(wholeHeight) != extent.y)) {
+            extent = PrUVec2{uint32_t(wholeWidth), uint32_t(wholeHeight)};
+            if (floating)
+                extent = limited(window, extent);
+            libdecor_state* whole = libdecor_state_new(int(extent.x), int(extent.y));
+            libdecor_frame_commit(frame, whole, nullptr);
+            libdecor_state_free(whole);
+        }
+    }
     if (floating)
         window->floating = extent;
     bool first = !window->configured;
@@ -431,9 +454,10 @@ void makeRole(WaylandWindow* window) {
     writeTitle(window);
     writeAppId(window->frame);
     writeLimits(window);
-    // A window that the program draws the title bar of, or that has none, shows no decoration of the system's.
-    if (window->decoration != PrAppWindowDecoration_System || window->role == PrAppWindowRole_Overlay)
-        libdecor_frame_set_visibility(window->frame, false);
+    // A window that the program draws the title bar of, or that has none, shows no decoration of the system's. The
+    // frame hides at its first configure (frameConfigure), not here: until the first commit the frame has no content
+    // size, and libdecor 0.2.2 and older then sets a window geometry of 0 by 0 as it hides the frame, a protocol error
+    // (xdg_surface's invalid_size) that wlroots compositors drop the connection for.
     if (window->parent != nullptr && window->parent->frame != nullptr)
         libdecor_frame_set_parent(window->frame, window->parent->frame);
     if (window->maximized)
