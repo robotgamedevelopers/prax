@@ -409,7 +409,107 @@ void x11XkbEvent(X11App* app, const xcb_generic_event_t* event) {
     }
 }
 
+namespace {
+
+// The lock modifiers that a grab ignores by being made under each of their combinations: Caps Lock and Num Lock (Mod2 on
+// every common keymap).
+constexpr uint16_t kLockCombinations[] = {0, XCB_MOD_MASK_LOCK, XCB_MOD_MASK_2, XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2};
+
+uint16_t coreModifiersOf(PrAppModifierFlags modifiers) {
+    uint16_t mask = 0;
+    if (modifiers & PrAppModifierFlag_Shift)
+        mask |= XCB_MOD_MASK_SHIFT;
+    if (modifiers & PrAppModifierFlag_Control)
+        mask |= XCB_MOD_MASK_CONTROL;
+    if (modifiers & PrAppModifierFlag_Alt)
+        mask |= XCB_MOD_MASK_1;
+    if (modifiers & PrAppModifierFlag_Super)
+        mask |= XCB_MOD_MASK_4;
+    return mask;
+}
+
+void ungrabHotkey(X11App* app, const X11Hotkey& hotkey) {
+    for (uint16_t locks : kLockCombinations)
+        xcb_ungrab_key(app->connection, hotkey.keycode, app->screen->root, uint16_t(hotkey.modifiers | locks));
+}
+
+// The press of a grabbed key comes to the root (the grab's window, as the grab does not report to the owner's windows),
+// once per press: the presses that the held key repeats deliver nothing.
+bool hotkeyEvent(X11App* app, const xcb_key_press_event_t* event, bool pressed) {
+    if (app->screen == nullptr || event->event != app->screen->root)
+        return false;
+    constexpr uint16_t kIgnored = XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2;
+    for (uint32_t i = 0; i < app->hotkeys.count; ++i) {
+        X11Hotkey& hotkey = app->hotkeys.data[i];
+        if (hotkey.keycode != event->detail)
+            continue;
+        if (!pressed) {
+            hotkey.down = false;
+            continue;
+        }
+        if ((event->state & ~kIgnored & 0xff) != hotkey.modifiers || hotkey.down)
+            continue;
+        hotkey.down = true;
+        PrAppEvent hit{};
+        hit.kind = PrAppEventKind_Hotkey;
+        hit.time = appLinuxSecondsNow();
+        hit.tag = hotkey.tag;
+        appLinuxDeliver(app, nullptr, hit);
+    }
+    return true;
+}
+
+} // namespace
+
+PrStatus x11HotkeyRegister(PrApp* base, PrAppHotkey hotkey, uint64_t tag) {
+    X11App* app = x11AppOf(base);
+    if (!app->running)
+        return PrStatus_InvalidState;
+    uint32_t evdev = appLinuxEvdevOfKeyCode(hotkey.code);
+    if (app->headless || app->connection == nullptr || app->screen == nullptr || evdev == 0 ||
+            evdev + kKeycodeOffset > 255)
+        return PrStatus_NotSupported;
+    x11HotkeyUnregister(app, tag);
+    X11Hotkey grab{.tag = tag, .keycode = uint8_t(evdev + kKeycodeOffset),
+        .modifiers = coreModifiersOf(hotkey.modifiers), .down = false};
+    // The grab fails with Access where another client (the window manager's own shortcut) holds the combination.
+    xcb_void_cookie_t cookies[4];
+    for (uint32_t i = 0; i < 4; ++i)
+        cookies[i] = xcb_grab_key_checked(app->connection, 0, app->screen->root, uint16_t(grab.modifiers | kLockCombinations[i]),
+            grab.keycode, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+    bool held = false;
+    for (xcb_void_cookie_t cookie : cookies) {
+        if (xcb_generic_error_t* error = xcb_request_check(app->connection, cookie)) {
+            held = true;
+            free(error);
+        }
+    }
+    if (held) {
+        ungrabHotkey(app, grab);
+        xcb_flush(app->connection);
+        return PrStatus_NotAllowed;
+    }
+    app->hotkeys.push(grab);
+    return PrStatus_Ok;
+}
+
+void x11HotkeyUnregister(PrApp* base, uint64_t tag) {
+    X11App* app = x11AppOf(base);
+    for (uint32_t i = 0; i < app->hotkeys.count; ++i) {
+        if (app->hotkeys.data[i].tag != tag)
+            continue;
+        if (app->connection != nullptr && app->screen != nullptr) {
+            ungrabHotkey(app, app->hotkeys.data[i]);
+            xcb_flush(app->connection);
+        }
+        app->hotkeys.erase(i);
+        return;
+    }
+}
+
 void x11KeyEvent(X11App* app, const xcb_key_press_event_t* event, bool pressed) {
+    if (hotkeyEvent(app, event, pressed))
+        return;
     X11Window* window = x11WindowOf(app, event->event);
     if (window == nullptr || window->blocked || event->detail < kKeycodeOffset)
         return;

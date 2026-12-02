@@ -24,6 +24,10 @@ void x11KeyboardStart(X11App* app);
 // Handles an XKB event, a key, a button, a motion, a crossing and a change of focus.
 void x11XkbEvent(X11App* app, const xcb_generic_event_t* event);
 void x11KeyEvent(X11App* app, const xcb_key_press_event_t* event, bool pressed);
+
+// Global hotkeys (prAppHotkeyRegister): passive grabs of the key on the root window, whose presses come to the root.
+PrStatus x11HotkeyRegister(PrApp* base, PrAppHotkey hotkey, uint64_t tag);
+void x11HotkeyUnregister(PrApp* base, uint64_t tag);
 void x11ButtonEvent(X11App* app, const xcb_button_press_event_t* event, bool pressed);
 void x11MotionEvent(X11App* app, const xcb_motion_notify_event_t* event);
 void x11CrossingEvent(X11App* app, const xcb_enter_notify_event_t* event, bool entered);
