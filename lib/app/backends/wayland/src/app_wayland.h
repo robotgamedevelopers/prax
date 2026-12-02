@@ -12,7 +12,6 @@
 #include "wayland-protocols/pointer-constraints-unstable-v1-client-protocol.h"
 #include "wayland-protocols/relative-pointer-unstable-v1-client-protocol.h"
 #include "wayland-protocols/viewporter-client-protocol.h"
-#include "wayland-protocols/wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "wayland-protocols/xdg-activation-v1-client-protocol.h"
 #include "wayland-protocols/xdg-output-unstable-v1-client-protocol.h"
 #include "wayland-protocols/xdg-shell-client-protocol.h"
@@ -20,6 +19,12 @@
 #include <libdecor.h>
 #include <wayland-client.h>
 #include <wayland-cursor.h>
+
+// wlr-layer-shell names an argument `namespace`, which is a keyword in C++; its header comes after the headers that it
+// includes, so that the name changes in its own declarations only.
+#define namespace layerNamespace
+#include "wayland-protocols/wlr-layer-shell-unstable-v1-client-protocol.h"
+#undef namespace
 
 PR_ASSUME_NONNULL_BEGIN
 
