@@ -109,8 +109,9 @@ if (PR_APP_X11)
     target_link_libraries(pr_app PUBLIC PkgConfig::PrAppX11)
 endif()
 
-# The Wayland backend: Wayland surfaces in xdg-shell's roles, decorated by libdecor where the compositor does not, with
-# the protocols that wayland-scanner generates the code of.
+# The Wayland backend: Wayland surfaces in xdg-shell's roles, decorated by libdecor where the compositor does not, and an
+# overlay in wlr-layer-shell's overlay layer where the compositor has it, with the protocols that wayland-scanner
+# generates the code of. wlr-layer-shell is wlroots' protocol, not wayland-protocols', so the backend carries its XML.
 pr_backend(app wayland SHARED shared linux INCLUDE backends/wayland/include SOURCES
     backends/wayland/src/app_wayland.cpp
     backends/wayland/src/app_wayland_data.cpp
@@ -129,6 +130,7 @@ if (PR_APP_WAYLAND)
         unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
         unstable/relative-pointer/relative-pointer-unstable-v1.xml
         unstable/xdg-output/xdg-output-unstable-v1.xml
+        ${CMAKE_CURRENT_SOURCE_DIR}/backends/wayland/protocols/wlr-layer-shell-unstable-v1.xml
     )
 endif()
 

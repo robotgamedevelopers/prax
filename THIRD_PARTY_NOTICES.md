@@ -148,6 +148,13 @@ Weather Icons under the SIL Open Font License 1.1; Font Logos under the Unlicens
 Octicons, Seti UI, Hack's extra glyphs, Powerline Symbols, Powerline Extra Symbols and the IEC power symbols under the
 MIT License.
 
+## wlr-layer-shell
+
+`lib/app/backends/wayland/protocols/wlr-layer-shell-unstable-v1.xml` is the wlr-layer-shell protocol of wlr-protocols
+(https://gitlab.freedesktop.org/wlroots/wlr-protocols, `unstable/wlr-layer-shell-unstable-v1.xml`), unchanged.
+
+Copyright © 2017 Drew DeVault. Used under the permission notice that the file carries in its `copyright` element.
+
 ---
 
 ## License texts

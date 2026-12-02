@@ -125,7 +125,7 @@ third-party library. A development build (`PR_DEVELOP`), an examples build (`PR_
 | app | `PR_APP_UIKIT` | UIKit | iOS, tvOS and visionOS | on |
 | app | `PR_APP_WIN32` | Win32 | Windows | on |
 | app | `PR_APP_WEB` | a web page's canvas | the web | on |
-| app | `PR_APP_WAYLAND` | Wayland, with libdecor's decorations | the Linux desktop | on |
+| app | `PR_APP_WAYLAND` | Wayland, with libdecor's decorations, and overlays in wlr-layer-shell where the compositor has it | the Linux desktop | on |
 | app | `PR_APP_X11` | X11, over xcb | the Linux desktop | on |
 | audio | `PR_AUDIO_MEMORY` | output kept in memory, for a run without a device | every platform | on |
 | audio | `PR_AUDIO_APPLE` | Core Audio | Apple platforms | on |
