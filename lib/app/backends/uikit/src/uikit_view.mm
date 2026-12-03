@@ -251,6 +251,12 @@ using namespace pr_impl;
     CGFloat _rotation;                  // the rotation of the rotation that is under way, as last reported, in radians
     UIView* _noKeyboard;                // the empty input view that keeps the keyboard down
 #if !TARGET_OS_TV
+    // The system's shortcuts (undo, redo, paste) for the bar over the keyboard, which an iPad shows alone when a
+    // hardware keyboard is attached. They show only while text is edited.
+    NSArray<UIBarButtonItemGroup*>* _leadingShortcuts;
+    NSArray<UIBarButtonItemGroup*>* _trailingShortcuts;
+#endif
+#if !TARGET_OS_TV
     UIPointerInteraction* _pointer;
 #endif
 
@@ -283,6 +289,9 @@ using namespace pr_impl;
         self.spellCheckingType = UITextSpellCheckingTypeNo;
         self.caret = CGRectNull;
 #if !TARGET_OS_TV
+        _leadingShortcuts = self.inputAssistantItem.leadingBarButtonGroups;
+        _trailingShortcuts = self.inputAssistantItem.trailingBarButtonGroups;
+        [self showShortcuts:NO];
         UIHoverGestureRecognizer* hover =
             [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hovered:)];
         [self addGestureRecognizer:hover];
@@ -364,11 +373,23 @@ using namespace pr_impl;
     }
     self.returnKeyType = kind == PrAppTextInputKind_Search ? UIReturnKeySearch : UIReturnKeyDefault;
     self.secureTextEntry = kind == PrAppTextInputKind_Password;
+#if !TARGET_OS_TV
+    [self showShortcuts:editing];
+#endif
     if (self.isFirstResponder)
         [self reloadInputViews];
     else if (self.window != nil)
         [self becomeFirstResponder];
 }
+#if !TARGET_OS_TV
+// Shows the system's shortcuts over the keyboard, or none. With none and no suggestions (autocorrection is off), an iPad
+// with a hardware keyboard shows no bar at all, so a window that edits nothing has nothing at its foot.
+- (void)showShortcuts:(BOOL)show {
+    UITextInputAssistantItem* item = self.inputAssistantItem;
+    item.leadingBarButtonGroups = show ? _leadingShortcuts : @[];
+    item.trailingBarButtonGroups = show ? _trailingShortcuts : @[];
+}
+#endif
 - (void)deliver:(const PrAppEvent&)event {
     [self.owner deliver:event];
 }
