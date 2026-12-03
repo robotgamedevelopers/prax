@@ -76,12 +76,18 @@ that a fully hinted font advances as hinted, and shapes it again when the target
   when it first asks for the family. `lib/font_bundle` adds the fonts that a build fetches. `lib/font` itself calls no
   platform API.
 - **The system's fonts are asked for, not listed.** A host gives the root set a `PrFontSystem` (`prFontSetSetSystem`),
-  which is the CoreText, DirectWrite or fontconfig backend. The set asks the system only for what its own faces and
-  bindings lack, when text first needs it. It asks for the faces of a family that no set defines, for the family of a
-  generic that no set binds, and for a family to set a cluster that no fallback family serves
+  which is the CoreText, DirectWrite, fontconfig or Android backend. The set asks the system only for what its own
+  faces and bindings lack, when text first needs it. It asks for the faces of a family that no set defines, for the
+  family of a generic that no set binds, and for a family to set a cluster that no fallback family serves
   (`prFontSetRequestFallback`). A family from the last question joins the fallback families. The set asks each
   question once. The system answers with files, and the set reads a file only when a match first asks for its family.
   A host that bundles only a few fonts can therefore set any text in the system's fonts without enumerating them.
+- **Android's fonts are those that fonts.xml lists.** The Android backend reads `/system/etc/fonts.xml` with
+  `lib/xml`. Its named families and aliases answer names and generic families, and the families that its fonts read
+  as answer names too, such as Roboto. Its unnamed families are the fallback chain: the first that serves a cluster,
+  preferring a family of emoji for emoji presentation, then one whose `lang` is made for the text's locale, then an
+  elegant variant. A face of a collection is the one that its `index` names. Without fonts.xml, the families are those
+  that the files in `/system/fonts` read as. A fonts.xml that is not well-formed is refused, and the system is null.
 - **Families are names or generics.** An entry of a family list (`PrFontFamily`) is a name or a `PrFontGeneric`. A
   generic is never matched as a name. The set binds each generic to a family (`prFontSetSetGeneric`). If no set binds a
   generic, the root set's system gives its family. A generic bound to nothing matches nothing, and the list continues.

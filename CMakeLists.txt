@@ -267,6 +267,9 @@ pr_backend_option(PR_FONT_CORETEXT "lib/font's CoreText backend of the system's 
 pr_backend_option(PR_FONT_DIRECTWRITE "lib/font's DirectWrite backend of the system's fonts" "${WIN32}" "${WIN32}")
 pr_backend_option(PR_FONT_FONTCONFIG "lib/font's fontconfig backend of the system's fonts" "${PR_LINUX_DESKTOP}"
     "${PR_LINUX_DESKTOP}")
+# The Android backend reads files alone, so the Linux desktop's tests build it too, over trees of their own.
+pr_backend_option(PR_FONT_ANDROID "lib/font's Android backend of the system's fonts, from fonts.xml" "${ANDROID}"
+    "${PR_LINUX}")
 pr_backend_option(PR_FONT_FREETYPE "lib/font's FreeType hinter" OFF ON)
 pr_backend_option(PR_GPU_METAL "lib/gpu's Metal backend" "${APPLE}" "${APPLE}")
 pr_backend_option(PR_GPU_METAL4 "lib/gpu's Metal 4 backend, for experiments" "${PR_MACOS}" "${PR_MACOS}")

@@ -34,6 +34,9 @@
 #if defined(PR_FONT_HAS_FONTCONFIG)
 #include "pr/font_fontconfig.h"
 #endif
+#if defined(PR_FONT_HAS_ANDROID)
+#include "pr/font_android.h"
+#endif
 
 namespace pr_impl {
 
@@ -850,7 +853,7 @@ void fallbackClear(RawArray<FontFallback>& fallback) {
 
 constexpr PrStringView kSystemBackendNames[PrFontSystemBackend_Count] = {
     "default", "coretext", "directwrite",
-    "fontconfig",
+    "fontconfig", "android",
 };
 
 // The backends of the system's fonts that the build has, which Default installs the first of, and then Default, so that
@@ -864,6 +867,9 @@ constexpr PrFontSystemBackend kSystemBuilt[] = {
 #endif
 #if defined(PR_FONT_HAS_FONTCONFIG)
     PrFontSystemBackend_Fontconfig,
+#endif
+#if defined(PR_FONT_HAS_ANDROID)
+    PrFontSystemBackend_Android,
 #endif
     PrFontSystemBackend_Default,
 };
@@ -1056,6 +1062,9 @@ PrFontSystem* PR_NULLABLE prFontSystemCreate(PrFontSystemBackend backend) {
 #endif
 #if defined(PR_FONT_HAS_FONTCONFIG)
         case PrFontSystemBackend_Fontconfig: return prFontFontconfigCreate();
+#endif
+#if defined(PR_FONT_HAS_ANDROID)
+        case PrFontSystemBackend_Android: return prFontAndroidCreate();
 #endif
         default: return nullptr;
     }

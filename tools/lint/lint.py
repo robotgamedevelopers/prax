@@ -727,6 +727,7 @@ WRAPPERS = {
     "lib/core/src/thread.cpp": {"sanitizer/tsan_interface.h"},
     "lib/draw/comparisons/coregraphics/src/draw_coregraphics.cpp": {"CoreGraphics/CoreGraphics.h",
                                                                     "CoreText/CoreText.h"},
+    "lib/font/backends/android/src/font_android.cpp": {"android/log.h"},
     "lib/font/backends/coretext/src/font_coretext.cpp": {"CoreText/CoreText.h"},
     "lib/font/backends/directwrite/src/font_directwrite.cpp": {"dwrite_3.h", "windows.h"},
     "lib/font/backends/fontconfig/src/font_fontconfig.cpp": {"fontconfig/fontconfig.h"},
