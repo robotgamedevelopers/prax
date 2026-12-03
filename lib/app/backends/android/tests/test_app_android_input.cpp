@@ -279,3 +279,66 @@ TEST_CASE("a pen enters as it hovers or touches, leaves as it goes, and tilts to
     translate(pointers, motionOf(AMOTION_EVENT_ACTION_DOWN, 3, {eraser}), &events);
     CHECK(events[1].pointer.button == kPrAppPointerButtonEraser);
 }
+
+TEST_CASE("the insets of the system's bars are the safe area, in logical pixels at the display's density") {
+    // The Galaxy Tab S11 Ultra in landscape, edge to edge: the status bar of 82 pixels and Samsung's taskbar of 84, at
+    // two pixels for each logical pixel.
+    AndroidInsets insets{.left = 0, .top = 82, .right = 0, .bottom = 84, .ime = 0};
+    AndroidFrameInsets frame = androidFrameInsets(insets, PrVec2{2960, 1848}, 2);
+    CHECK(frame.safeArea.top == 41);
+    CHECK(frame.safeArea.bottom == 42);
+    CHECK(frame.safeArea.left == 0);
+    CHECK(frame.safeArea.right == 0);
+    CHECK(frame.keyboard == PrRect{});
+    // At another density, the same pixels are fewer logical pixels.
+    frame = androidFrameInsets(insets, PrVec2{2960, 1848}, 4);
+    CHECK(frame.safeArea.top == 20.5f);
+    CHECK(frame.safeArea.bottom == 21);
+}
+
+TEST_CASE("the keyboard's inset overlaps the navigation bar, so the keyboard is its own band, and the larger clears") {
+    AndroidInsets insets{.left = 0, .top = 82, .right = 0, .bottom = 84, .ime = 900};
+    AndroidFrameInsets frame = androidFrameInsets(insets, PrVec2{2960, 1848}, 2);
+    // The keyboard is the band of 900 pixels at the bottom, over the taskbar: 450 logical pixels, not 492.
+    CHECK(frame.keyboard == PrRect{0, 474, 1480, 924});
+    CHECK(frame.safeArea.bottom == 42);
+    float extent = 924;
+    float cleared = frame.keyboard.top < extent ? extent - frame.keyboard.top : 0;
+    float bottom = cleared > frame.safeArea.bottom ? cleared : frame.safeArea.bottom;
+    CHECK(bottom == 450);
+    // An input method's inset within the navigation bar covers nothing that the safe area does not.
+    insets.ime = 84;
+    CHECK(androidFrameInsets(insets, PrVec2{2960, 1848}, 2).keyboard == PrRect{});
+    insets.ime = 60;
+    CHECK(androidFrameInsets(insets, PrVec2{2960, 1848}, 2).keyboard == PrRect{});
+    // Without a navigation bar, as with gesture navigation hidden, any inset is the keyboard.
+    insets.bottom = 0;
+    CHECK(androidFrameInsets(insets, PrVec2{2960, 1848}, 2).keyboard == PrRect{0, 894, 1480, 924});
+}
+
+TEST_CASE("a cutout on one side insets that side alone") {
+    // In landscape with the camera's cutout at the left: the cutout's 120 pixels, and the status bar at the top.
+    AndroidInsets insets{.left = 120, .top = 82, .right = 0, .bottom = 0, .ime = 0};
+    AndroidFrameInsets frame = androidFrameInsets(insets, PrVec2{2960, 1848}, 2);
+    CHECK(frame.safeArea.left == 60);
+    CHECK(frame.safeArea.right == 0);
+    CHECK(frame.safeArea.top == 41);
+    CHECK(frame.safeArea.bottom == 0);
+    // Turned the other way, it is at the right.
+    insets = AndroidInsets{.left = 0, .top = 82, .right = 120, .bottom = 0, .ime = 0};
+    frame = androidFrameInsets(insets, PrVec2{2960, 1848}, 2);
+    CHECK(frame.safeArea.left == 0);
+    CHECK(frame.safeArea.right == 60);
+}
+
+TEST_CASE("insets are clamped to the window, and a window without pixels has neither a safe area nor a keyboard") {
+    AndroidInsets insets{.left = -5, .top = 4000, .right = 0, .bottom = 0, .ime = 5000};
+    AndroidFrameInsets frame = androidFrameInsets(insets, PrVec2{2960, 1848}, 2);
+    CHECK(frame.safeArea.left == 0);
+    CHECK(frame.safeArea.top == 924);
+    CHECK(frame.keyboard == PrRect{0, 0, 1480, 924});
+    frame = androidFrameInsets(insets, PrVec2{0, 0}, 2);
+    CHECK(frame.safeArea.top == 0);
+    CHECK(frame.keyboard == PrRect{});
+}
+

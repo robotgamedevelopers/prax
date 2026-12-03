@@ -1,6 +1,7 @@
 // The Android backend's input, without the platform: the table of Android's key codes, the modifiers of its meta state,
-// and the translation of a motion event, read into plain structs, into Prax's pointer and scroll events. The backend
-// reads each AInputEvent into these, so that a test drives the same translation without a device.
+// the translation of a motion event, read into plain structs, into Prax's pointer and scroll events, and the insets of
+// the system's bars and of the on-screen keyboard. The backend reads each AInputEvent into these, so that a test drives
+// the same translation without a device.
 
 #pragma once
 
@@ -106,6 +107,33 @@ AndroidPointers androidPointersStart(float pixelRatio);
 // its first event and never leaves, since the window fills the display; its buttons come from the presses and releases
 // of buttons, which Android reports apart from the touch of its first button. A scroll is the mouse wheel's, in lines.
 uint32_t androidMotionEvents(AndroidPointers& pointers, const AndroidMotion& motion, PrAppEvent* events);
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Insets
+
+// The insets that the activity reports (prAppAndroidSetInsets), in the window's pixels: those of the system's bars and
+// the display's cutout at each edge, and the input method's at the bottom.
+struct AndroidInsets {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+    int32_t ime;
+    PR_EQUALITY(AndroidInsets)
+};
+
+// A frame's safe area and keyboard (PrAppFrame), in logical pixels.
+struct AndroidFrameInsets {
+    PrAppInsets safeArea;
+    PrRect keyboard;
+};
+
+// Returns the safe area and the keyboard that `insets` make in a window of `pixels`, at `pixelRatio` pixels per logical
+// pixel. Each inset is clamped to the window. The input method's inset counts from the bottom of the window, over the
+// navigation bar, so the keyboard is the band of that inset at the bottom, empty while it is no more than the bottom
+// inset, and the bottom that the content keeps clear is the larger of the two, never their sum. A window without pixels
+// has neither.
+AndroidFrameInsets androidFrameInsets(const AndroidInsets& insets, PrVec2 pixels, float pixelRatio);
 
 } // namespace pr_impl
 

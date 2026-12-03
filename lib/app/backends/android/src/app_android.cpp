@@ -92,12 +92,23 @@ struct AndroidApp : PrApp {
     // The events and answers that arrived during the running callback, in order.
     AppEventQueue held;
 
-    // What other threads hand the loop, which `soonLock` guards: the wake that prAppWake asked for, the answers, and
-    // the input method's text.
+    // What other threads hand the loop, which `soonLock` guards: the wake that prAppWake asked for, the answers, the
+    // input method's text, and the activity's insets and hardware keyboard, each with whether it came since the loop
+    // last took it.
     Atomic<bool> wakePending;
     PrMutex soonLock;
     RawArray<AppAnswer*> soon;
     RawArray<AndroidText> texts;
+    AndroidInsets handedInsets;
+    bool insetsHanded;
+    bool handedHardwareKeyboard;
+    bool hardwareKeyboardHanded;
+
+    // The activity's insets and hardware keyboard, as the loop last took them. Until the activity reports insets, the
+    // safe area is the glue's content rect.
+    AndroidInsets insets;
+    bool hasInsets;
+    bool hardwareKeyboard;
 
     PrAppAndroidTextInputFn PR_NULLABLE textInputFn;
     void* PR_NULLABLE textInputContext;
@@ -195,8 +206,9 @@ PrAppDisplayInfo screenInfo(const AndroidApp* app) {
 void endCallback(AndroidApp* app);
 void command(AndroidApp* app, AndroidCommand command);
 
-// Returns the frame as the window is now. The safe area is the content rect that the glue reports, which the system's
-// bars leave.
+// Returns the frame as the window is now. The safe area and the keyboard are the insets that the activity reported
+// (androidFrameInsets), and until it reports any, the safe area is the content rect that the glue reports, which the
+// system's bars leave.
 PrAppFrame frameNow(AndroidWindow* window) {
     AndroidApp* app = window->app;
     float ratio = app->config.pixelRatio;
@@ -210,6 +222,12 @@ PrAppFrame frameNow(AndroidWindow* window) {
     frame.display.pixelRatio = ratio;
     frame.preferences = prAppUserPreferencesDefault();
     frame.preferences.colorScheme = app->config.dark ? PrAppColorScheme_Dark : PrAppColorScheme_Light;
+    if (app->hasInsets) {
+        AndroidFrameInsets insets = androidFrameInsets(app->insets, pixels, ratio);
+        frame.safeArea = insets.safeArea;
+        frame.keyboard = insets.keyboard;
+        return frame;
+    }
     pthread_mutex_lock(&app->activity->mutex);
     ARect content = app->activity->contentRect;
     pthread_mutex_unlock(&app->activity->mutex);
@@ -564,8 +582,27 @@ void serviceTimers(AndroidApp* app) {
     due.reset();
 }
 
-// Delivers what came since the last pass: the frame of a refresh, the answers and the input method's text that other
-// threads handed over, the wake, the timers, and the frame that the output asked a time for.
+// Takes the insets and the hardware keyboard that the activity handed over, where they came, and requests a frame if
+// either changed. The window's frame reports them, and a request without a window waits for one.
+void systemUiChanged(AndroidApp* app, bool insetsHanded, const AndroidInsets& insets, bool hardwareKeyboardHanded,
+        bool hardwareKeyboard) {
+    bool changed = false;
+    if (insetsHanded && (!app->hasInsets || !(insets == app->insets))) {
+        app->insets = insets;
+        app->hasInsets = true;
+        changed = true;
+    }
+    if (hardwareKeyboardHanded && hardwareKeyboard != app->hardwareKeyboard) {
+        app->hardwareKeyboard = hardwareKeyboard;
+        changed = true;
+    }
+    if (changed && app->lifecycle.running)
+        command(app, AndroidCommand_RequestFrame);
+}
+
+// Delivers what came since the last pass: the frame of a refresh, the answers, the input method's text, the insets and
+// the hardware keyboard that other threads handed over, the wake, the timers, and the frame that the output asked a
+// time for.
 void service(AndroidApp* app) {
     if (app->vsync) {
         app->vsync = false;
@@ -576,7 +613,14 @@ void service(AndroidApp* app) {
     app->soon = RawArray<AppAnswer*>{};
     RawArray<AndroidText> texts = app->texts;
     app->texts = RawArray<AndroidText>{};
+    bool insetsHanded = app->insetsHanded;
+    AndroidInsets insets = app->handedInsets;
+    bool hardwareKeyboardHanded = app->hardwareKeyboardHanded;
+    bool hardwareKeyboard = app->handedHardwareKeyboard;
+    app->insetsHanded = false;
+    app->hardwareKeyboardHanded = false;
     prMutexUnlock(&app->soonLock);
+    systemUiChanged(app, insetsHanded, insets, hardwareKeyboardHanded, hardwareKeyboard);
     for (uint32_t i = 0; i < answers.count; ++i)
         answerDeliver(app, answers.data[i]);
     answers.reset();
@@ -940,4 +984,26 @@ void prAppAndroidTextInput(PrApp* app, PrAppEventKind kind, PrStringView text, P
     android->texts.push(AndroidText{.kind = kind, .text = prRawStringCopy(text), .selection = selection});
     prMutexUnlock(&android->soonLock);
     ALooper_wake(android->activity->looper);
+}
+
+void prAppAndroidSetInsets(PrApp* app, int32_t left, int32_t top, int32_t right, int32_t bottom, int32_t ime) {
+    AndroidApp* android = appOf(app);
+    prMutexLock(&android->soonLock);
+    android->handedInsets = AndroidInsets{.left = left, .top = top, .right = right, .bottom = bottom, .ime = ime};
+    android->insetsHanded = true;
+    prMutexUnlock(&android->soonLock);
+    ALooper_wake(android->activity->looper);
+}
+
+void prAppAndroidSetHardwareKeyboard(PrApp* app, bool attached) {
+    AndroidApp* android = appOf(app);
+    prMutexLock(&android->soonLock);
+    android->handedHardwareKeyboard = attached;
+    android->hardwareKeyboardHanded = true;
+    prMutexUnlock(&android->soonLock);
+    ALooper_wake(android->activity->looper);
+}
+
+bool prAppAndroidHardwareKeyboard(const PrApp* app) {
+    return appOf(app)->hardwareKeyboard;
 }

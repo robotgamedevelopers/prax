@@ -21,7 +21,8 @@
 // answers InvalidState while there is none. The window opens with its first frame, and its frames and its pointer and
 // key events come only while the native window exists. A new native window is a new surface, so a program compares the
 // surface's handle at each frame and makes its swap chain again when it changes. The frames follow the display's
-// refreshes (AChoreographer), and report the content rect that the system's bars leave as the safe area.
+// refreshes (AChoreographer). Their safe area and keyboard are the insets that the program's activity reports
+// (prAppAndroidSetInsets), and until it reports any, the safe area is the content rect that native_app_glue reports.
 //
 // The lifecycle is Active while the activity is resumed and has the focus, Inactive while it is started otherwise, as
 // when the notification shade takes the focus, and Background once it stops. The destruction of the activity sends the
@@ -78,6 +79,29 @@ void prAppAndroidSetTextInputFn(PrApp* app, PrAppAndroidTextInputFn PR_NULLABLE 
 // `selection` for a CompositionUpdate. The text is copied. Any thread may call it, and the event arrives on the
 // application's thread, while the window has a surface.
 void prAppAndroidTextInput(PrApp* app, PrAppEventKind kind, PrStringView text, PrAppTextRange selection);
+
+// The window's insets and the on-screen keyboard, which the program's activity reports from Java, since the NDK has no
+// insets. Under edge to edge, the window fills the screen, under the system's bars and the display's cutout, and the
+// content rect of native_app_glue leaves none of them out.
+//
+// The activity's onApplyWindowInsets passes the insets of WindowInsets.Type.systemBars() | displayCutout() as `left`,
+// `top`, `right` and `bottom`, and the bottom inset of WindowInsets.Type.ime() as `ime`, each in the window's pixels.
+// The window's frames report them as the safe area and the keyboard (PrAppFrame), in logical pixels at the display's
+// density, as the UIKit backend does. The input method's inset counts from the bottom of the window, over the
+// navigation bar, so the keyboard is the band of `ime` at the bottom of the window, empty while `ime` is no more than
+// `bottom`, and what the content keeps clear at the bottom is the larger of the two, never their sum. Any thread may
+// call it, and a change arrives on the application's thread and requests a frame.
+void prAppAndroidSetInsets(PrApp* app, int32_t left, int32_t top, int32_t right, int32_t bottom, int32_t ime);
+
+// Whether a hardware keyboard is attached, which the activity reads from its Configuration's keyboard and
+// hardKeyboardHidden. Prax's API has no such fact for any platform, so the backend keeps it for the program to read
+// (prAppAndroidHardwareKeyboard). Any thread may call it, and a change arrives on the application's thread and requests
+// a frame.
+void prAppAndroidSetHardwareKeyboard(PrApp* app, bool attached);
+
+// Returns whether a hardware keyboard is attached, as the change that last arrived on the application's thread says, or
+// false before any. The application's thread calls it.
+bool prAppAndroidHardwareKeyboard(const PrApp* app);
 
 #if defined(__cplusplus)
 }
