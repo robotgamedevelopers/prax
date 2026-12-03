@@ -183,11 +183,25 @@ PrStatus pipelineAdd(VulkanDevice* d, VkPipeline pipeline, VkPipelineBindPoint b
 // ---------------------------------------------------------------------------------------------------------------------
 // Libraries
 
-// The parts of SPIR-V that spirvReadsHandles reads.
+// The parts of SPIR-V that spirvReadsHandles and vulkanSpirvStoresFromVertex read.
 constexpr uint32_t kSpirvHeaderWords = 5;
 constexpr uint32_t kSpirvOpEntryPoint = 15;
+constexpr uint32_t kSpirvOpTypeImage = 25;
+constexpr uint32_t kSpirvOpTypeArray = 28;
+constexpr uint32_t kSpirvOpTypeRuntimeArray = 29;
+constexpr uint32_t kSpirvOpTypeStruct = 30;
+constexpr uint32_t kSpirvOpTypePointer = 32;
+constexpr uint32_t kSpirvOpVariable = 59;
 constexpr uint32_t kSpirvOpDecorate = 71;
+constexpr uint32_t kSpirvOpMemberDecorate = 72;
+constexpr uint32_t kSpirvDecorationBufferBlock = 3;
+constexpr uint32_t kSpirvDecorationNonWritable = 24;
 constexpr uint32_t kSpirvDecorationDescriptorSet = 34;
+constexpr uint32_t kSpirvExecutionModelVertex = 0;
+constexpr uint32_t kSpirvStorageClassUniformConstant = 0;
+constexpr uint32_t kSpirvStorageClassUniform = 2;
+constexpr uint32_t kSpirvStorageClassStorageBuffer = 12;
+constexpr uint32_t kSpirvImageSampledStorage = 2;
 
 // Calls `visit` with each instruction of a SPIR-V module of `count` words: its opcode, its operands and their number.
 // Stops at an instruction that does not fit the module.
@@ -202,6 +216,24 @@ void spirvEachInstruction(const uint32_t* words, size_t count, Visit visit) {
     }
 }
 
+// Reads the name of an entry point from its operands, which are its execution model, its id, its name and the ids of
+// its variables. The name is terminated, and padded with zeros to a whole word. Writes the index of its first variable
+// to `firstVariable`, and returns false if the name does not fit.
+bool spirvEntryName(const uint32_t* operands, uint32_t operandCount, PrStringView* name, uint32_t* firstVariable) {
+    if (operandCount < 3)
+        return false;
+    const char* chars = reinterpret_cast<const char*>(operands + 2);
+    size_t nameCapacity = size_t(operandCount - 2) * 4;
+    size_t nameSize = 0;
+    while (nameSize < nameCapacity && chars[nameSize] != '\0')
+        ++nameSize;
+    if (nameSize == nameCapacity)
+        return false;
+    *name = PrStringView{chars, nameSize};
+    *firstVariable = 2 + uint32_t(nameSize / 4) + 1;
+    return true;
+}
+
 // Sets `out[i]` to whether entry point `i` of a SPIR-V module reaches a variable of the bindless set. An entry point
 // that the module does not hold reaches none.
 void spirvReadsHandles(const uint32_t* words, size_t count, const PrGpuShaderEntry* entries, uint32_t entryCount, bool* out) {
@@ -212,25 +244,17 @@ void spirvReadsHandles(const uint32_t* words, size_t count, const PrGpuShaderEnt
             bindless.push(operands[0]);
     });
     spirvEachInstruction(words, count, [&](uint32_t opcode, const uint32_t* operands, uint32_t operandCount) {
-        // An entry point's operands are its execution model, its id, its name and the ids of its variables. The name is
-        // terminated, and padded with zeros to a whole word.
-        if (opcode != kSpirvOpEntryPoint || operandCount < 3)
+        PrStringView name{};
+        uint32_t firstVariable = 0;
+        if (opcode != kSpirvOpEntryPoint || !spirvEntryName(operands, operandCount, &name, &firstVariable))
             return;
-        const char* name = reinterpret_cast<const char*>(operands + 2);
-        size_t nameCapacity = size_t(operandCount - 2) * 4;
-        size_t nameSize = 0;
-        while (nameSize < nameCapacity && name[nameSize] != '\0')
-            ++nameSize;
-        if (nameSize == nameCapacity)
-            return;
-        uint32_t firstVariable = 2 + uint32_t(nameSize / 4) + 1;
         bool reads = false;
         for (uint32_t i = firstVariable; i < operandCount && !reads; ++i) {
             for (uint32_t k = 0; k < bindless.count && !reads; ++k)
                 reads = bindless.data[k] == operands[i];
         }
         for (uint32_t i = 0; i < entryCount; ++i) {
-            if (entries[i].name == PrStringView{name, nameSize})
+            if (entries[i].name == name)
                 out[i] = reads;
         }
     });
@@ -265,6 +289,8 @@ PrStatus shaderLibraryCreate(PrGpuDevice* device, PrGpuShaderEntry* entries, uin
     library->readsHandles = static_cast<bool*>(prMemoryAlloc(entryCount * sizeof(bool)));
     prMemFill(library->readsHandles, 0, entryCount * sizeof(bool));
     spirvReadsHandles(words, size_t(entries[0].codeSize) / 4, entries, entryCount, library->readsHandles);
+    library->storesFromVertex = static_cast<bool*>(prMemoryAlloc(entryCount * sizeof(bool)));
+    vulkanSpirvStoresFromVertex(words, size_t(entries[0].codeSize) / 4, entries, entryCount, library->storesFromVertex);
     prMemoryFree(words);
     *out = library;
     return PrStatus_Ok;
@@ -276,6 +302,7 @@ void shaderLibraryDestroy(PrGpuShaderLibrary* library) {
     VulkanLibrary* l = static_cast<VulkanLibrary*>(library);
     d->vk.DestroyShaderModule(d->device, l->module, nullptr);
     prMemoryFree(l->readsHandles);
+    prMemoryFree(l->storesFromVertex);
     prMemoryFree(l->entries);
     prMemoryFree(l);
 }
@@ -284,9 +311,11 @@ void shaderLibraryDestroy(PrGpuShaderLibrary* library) {
 // Pipelines
 
 // Returns true if the device runs an entry point of the library. A device without bindless runs only the entry points
-// that reach their resources through slots.
+// that reach their resources through slots, and a device without stores from the vertex stage only the vertex shaders
+// that store nothing.
 bool runsEntry(const VulkanDevice* d, const VulkanLibrary* library, const PrGpuShaderEntry* entry) {
-    return d->bindless || !library->readsHandles[entry - library->entries];
+    size_t index = size_t(entry - library->entries);
+    return (d->bindless || !library->readsHandles[index]) && (d->vertexStores || !library->storesFromVertex[index]);
 }
 
 PrStatus graphicsPipelineCreate(PrGpuDevice* device, const PrGpuGraphicsPipelineDesc* desc,
@@ -480,6 +509,124 @@ constexpr PrGpuShaderLibrary kLibraryFunctions = {
 };
 
 } // namespace
+
+void vulkanSpirvStoresFromVertex(const uint32_t* words, size_t count, const PrGpuShaderEntry* entries,
+        uint32_t entryCount, bool* out) {
+    for (uint32_t i = 0; i < entryCount; ++i)
+        out[i] = false;
+    // A type of the module that a variable may point to: an array's element, a block and whether each of its members is
+    // NonWritable, or whether an image is a storage image.
+    struct Type {
+        uint32_t id;
+        uint32_t opcode;
+        uint32_t element;           // of an array
+        bool storageImage;
+    };
+    struct Variable {
+        uint32_t id;
+        uint32_t pointer;
+        uint32_t storage;
+    };
+    struct Pointer {
+        uint32_t id;
+        uint32_t pointee;
+    };
+    struct Decoration {
+        uint32_t id;
+        uint32_t member;            // or UINT32_MAX for the id itself
+        uint32_t decoration;
+    };
+    RawArray<Type> types{};
+    RawArray<Pointer> pointers{};
+    RawArray<Variable> variables{};
+    RawArray<Decoration> decorations{};
+    RawArray<uint32_t> memberCounts{};  // pairs of a block's id and its number of members
+    spirvEachInstruction(words, count, [&](uint32_t opcode, const uint32_t* operands, uint32_t operandCount) {
+        if (opcode == kSpirvOpTypeImage && operandCount >= 7)
+            types.push(Type{operands[0], opcode, 0, operands[6] == kSpirvImageSampledStorage});
+        else if ((opcode == kSpirvOpTypeArray || opcode == kSpirvOpTypeRuntimeArray) && operandCount >= 2)
+            types.push(Type{operands[0], opcode, operands[1], false});
+        else if (opcode == kSpirvOpTypeStruct && operandCount >= 1) {
+            types.push(Type{operands[0], opcode, 0, false});
+            memberCounts.push(operands[0]);
+            memberCounts.push(operandCount - 1);
+        } else if (opcode == kSpirvOpTypePointer && operandCount >= 3)
+            pointers.push(Pointer{operands[0], operands[2]});
+        else if (opcode == kSpirvOpVariable && operandCount >= 3)
+            variables.push(Variable{operands[1], operands[0], operands[2]});
+        else if (opcode == kSpirvOpDecorate && operandCount >= 2)
+            decorations.push(Decoration{operands[0], UINT32_MAX, operands[1]});
+        else if (opcode == kSpirvOpMemberDecorate && operandCount >= 3)
+            decorations.push(Decoration{operands[0], operands[1], operands[2]});
+    });
+    auto typeOf = [&](uint32_t id) -> const Type* {
+        for (uint32_t i = 0; i < types.count; ++i) {
+            if (types.data[i].id == id)
+                return &types.data[i];
+        }
+        return nullptr;
+    };
+    auto decorated = [&](uint32_t id, uint32_t member, uint32_t decoration) {
+        for (uint32_t i = 0; i < decorations.count; ++i) {
+            const Decoration& d = decorations.data[i];
+            if (d.id == id && d.member == member && d.decoration == decoration)
+                return true;
+        }
+        return false;
+    };
+    // Returns true if a variable may be stored to: a storage buffer, or a storage image or texel buffer, that is not
+    // NonWritable.
+    auto writable = [&](const Variable& variable) {
+        uint32_t pointee = 0;
+        for (uint32_t i = 0; i < pointers.count; ++i) {
+            if (pointers.data[i].id == variable.pointer)
+                pointee = pointers.data[i].pointee;
+        }
+        const Type* type = typeOf(pointee);
+        while (type != nullptr && (type->opcode == kSpirvOpTypeArray || type->opcode == kSpirvOpTypeRuntimeArray))
+            type = typeOf(type->element);
+        if (type == nullptr || decorated(variable.id, UINT32_MAX, kSpirvDecorationNonWritable))
+            return false;
+        if (variable.storage == kSpirvStorageClassUniformConstant)
+            return type->opcode == kSpirvOpTypeImage && type->storageImage;
+        bool block = decorated(type->id, UINT32_MAX, kSpirvDecorationBufferBlock);
+        bool buffer = variable.storage == kSpirvStorageClassStorageBuffer ||
+            (variable.storage == kSpirvStorageClassUniform && block);
+        if (!buffer || type->opcode != kSpirvOpTypeStruct)
+            return false;
+        uint32_t members = 0;
+        for (uint32_t i = 0; i + 1 < memberCounts.count; i += 2) {
+            if (memberCounts.data[i] == type->id)
+                members = memberCounts.data[i + 1];
+        }
+        for (uint32_t m = 0; m < members; ++m) {
+            if (!decorated(type->id, m, kSpirvDecorationNonWritable))
+                return true;
+        }
+        return members == 0;
+    };
+    spirvEachInstruction(words, count, [&](uint32_t opcode, const uint32_t* operands, uint32_t operandCount) {
+        PrStringView name{};
+        uint32_t firstVariable = 0;
+        if (opcode != kSpirvOpEntryPoint || operands[0] != kSpirvExecutionModelVertex ||
+                !spirvEntryName(operands, operandCount, &name, &firstVariable))
+            return;
+        bool stores = false;
+        for (uint32_t i = firstVariable; i < operandCount && !stores; ++i) {
+            for (uint32_t k = 0; k < variables.count && !stores; ++k)
+                stores = variables.data[k].id == operands[i] && writable(variables.data[k]);
+        }
+        for (uint32_t i = 0; i < entryCount; ++i) {
+            if (entries[i].name == name)
+                out[i] = stores;
+        }
+    });
+    types.reset();
+    pointers.reset();
+    variables.reset();
+    decorations.reset();
+    memberCounts.reset();
+}
 
 void vulkanPipelineFunctions(VulkanDevice* d) {
     d->shaderLibraryCreateFn = shaderLibraryCreate;
