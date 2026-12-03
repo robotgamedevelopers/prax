@@ -28,10 +28,11 @@ enum {
     // sets for each frame (pr/surface_compositor_services.h).
     PrSurfaceKind_CompositorServices,
 
-    PrSurfaceKind_Hwnd,         // `handle` is a Win32 window's HWND
-    PrSurfaceKind_HtmlCanvas,   // `handle` is the CSS selector of a page's canvas, a NUL-terminated string
-    PrSurfaceKind_Xcb,          // `handle` points to a PrSurfaceXcb
-    PrSurfaceKind_Wayland,      // `handle` points to a PrSurfaceWayland
+    PrSurfaceKind_Hwnd,          // `handle` is a Win32 window's HWND
+    PrSurfaceKind_HtmlCanvas,    // `handle` is the CSS selector of a page's canvas, a NUL-terminated string
+    PrSurfaceKind_Xcb,           // `handle` points to a PrSurfaceXcb
+    PrSurfaceKind_Wayland,       // `handle` points to a PrSurfaceWayland
+    PrSurfaceKind_AndroidWindow, // `handle` is an Android ANativeWindow, which its owner keeps acquired
 };
 typedef uint8_t PrSurfaceKind;
 

@@ -665,6 +665,12 @@ def check_anonymous_namespace(report, path, text):
 # A system facility's header belongs in the source that wraps the facility, because the rest of the library reaches
 # the facility only through that source.
 WRAPPERS = {
+    "lib/app/backends/android/src/android_input.cpp": {"android/input.h", "android/keycodes.h"},
+    "lib/app/backends/android/src/app_android.cpp": {"android/choreographer.h", "android/configuration.h",
+                                                     "android/input.h", "android/log.h", "android/looper.h",
+                                                     "android/native_activity.h", "android/native_window.h",
+                                                     "android_native_app_glue.h", "pthread.h"},
+    "lib/app/backends/android/tests/test_app_android_input.cpp": {"android/input.h", "android/keycodes.h"},
     "lib/app/backends/shared/src/app_shared_freedesktop.cpp": {"errno.h", "fcntl.h", "spawn.h", "stdio.h", "stdlib.h",
                                                                "string.h", "sys/stat.h", "sys/wait.h", "time.h",
                                                                "unistd.h"},
@@ -733,7 +739,8 @@ WRAPPERS = {
     "lib/gpu/backends/d3d11/src/gpu_d3d11.cpp": {"d3d11_4.h", "dcomp.h", "dxgi1_6.h", "stdio.h", "windows.h"},
     "lib/gpu/backends/d3d12/src/gpu_d3d12.cpp": {"d3d12.h", "dcomp.h", "dxgi1_6.h", "stdio.h", "windows.h"},
     "lib/gpu/backends/vulkan/src/vulkan_internal.h": {"vulkan/vulkan_core.h"},
-    "lib/gpu/backends/vulkan/src/vulkan_platform.cpp": {"dlfcn.h", "stdio.h", "stdlib.h", "vulkan/vulkan_metal.h",
+    "lib/gpu/backends/vulkan/src/vulkan_platform.cpp": {"android/log.h", "dlfcn.h", "stdio.h", "stdlib.h",
+                                                        "vulkan/vulkan_android.h", "vulkan/vulkan_metal.h",
                                                         "vulkan/vulkan_wayland.h", "vulkan/vulkan_win32.h",
                                                         "vulkan/vulkan_xcb.h", "windows.h"},
     "lib/gpu/backends/webgpu/src/gpu_webgpu.cpp": {"emscripten/emscripten.h"},

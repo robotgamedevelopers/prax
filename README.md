@@ -127,6 +127,7 @@ third-party library. A development build (`PR_DEVELOP`), an examples build (`PR_
 | app | `PR_APP_WEB` | a web page's canvas | the web | on |
 | app | `PR_APP_WAYLAND` | Wayland, with libdecor's decorations, and overlays in wlr-layer-shell where the compositor has it | the Linux desktop | on |
 | app | `PR_APP_X11` | X11, over xcb | the Linux desktop | on |
+| app | `PR_APP_ANDROID` | a NativeActivity, through the NDK's native_app_glue | Android | on |
 | audio | `PR_AUDIO_MEMORY` | output kept in memory, for a run without a device | every platform | on |
 | audio | `PR_AUDIO_APPLE` | Core Audio | Apple platforms | on |
 | audio | `PR_AUDIO_WINDOWS` | WASAPI | Windows | on |
