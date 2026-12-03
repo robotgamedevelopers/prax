@@ -57,6 +57,16 @@ if (PR_FONT_FONTCONFIG)
     target_compile_definitions(pr_font PRIVATE PR_FONT_HAS_FONTCONFIG)
     target_link_libraries(pr_font PUBLIC PkgConfig::PrFontFontconfig)
 endif()
+if (PR_FONT_ANDROID)
+    # fonts.xml is read with lib/xml. On Android, a refused fonts.xml is written to the log.
+    target_sources(pr_font PRIVATE backends/android/src/font_android.cpp)
+    pr_headers(pr_font PUBLIC backends/android/include)
+    target_compile_definitions(pr_font PRIVATE PR_FONT_HAS_ANDROID)
+    target_link_libraries(pr_font PRIVATE prax::xml)
+    if (ANDROID)
+        target_link_libraries(pr_font PRIVATE log)
+    endif()
+endif()
 
 if (PR_DEVELOP)
     pr_module_tests(font
@@ -94,5 +104,15 @@ if (PR_DEVELOP)
             backends/fontconfig/tests/test_font_fontconfig.cpp
             backends/fontconfig/tests/test_font_fontconfig_c.c
         )
+    endif()
+    if (PR_FONT_ANDROID)
+        target_sources(font_tests PRIVATE
+            backends/android/tests/test_font_android.cpp
+            backends/android/tests/test_font_android_c.c
+        )
+        # The tests copy their fonts.xml and fonts into trees of their own under the build directory.
+        target_compile_definitions(font_tests PRIVATE
+            PR_FONT_ANDROID_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/backends/android/tests/data"
+            PR_FONT_ANDROID_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}/font_android_tests_files")
     endif()
 endif()

@@ -145,6 +145,7 @@ third-party library. A development build (`PR_DEVELOP`), an examples build (`PR_
 | system fonts | `PR_FONT_CORETEXT` | CoreText | Apple platforms | on |
 | system fonts | `PR_FONT_DIRECTWRITE` | DirectWrite | Windows | on |
 | system fonts | `PR_FONT_FONTCONFIG` | fontconfig | the Linux desktop | on |
+| system fonts | `PR_FONT_ANDROID` | Android's fonts.xml | Android, and the Linux desktop for its tests | on for Android |
 | gpu | `PR_GPU_METAL` | Metal 3 | Apple platforms | on |
 | gpu | `PR_GPU_METAL4` | Metal 4, for experiments | macOS | on |
 | gpu | `PR_GPU_D3D12` | Direct3D 12 | Windows | on |
