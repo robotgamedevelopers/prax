@@ -215,6 +215,12 @@ int main(int argc, char** argv) {
     features.page = kSidebar[0].page;
     for (int i = 1; i < argc; ++i)
         features.launchArguments.push(String(argv[i]));
+    for (const String& argument : features.launchArguments) {
+        if (argument == "--touch-pans") {
+            features.touchPans = true;
+            features.page = Page_Gestures;
+        }
+    }
     for (uint32_t i = 0; i < 4; ++i)
         prKitTabsInsert(features.controlTabs.tabs, features.nextTab++, i);
     // The system's fonts, or Standard14 where the build has no system to ask, as on the web.
