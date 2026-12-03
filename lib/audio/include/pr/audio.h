@@ -37,6 +37,7 @@ enum {
     PrAudioOutputBackend_Apple,     // Core Audio
     PrAudioOutputBackend_Windows,   // WASAPI
     PrAudioOutputBackend_Memory,    // keeps the samples in memory
+    PrAudioOutputBackend_AAudio,    // AAudio, Android's
     PrAudioOutputBackend_Count,
 };
 typedef uint8_t PrAudioOutputBackend;
