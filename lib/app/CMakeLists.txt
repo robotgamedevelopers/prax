@@ -138,6 +138,29 @@ if (PR_APP_WEB)
     pr_js_library(pr_app backends/web/src/app_web.js)
 endif()
 
+# The Android backend: a NativeActivity's window, input and lifecycle, over the NDK's native_app_glue, whose source it
+# builds.
+pr_backend(app android SHARED shared INCLUDE backends/android/include SOURCES
+    backends/android/src/android_input.cpp
+    backends/android/src/android_lifecycle.cpp
+    backends/android/src/app_android.cpp
+)
+if (PR_APP_ANDROID)
+    if (ANDROID_NDK)
+        set(android_glue ${ANDROID_NDK}/sources/android/native_app_glue)
+    else()
+        set(android_glue ${CMAKE_ANDROID_NDK}/sources/android/native_app_glue)
+    endif()
+    target_sources(pr_app PRIVATE ${android_glue}/android_native_app_glue.c)
+    set_source_files_properties(${android_glue}/android_native_app_glue.c PROPERTIES COMPILE_OPTIONS "${PR_NO_WARNINGS}")
+    target_include_directories(pr_app SYSTEM PUBLIC $<BUILD_INTERFACE:${android_glue}>)
+    target_link_libraries(pr_app PUBLIC android log)
+    # The glue's ANativeActivity_onCreate is the activity's entry, which nothing in the program calls, so the shared
+    # library of a program keeps it.
+    target_link_options(pr_app INTERFACE
+        "$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,SHARED_LIBRARY>:LINKER:--undefined=ANativeActivity_onCreate>")
+endif()
+
 # The selector for application backends. Programs and composition libraries link it.
 pr_select(app INCLUDE select/include SOURCES select/src/app_select.cpp)
 
@@ -148,13 +171,19 @@ if (PR_DEVELOP)
         tests/test_app_popup.cpp
     )
     target_link_libraries(app_tests PRIVATE prax::surface)
-    if (PR_APP_APPKIT OR PR_APP_UIKIT OR PR_APP_WIN32 OR PR_APP_WEB OR PR_APP_X11 OR PR_APP_WAYLAND)
+    if (PR_APP_APPKIT OR PR_APP_UIKIT OR PR_APP_WIN32 OR PR_APP_WEB OR PR_APP_X11 OR PR_APP_WAYLAND OR PR_APP_ANDROID)
         target_sources(app_tests PRIVATE
             backends/shared/tests/test_app_shared_data.cpp
             backends/shared/tests/test_app_shared_delivery.cpp
             backends/shared/tests/test_app_shared_displays.cpp
             backends/shared/tests/test_app_shared_events.cpp
             backends/shared/tests/test_app_shared_title_bar.cpp
+        )
+    endif()
+    if (PR_APP_ANDROID)
+        target_sources(app_tests PRIVATE
+            backends/android/tests/test_app_android_input.cpp
+            backends/android/tests/test_app_android_lifecycle.cpp
         )
     endif()
 endif()

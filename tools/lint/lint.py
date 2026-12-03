@@ -665,6 +665,12 @@ def check_anonymous_namespace(report, path, text):
 # A system facility's header belongs in the source that wraps the facility, because the rest of the library reaches
 # the facility only through that source.
 WRAPPERS = {
+    "lib/app/backends/android/src/android_input.cpp": {"android/input.h", "android/keycodes.h"},
+    "lib/app/backends/android/src/app_android.cpp": {"android/choreographer.h", "android/configuration.h",
+                                                     "android/input.h", "android/log.h", "android/looper.h",
+                                                     "android/native_activity.h", "android/native_window.h",
+                                                     "android_native_app_glue.h", "pthread.h"},
+    "lib/app/backends/android/tests/test_app_android_input.cpp": {"android/input.h", "android/keycodes.h"},
     "lib/app/backends/shared/src/app_shared_freedesktop.cpp": {"errno.h", "fcntl.h", "spawn.h", "stdio.h", "stdlib.h",
                                                                "string.h", "sys/stat.h", "sys/wait.h", "time.h",
                                                                "unistd.h"},
