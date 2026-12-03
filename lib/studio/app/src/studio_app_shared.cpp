@@ -139,6 +139,15 @@ void studioAppWindowClosed(StudioAppState* app, StudioWindowState* window) {
         prAppStop(app->app);
 }
 
+StudioWindowTargetAction studioWindowTargetAction(const StudioWindowTarget& target, uint32_t generation,
+        bool transparent, const PrSurface* PR_NULLABLE surface) {
+    if (surface == nullptr)
+        return StudioWindowTargetAction_Drop;
+    bool same = target.swapChain != nullptr && target.generation == generation && target.transparent == transparent &&
+        target.surface.kind == surface->kind && target.surface.handle == surface->handle;
+    return same ? StudioWindowTargetAction_Keep : StudioWindowTargetAction_Open;
+}
+
 void studioWindowTargetClose(StudioAppState* app, StudioWindowTarget* target) {
     if (app->device != nullptr)
         prGpuTextureRelease(app->device, target->rendered);
@@ -147,6 +156,7 @@ void studioWindowTargetClose(StudioAppState* app, StudioWindowTarget* target) {
     target->rendered = PrGpuTexture{};
     target->frame = nullptr;
     target->swapChain = nullptr;
+    target->surface = PrSurface{};
 }
 
 void studioWindowCloseDevice(StudioWindowState* window) {

@@ -10,6 +10,7 @@
 #include "pr/min_max.h"
 
 #include "gpu/backends/vulkan/src/vulkan_commands.h"
+#include "gpu/backends/vulkan/src/vulkan_features.h"
 #include "gpu/backends/vulkan/src/vulkan_memory.h"
 #include "gpu/backends/vulkan/src/vulkan_pipeline.h"
 #include "gpu/backends/vulkan/src/vulkan_platform.h"
@@ -73,16 +74,7 @@ void link(FeatureChain& chain, bool localRead) {
 
 // Sets the features that the backend needs in `chain`.
 void require(FeatureChain& chain) {
-    VkPhysicalDeviceFeatures& core = chain.features.features;
-    core.samplerAnisotropy = VK_TRUE;
-    core.independentBlend = VK_TRUE;
-    core.multiDrawIndirect = VK_TRUE;
-    core.drawIndirectFirstInstance = VK_TRUE;
-    core.depthBiasClamp = VK_TRUE;
-    core.fragmentStoresAndAtomics = VK_TRUE;
-    core.vertexPipelineStoresAndAtomics = VK_TRUE;
-    core.shaderStorageImageReadWithoutFormat = VK_TRUE;
-    core.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    chain.features.features = vulkanCoreFeaturesRequired();
     chain.vulkan11.shaderDrawParameters = VK_TRUE;
     chain.vulkan11.multiview = VK_TRUE;
     VkPhysicalDeviceVulkan12Features& v12 = chain.vulkan12;
@@ -396,13 +388,8 @@ PrStatus createDevice(VulkanDevice* d) {
     require(enabled);
     enabled.localRead.dynamicRenderingLocalRead = d->localRead;
     VkPhysicalDeviceFeatures& core = enabled.features.features;
-    core.fillModeNonSolid = supported.features.features.fillModeNonSolid;
-    core.dualSrcBlend = supported.features.features.dualSrcBlend;
-    core.textureCompressionBC = supported.features.features.textureCompressionBC;
-    core.textureCompressionETC2 = supported.features.features.textureCompressionETC2;
-    core.textureCompressionASTC_LDR = supported.features.features.textureCompressionASTC_LDR;
-    core.shaderInt64 = supported.features.features.shaderInt64;
-    core.shaderInt16 = supported.features.features.shaderInt16;
+    core = vulkanCoreFeaturesEnabled(supported.features.features);
+    d->vertexStores = core.vertexPipelineStoresAndAtomics;
     enabled.vulkan12.shaderFloat16 = supported.vulkan12.shaderFloat16;
     enabled.vulkan12.vulkanMemoryModel = supported.vulkan12.vulkanMemoryModel;
     enabled.vulkan12.vulkanMemoryModelDeviceScope = supported.vulkan12.vulkanMemoryModelDeviceScope;

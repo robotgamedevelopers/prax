@@ -122,6 +122,44 @@ TEST_CASE("an Android frame waits for a window, and the refresh of a frame the w
     CHECK(effects.scheduleFrame);
 }
 
+TEST_CASE("an Android insets change requests a frame, which waits while the activity has no window, and comes with one") {
+    // The activity reports its insets and its keyboard from Java at any time, also before its first window and in the
+    // background after its window went, and the backend requests a frame for each change (prAppAndroidSetInsets).
+    AndroidLifecycle state = androidLifecycleStart();
+    AndroidLifecycleEffects effects = androidLifecycleApply(state, AndroidCommand_RequestFrame);
+    CHECK(state.wanted);
+    CHECK(!state.scheduled);
+    CHECK(!effects.scheduleFrame);
+    CHECK(!effects.runFrame);
+    const AndroidCommand shown[] = {AndroidCommand_Start, AndroidCommand_Resume};
+    effects = applyAll(state, shown);
+    CHECK(!effects.scheduleFrame);
+    // The first window's first frame reports the insets.
+    effects = androidLifecycleApply(state, AndroidCommand_InitWindow);
+    CHECK(effects.scheduleFrame);
+    effects = androidLifecycleApply(state, AndroidCommand_Vsync);
+    CHECK(effects.runFrame);
+    CHECK(!state.wanted);
+
+    // In the background, after the window went, a change asks for nothing that the lifecycle's change did not.
+    const AndroidCommand hidden[] = {AndroidCommand_Pause, AndroidCommand_Stop, AndroidCommand_TermWindow};
+    applyAll(state, hidden);
+    REQUIRE(!state.window);
+    effects = androidLifecycleApply(state, AndroidCommand_RequestFrame);
+    CHECK(state.wanted);
+    CHECK(!state.scheduled);
+    CHECK(!effects.scheduleFrame);
+    CHECK(!effects.runFrame);
+    // The activity comes back with a new window, whose first frame reports the latest insets.
+    const AndroidCommand back[] = {AndroidCommand_Start, AndroidCommand_Resume};
+    applyAll(state, back);
+    effects = androidLifecycleApply(state, AndroidCommand_InitWindow);
+    CHECK(effects.scheduleFrame);
+    effects = androidLifecycleApply(state, AndroidCommand_Vsync);
+    CHECK(effects.runFrame);
+    CHECK(!state.wanted);
+}
+
 TEST_CASE("the destruction of the Android activity requests the window's close once, and ends the run") {
     AndroidLifecycle state = androidLifecycleStart();
     applyAll(state, {AndroidCommand_Start, AndroidCommand_InitWindow, AndroidCommand_Stop});

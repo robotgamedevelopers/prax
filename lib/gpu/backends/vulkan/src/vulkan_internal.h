@@ -441,6 +441,7 @@ struct VulkanCommands : GpuSharedCommands {
 struct VulkanLibrary : GpuSharedLibrary {
     VkShaderModule module;
     bool* readsHandles;             // by entry point: it reaches a variable of the bindless set
+    bool* storesFromVertex;         // by entry point: a vertex shader that may store (vulkanSpirvStoresFromVertex)
 };
 
 // An image of a swap chain, the texture that wraps it, and the semaphore that its present waits for.
@@ -492,6 +493,7 @@ struct VulkanDevice : GpuSharedDevice {
     bool surfaces;                  // the instance has VK_KHR_surface, so the device may present to a surface
     bool localRead;                 // true if a draw reads its target as an input attachment
     bool bindless;                  // has PrGpuFeatureFlag_Bindless
+    bool vertexStores;              // vertex shaders may store to storage (vertexPipelineStoresAndAtomics)
 
     // The application's functions for device memory, or null if the device allocates all of its memory.
     PrGpuVulkanAllocateFn PR_NULLABLE allocate;

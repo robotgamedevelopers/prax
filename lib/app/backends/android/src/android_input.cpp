@@ -426,4 +426,24 @@ uint32_t androidMotionEvents(AndroidPointers& pointers, const AndroidMotion& mot
     return out.count;
 }
 
+AndroidFrameInsets androidFrameInsets(const AndroidInsets& insets, PrVec2 pixels, float pixelRatio) {
+    AndroidFrameInsets frame{};
+    if (pixels.x <= 0 || pixels.y <= 0 || pixelRatio <= 0)
+        return frame;
+    auto clamped = [](int32_t inset, float extent) {
+        return inset <= 0 ? 0.0f : float(inset) < extent ? float(inset) : extent;
+    };
+    float bottom = clamped(insets.bottom, pixels.y);
+    frame.safeArea = PrAppInsets{
+        .top = clamped(insets.top, pixels.y) / pixelRatio,
+        .right = clamped(insets.right, pixels.x) / pixelRatio,
+        .bottom = bottom / pixelRatio,
+        .left = clamped(insets.left, pixels.x) / pixelRatio,
+    };
+    float ime = clamped(insets.ime, pixels.y);
+    if (ime > bottom)
+        frame.keyboard = PrRect{0, (pixels.y - ime) / pixelRatio, pixels.x / pixelRatio, pixels.y / pixelRatio};
+    return frame;
+}
+
 } // namespace pr_impl

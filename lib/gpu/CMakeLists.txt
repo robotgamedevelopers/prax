@@ -44,6 +44,7 @@ set_source_files_properties(backends/metal4/src/gpu_metal4.mm PROPERTIES COMPILE
 pr_backend(gpu vulkan INCLUDE backends/vulkan/include SOURCES
     backends/vulkan/src/gpu_vulkan.cpp
     backends/vulkan/src/vulkan_commands.cpp
+    backends/vulkan/src/vulkan_features.cpp
     backends/vulkan/src/vulkan_memory.cpp
     backends/vulkan/src/vulkan_pipeline.cpp
     backends/vulkan/src/vulkan_platform.cpp
@@ -122,6 +123,7 @@ if (PR_DEVELOP)
     endif()
     if (PR_GPU_VULKAN)
         target_sources(gpu_tests PRIVATE backends/vulkan/tests/test_gpu_vulkan.cpp
+                                         backends/vulkan/tests/test_gpu_vulkan_features.cpp
                                          backends/vulkan/tests/test_gpu_vulkan_memory.cpp)
         if (APPLE)
             target_sources(gpu_tests PRIVATE backends/vulkan/tests/test_gpu_vulkan_apple.mm)
