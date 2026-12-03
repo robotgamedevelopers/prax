@@ -427,7 +427,7 @@ using namespace pr_impl;
 // keyboard is attached its keys are the input and no shortcuts show, even while text is edited: the window keeps its
 // whole height.
 - (void)showShortcuts:(BOOL)show {
-    show = show && GCKeyboard.coalescedKeyboard == nil;
+    show = show && !uiKitHardwareKeyboard();
     UITextInputAssistantItem* item = self.inputAssistantItem;
     item.leadingBarButtonGroups = show ? _leadingShortcuts : @[];
     item.trailingBarButtonGroups = show ? _trailingShortcuts : @[];
@@ -435,7 +435,7 @@ using namespace pr_impl;
 #endif
 #if !TARGET_OS_TV
 - (void)hardwareKeyboardChanged:(NSNotification*)notification {
-    (void)notification;
+    if ([notification.name isEqualToString:GCKeyboardDidConnectNotification]) uiKitHardwareKeyboardAttached();
     [self showShortcuts:self.editing];
     if (self.isFirstResponder)
         [self reloadInputViews];

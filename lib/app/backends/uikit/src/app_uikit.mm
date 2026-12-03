@@ -611,7 +611,7 @@ using namespace pr_impl;
         };
     }
 #if !TARGET_OS_TV
-    frame.hardwareKeyboard = GCKeyboard.coalescedKeyboard != nil;
+    frame.hardwareKeyboard = uiKitHardwareKeyboard();
 #endif
     frame.preferences = prAppUserPreferencesDefault();
     PrAppUserPreferences& preferences = frame.preferences;
@@ -1112,6 +1112,9 @@ using namespace pr_impl;
     void (^keyboard)(PrUiKitHost*, NSNotification*) = ^(PrUiKitHost* host, NSNotification* note) {
         BOOL hiding = [note.name isEqualToString:UIKeyboardWillHideNotification];
         CGRect end = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+#if !TARGET_OS_TV
+        if (!hiding) uiKitKeyboardFrameSeen(CGRectGetHeight(end));
+#endif
         for (PrUiKitWindow* window in host.windows) {
             UIScreen* screen = uiKitScreenOf(host, window.view);
             window.keyboard = CGRectNull;
@@ -1228,3 +1231,28 @@ PrApp* prAppUiKitCreate(const PrAppOptions* options) {
     app->host = (__bridge_retained void*)host;
     return app;
 }
+
+#if !TARGET_OS_TV
+namespace pr_impl {
+
+// The system raised a full on-screen keyboard since a hardware keyboard was last attached (uiKitHardwareKeyboard).
+static bool gOnScreenKeyboardSeen = false;
+
+// The tallest bar of shortcuts and suggestions an iPad shows over a hardware keyboard, in points, with room to spare:
+// an on-screen keyboard is far taller (an iPhone's, the shortest, is over 200).
+constexpr double kShortcutsBarMax = 120;
+
+bool uiKitHardwareKeyboard() {
+    return GCKeyboard.coalescedKeyboard != nil && !gOnScreenKeyboardSeen;
+}
+
+void uiKitKeyboardFrameSeen(double height) {
+    if (height > kShortcutsBarMax) gOnScreenKeyboardSeen = true;
+}
+
+void uiKitHardwareKeyboardAttached() {
+    gOnScreenKeyboardSeen = false;
+}
+
+} // namespace pr_impl
+#endif
