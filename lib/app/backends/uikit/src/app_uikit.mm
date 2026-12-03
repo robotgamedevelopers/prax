@@ -14,6 +14,9 @@
 #include "app/backends/uikit/src/uikit_immersive.h"
 
 #import <QuartzCore/QuartzCore.h>
+#if !TARGET_OS_TV
+#import <GameController/GameController.h>
+#endif
 
 // The delegate of the application, which starts the run once UIKit has launched, and gives each scene its delegate.
 @interface PrUiKitAppDelegate : UIResponder <UIApplicationDelegate>
@@ -607,6 +610,9 @@ using namespace pr_impl;
             float(CGRectGetMaxX(keyboard)), float(CGRectGetMaxY(keyboard)),
         };
     }
+#if !TARGET_OS_TV
+    frame.hardwareKeyboard = GCKeyboard.coalescedKeyboard != nil;
+#endif
     frame.preferences = prAppUserPreferencesDefault();
     PrAppUserPreferences& preferences = frame.preferences;
     UITraitCollection* traits = view.traitCollection;
