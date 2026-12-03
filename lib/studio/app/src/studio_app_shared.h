@@ -66,16 +66,25 @@ struct StudioAppState {
 };
 
 // What a platform window renders with on its application's device, made on the device of `generation`: its swap chain,
-// which presents alpha if `transparent`, the frame of the renderer, and, where the swap chain holds more than 8-bit
-// sRGB, the texture of half floats that the list renders into.
+// which presents alpha if `transparent` and presents to `surface`, the frame of the renderer, and, where the swap chain
+// holds more than 8-bit sRGB, the texture of half floats that the list renders into.
 struct StudioWindowTarget {
     PrGpuSwapChain* PR_NULLABLE swapChain;
     PrDrawFrame* PR_NULLABLE frame;
     uint32_t generation;
     PrGpuSwapChainIntent intent;
     bool transparent;
+    PrSurface surface;
     PrGpuTexture rendered;
 };
+
+// What a frame does with a target's swap chain (studioWindowTargetAction).
+enum {
+    StudioWindowTargetAction_Keep,      // presents to the swap chain that the target has
+    StudioWindowTargetAction_Open,      // makes the swap chain, again if the target has one
+    StudioWindowTargetAction_Drop,      // drops the swap chain, if the target has one, and draws nothing
+};
+typedef uint8_t StudioWindowTargetAction;
 
 struct StudioWindowState;
 
@@ -177,6 +186,15 @@ void studioAppBeginWindowFrame(StudioAppState* app, StudioWindowState* window, d
 // Removes a window that closed from its application, which stops if the window was its last and its description says
 // so.
 void studioAppWindowClosed(StudioAppState* app, StudioWindowState* window);
+
+// Returns what a frame does with the target, on the device of `generation`, presenting alpha if `transparent`, for the
+// window's surface, or null while the window has none (prAppWindowSurface). The target keeps its swap chain while all
+// three are as they were. It makes the swap chain again for a new device, for a change to or from alpha, which costs
+// the compositor a blend, and for a different surface, such as the new native window that an Android activity gets when
+// it comes back from the background. While the window has no surface, the target drops its swap chain, and makes one
+// when a surface comes.
+StudioWindowTargetAction studioWindowTargetAction(const StudioWindowTarget& target, uint32_t generation,
+    bool transparent, const PrSurface* PR_NULLABLE surface);
 
 // Frees what the target made on the device of `app`.
 void studioWindowTargetClose(StudioAppState* app, StudioWindowTarget* target);

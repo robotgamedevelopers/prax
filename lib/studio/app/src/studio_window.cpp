@@ -54,27 +54,31 @@ void build(void* context, PrUi*, const PrUiRound*) {
 }
 
 // Makes the target's swap chain for `appWindow` with `intent`, presenting alpha if `transparent`, and its frame, on the
-// application's device, which is ready (studioAppMakeDevice). Returns why if the swap chain cannot be made.
+// application's device, which is ready (studioAppMakeDevice), or keeps the one that it has (studioWindowTargetAction).
+// Returns why if the swap chain cannot be made, or why the window has no surface.
 PrStatus openTarget(StudioAppState* app, StudioWindowTarget* target, PrAppWindow* appWindow, PrGpuSwapChainIntent intent,
         bool transparent) {
-    // Presenting alpha costs the compositor a blend, so that a change to or from it makes the swap chain again.
-    if (target->swapChain != nullptr && target->generation == app->generation && target->transparent == transparent)
+    PrSurface surface{};
+    PrStatus status = prAppWindowSurface(appWindow, &surface);
+    StudioWindowTargetAction action =
+        studioWindowTargetAction(*target, app->generation, transparent, status == PrStatus_Ok ? &surface : nullptr);
+    if (action == StudioWindowTargetAction_Keep)
         return PrStatus_Ok;
     studioWindowTargetClose(app, target);
-    PrSurface surface{};
+    if (action == StudioWindowTargetAction_Drop)
+        return status;
     PrGpuSwapChainFlags flags = transparent ? PrGpuSwapChainFlags(PrGpuSwapChainFlag_Transparent) : 0;
     PrGpuSwapChainDesc desc{.intent = intent, .flags = flags};
     target->intent = intent;
     target->transparent = transparent;
-    PrStatus status = prAppWindowSurface(appWindow, &surface);
-    if (status == PrStatus_Ok)
-        status = prGpuSwapChainCreate(app->device, &surface, &desc, &target->swapChain);
+    status = prGpuSwapChainCreate(app->device, &surface, &desc, &target->swapChain);
     if (status != PrStatus_Ok) {
         studioWindowTargetClose(app, target);
         return status;
     }
     target->frame = prDrawFrameCreate(app->renderer);
     target->generation = app->generation;
+    target->surface = surface;
     return PrStatus_Ok;
 }
 
