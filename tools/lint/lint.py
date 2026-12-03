@@ -696,6 +696,7 @@ WRAPPERS = {
     "lib/app/backends/x11/src/app_x11_display.cpp": {"stdlib.h", "string.h"},
     "lib/app/backends/x11/src/app_x11_input.cpp": {"stdlib.h"},
     "lib/app/backends/x11/src/app_x11_window.cpp": {"fcntl.h", "stdlib.h", "string.h", "unistd.h", "xcb/shape.h"},
+    "lib/audio/backends/aaudio/src/audio_aaudio.cpp": {"aaudio/AAudio.h", "android/log.h"},
     "lib/audio/backends/apple/src/audio_apple.cpp": {"AudioToolbox/AudioToolbox.h", "CoreAudio/CoreAudio.h",
                                                      "TargetConditionals.h"},
     "lib/audio/backends/windows/src/audio_windows.cpp": {"audioclient.h", "avrt.h", "mmdeviceapi.h", "mmreg.h",
