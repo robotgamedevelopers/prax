@@ -29,6 +29,10 @@ namespace {
 // The pointer id of the first touch. Touches count up from here, so that they never equal kPrAppPointerMouse.
 constexpr uint32_t kTouchPointerBase = 2;
 
+// The side of the field that a touch's pan moves over (PrAppOutput::touchPans), in points: far more than any drag and
+// its coast, from its middle, to which it returns after each.
+constexpr CGFloat kPanField = 1.0e6;
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Keys
 
@@ -251,7 +255,21 @@ using namespace pr_impl;
     CGFloat _rotation;                  // the rotation of the rotation that is under way, as last reported, in radians
     UIView* _noKeyboard;                // the empty input view that keeps the keyboard down
 #if !TARGET_OS_TV
+    // The system's shortcuts (undo, redo, paste) for the bar over the keyboard, which an iPad shows alone when a
+    // hardware keyboard is attached. They show only while text is edited.
+    NSArray<UIBarButtonItemGroup*>* _leadingShortcuts;
+    NSArray<UIBarButtonItemGroup*>* _trailingShortcuts;
+#endif
+#if !TARGET_OS_TV
     UIPointerInteraction* _pointer;
+
+    // A direct touch's pan (PrAppOutput::touchPans): a scroll view that shows nothing, whose pan recognizer is the
+    // view's, so that the drag and the coast after it are the system's. Its offset over its field is the pan's.
+    UIScrollView* _panner;
+    CGPoint _panned;                    // the offset that the last Scroll event reported
+    CGPoint _panAt;                     // where the finger last was, in the view
+    NSHashTable<UITouch*>* _caught;     // touches that stopped a coast, which are no pointer's
+    BOOL _centering;                    // the field is being returned to its middle, which is no scroll
 #endif
 
     // The text that an input method composes, or nil, and the selection within it.
@@ -283,6 +301,9 @@ using namespace pr_impl;
         self.spellCheckingType = UITextSpellCheckingTypeNo;
         self.caret = CGRectNull;
 #if !TARGET_OS_TV
+        _leadingShortcuts = self.inputAssistantItem.leadingBarButtonGroups;
+        _trailingShortcuts = self.inputAssistantItem.trailingBarButtonGroups;
+        [self showShortcuts:NO];
         UIHoverGestureRecognizer* hover =
             [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hovered:)];
         [self addGestureRecognizer:hover];
@@ -303,6 +324,24 @@ using namespace pr_impl;
             recognizer.delaysTouchesEnded = NO;
             [self addGestureRecognizer:recognizer];
         }
+        // A direct touch's drag, which pans when the output asks: the pan of a scroll view that shows nothing, so that
+        // the slop, the drag, the coast and the touch that stops it are the system's. The pan cancels the touch's
+        // pointer as it begins.
+        _caught = [NSHashTable weakObjectsHashTable];
+        _panner = [[UIScrollView alloc] initWithFrame:CGRectZero];
+        _panner.hidden = YES;
+        _panner.delegate = self;
+        _panner.scrollsToTop = NO;
+        _panner.bounces = NO;
+        _panner.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;  // no offset of its own
+        _panner.showsHorizontalScrollIndicator = NO;
+        _panner.showsVerticalScrollIndicator = NO;
+        _panner.contentSize = CGSizeMake(kPanField, kPanField);
+        [self recenterPan];
+        [self addSubview:_panner];
+        _panner.panGestureRecognizer.allowedTouchTypes = @[ @(UITouchTypeDirect) ];
+        _panner.panGestureRecognizer.allowedScrollTypesMask = 0;    // a trackpad's scrolls are `scrolled:`'s
+        [self addGestureRecognizer:_panner.panGestureRecognizer];
         _pointer = [[UIPointerInteraction alloc] initWithDelegate:self];
         [self addInteraction:_pointer];
         [self addInteraction:[[UIDropInteraction alloc] initWithDelegate:self]];
@@ -333,6 +372,9 @@ using namespace pr_impl;
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
+#if !TARGET_OS_TV
+    _panner.frame = self.bounds;
+#endif
     [self.owner layoutChanged];
 }
 - (void)safeAreaInsetsDidChange {
@@ -364,11 +406,23 @@ using namespace pr_impl;
     }
     self.returnKeyType = kind == PrAppTextInputKind_Search ? UIReturnKeySearch : UIReturnKeyDefault;
     self.secureTextEntry = kind == PrAppTextInputKind_Password;
+#if !TARGET_OS_TV
+    [self showShortcuts:editing];
+#endif
     if (self.isFirstResponder)
         [self reloadInputViews];
     else if (self.window != nil)
         [self becomeFirstResponder];
 }
+#if !TARGET_OS_TV
+// Shows the system's shortcuts over the keyboard, or none. With none and no suggestions (autocorrection is off), an iPad
+// with a hardware keyboard shows no bar at all, so a window that edits nothing has nothing at its foot.
+- (void)showShortcuts:(BOOL)show {
+    UITextInputAssistantItem* item = self.inputAssistantItem;
+    item.leadingBarButtonGroups = show ? _leadingShortcuts : @[];
+    item.trailingBarButtonGroups = show ? _trailingShortcuts : @[];
+}
+#endif
 - (void)deliver:(const PrAppEvent&)event {
     [self.owner deliver:event];
 }
@@ -446,7 +500,20 @@ using namespace pr_impl;
     }
 }
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+#if !TARGET_OS_TV
+    if (_panner.decelerating) {
+        [_panner setContentOffset:_panner.contentOffset animated:NO];
+        [self deliverPan:PrAppScrollPhase_End];
+        [self recenterPan];
+        for (UITouch* touch in touches) {
+            if (touch.type == UITouchTypeDirect)
+                [_caught addObject:touch];
+        }
+    }
+#endif
     for (UITouch* touch in touches) {
+        if ([self caught:touch])
+            continue;
         if (touch.type != UITouchTypeIndirectPointer) {
             uint32_t pointer = kTouchPointerBase + _nextTouch++;
             if (_touches.count == 0)
@@ -457,11 +524,19 @@ using namespace pr_impl;
     }
 }
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    for (UITouch* touch in touches)
-        [self deliver:touch kind:PrAppEventKind_PointerMove event:event];
+    for (UITouch* touch in touches) {
+        if (![self caught:touch])
+            [self deliver:touch kind:PrAppEventKind_PointerMove event:event];
+    }
 }
 - (void)endTouches:(NSSet<UITouch*>*)touches kind:(PrAppEventKind)kind event:(UIEvent*)event {
     for (UITouch* touch in touches) {
+        if ([self caught:touch]) {
+#if !TARGET_OS_TV
+            [_caught removeObject:touch];
+#endif
+            continue;
+        }
         [self deliver:touch kind:kind event:event];
         [_touches removeObjectForKey:touch];
     }
@@ -474,7 +549,69 @@ using namespace pr_impl;
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     [self endTouches:touches kind:PrAppEventKind_PointerCancel event:event];
 }
+// True if `touch` stopped a coasting pan, and so is no pointer's.
+- (BOOL)caught:(UITouch*)touch {
 #if !TARGET_OS_TV
+    return [_caught containsObject:touch];
+#else
+    (void)touch;
+    return NO;
+#endif
+}
+#if !TARGET_OS_TV
+
+// --- Touch pans ---
+
+// Returns the pan's field to its middle, which reports no scroll.
+- (void)recenterPan {
+    _centering = YES;
+    _panner.contentOffset = CGPointMake(kPanField / 2, kPanField / 2);
+    _centering = NO;
+    _panned = _panner.contentOffset;
+}
+// Reports the pan's move since the last report, as a Scroll of `phase` where the finger last was.
+- (void)deliverPan:(PrAppScrollPhase)phase {
+    CGPoint offset = _panner.contentOffset;
+    PrAppEvent event{};
+    event.kind = PrAppEventKind_Scroll;
+    event.time = uiKitUptime();
+    event.scroll.position = PrVec2{float(_panAt.x), float(_panAt.y)};
+    event.scroll.delta = PrVec2{float(offset.x - _panned.x), float(offset.y - _panned.y)};
+    event.scroll.unit = PrAppScrollUnit_Pixel;
+    event.scroll.phase = phase;
+    _panned = offset;
+    [self deliver:event];
+}
+// A drag pans only while the output asks; otherwise it stays the pointer's.
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer*)recognizer {
+    if (recognizer == _panner.panGestureRecognizer)
+        return self.touchPans;
+    return [super gestureRecognizerShouldBegin:recognizer];
+}
+- (void)scrollViewWillBeginDragging:(UIScrollView*)scrollView {
+    (void)scrollView;
+    _panAt = [_panner.panGestureRecognizer locationInView:self];
+    [self deliverPan:PrAppScrollPhase_Begin];
+}
+- (void)scrollViewDidScroll:(UIScrollView*)scrollView {
+    (void)scrollView;
+    if (_centering || CGPointEqualToPoint(_panner.contentOffset, _panned))
+        return;
+    if (_panner.dragging && !_panner.decelerating)
+        _panAt = [_panner.panGestureRecognizer locationInView:self];
+    [self deliverPan:_panner.decelerating ? PrAppScrollPhase_Momentum : PrAppScrollPhase_Change];
+}
+- (void)scrollViewDidEndDragging:(UIScrollView*)scrollView willDecelerate:(BOOL)decelerate {
+    (void)scrollView;
+    [self deliverPan:PrAppScrollPhase_End];
+    if (!decelerate)
+        [self recenterPan];
+}
+- (void)scrollViewDidEndDecelerating:(UIScrollView*)scrollView {
+    (void)scrollView;
+    [self deliverPan:PrAppScrollPhase_End];
+    [self recenterPan];
+}
 
 // The mouse pointer's moves while no button is down: its entry, its moves and its exit.
 - (void)hovered:(UIHoverGestureRecognizer*)recognizer {
