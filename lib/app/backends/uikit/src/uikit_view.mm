@@ -8,6 +8,9 @@
 #include "app/backends/uikit/src/app_uikit.h"
 
 #import <QuartzCore/QuartzCore.h>
+#if !TARGET_OS_TV
+#import <GameController/GameController.h>
+#endif
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 // A position in the text that an input method composes: the UTF-16 offset from its start.
@@ -304,6 +307,10 @@ using namespace pr_impl;
         _leadingShortcuts = self.inputAssistantItem.leadingBarButtonGroups;
         _trailingShortcuts = self.inputAssistantItem.trailingBarButtonGroups;
         [self showShortcuts:NO];
+        // A hardware keyboard attached or detached shows or hides the shortcuts while text is edited (showShortcuts).
+        for (NSNotificationName name in @[GCKeyboardDidConnectNotification, GCKeyboardDidDisconnectNotification])
+            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(hardwareKeyboardChanged:) name:name
+                                                     object:nil];
         UIHoverGestureRecognizer* hover =
             [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hovered:)];
         [self addGestureRecognizer:hover];
@@ -416,11 +423,23 @@ using namespace pr_impl;
 }
 #if !TARGET_OS_TV
 // Shows the system's shortcuts over the keyboard, or none. With none and no suggestions (autocorrection is off), an iPad
-// with a hardware keyboard shows no bar at all, so a window that edits nothing has nothing at its foot.
+// with a hardware keyboard shows no bar at all, so a window that edits nothing has nothing at its foot. While a hardware
+// keyboard is attached its keys are the input and no shortcuts show, even while text is edited: the window keeps its
+// whole height.
 - (void)showShortcuts:(BOOL)show {
+    show = show && !uiKitHardwareKeyboard();
     UITextInputAssistantItem* item = self.inputAssistantItem;
     item.leadingBarButtonGroups = show ? _leadingShortcuts : @[];
     item.trailingBarButtonGroups = show ? _trailingShortcuts : @[];
+}
+#endif
+#if !TARGET_OS_TV
+- (void)hardwareKeyboardChanged:(NSNotification*)notification {
+    if ([notification.name isEqualToString:GCKeyboardDidConnectNotification]) uiKitHardwareKeyboardAttached();
+    [self showShortcuts:self.editing];
+    if (self.isFirstResponder)
+        [self reloadInputViews];
+    [self.owner requestFrame];
 }
 #endif
 - (void)deliver:(const PrAppEvent&)event {
