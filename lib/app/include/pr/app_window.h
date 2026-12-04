@@ -197,9 +197,10 @@ typedef struct PrAppTitleBarRegion {
 // `safeArea` is the part of the content that is clear of the system's interface and of the display's shape, such as a
 // notch or a home indicator. `keyboard` is the part of the content that the on-screen keyboard covers, or empty.
 // `hardwareKeyboard` is true while a hardware keyboard is attached to a device that also has an on-screen one (an iPad's
-// or an iPhone's, by Bluetooth, USB or a Smart Connector): its keys are the input, and no on-screen keyboard rises.
-// It is false once the system raises its on-screen keyboard anyway (it is not using that keyboard for text, as with
-// the Simulator's Mac keyboard), until a keyboard is attached again.
+// or an iPhone's, by Bluetooth, USB or a Smart Connector; an Android tablet's or phone's, as its Configuration says):
+// its keys are the input, and no on-screen keyboard rises. On UIKit it is false once the system raises its on-screen
+// keyboard anyway (it is not using that keyboard for text, as with the Simulator's Mac keyboard), until a keyboard is
+// attached again.
 typedef struct PrAppFrame {
     double time;                // seconds, from a monotonic clock
     double delta;               // seconds since the window's previous frame, or zero for its first

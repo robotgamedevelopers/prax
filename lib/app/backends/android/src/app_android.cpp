@@ -208,7 +208,7 @@ void command(AndroidApp* app, AndroidCommand command);
 
 // Returns the frame as the window is now. The safe area and the keyboard are the insets that the activity reported
 // (androidFrameInsets), and until it reports any, the safe area is the content rect that the glue reports, which the
-// system's bars leave.
+// system's bars leave. The hardware keyboard is the one the activity last reported (prAppAndroidSetHardwareKeyboard).
 PrAppFrame frameNow(AndroidWindow* window) {
     AndroidApp* app = window->app;
     float ratio = app->config.pixelRatio;
@@ -222,6 +222,7 @@ PrAppFrame frameNow(AndroidWindow* window) {
     frame.display.pixelRatio = ratio;
     frame.preferences = prAppUserPreferencesDefault();
     frame.preferences.colorScheme = app->config.dark ? PrAppColorScheme_Dark : PrAppColorScheme_Light;
+    frame.hardwareKeyboard = app->hardwareKeyboard;
     if (app->hasInsets) {
         AndroidFrameInsets insets = androidFrameInsets(app->insets, pixels, ratio);
         frame.safeArea = insets.safeArea;

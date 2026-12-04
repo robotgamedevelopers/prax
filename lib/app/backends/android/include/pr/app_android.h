@@ -94,9 +94,9 @@ void prAppAndroidTextInput(PrApp* app, PrAppEventKind kind, PrStringView text, P
 void prAppAndroidSetInsets(PrApp* app, int32_t left, int32_t top, int32_t right, int32_t bottom, int32_t ime);
 
 // Whether a hardware keyboard is attached, which the activity reads from its Configuration's keyboard and
-// hardKeyboardHidden. Prax's API has no such fact for any platform, so the backend keeps it for the program to read
-// (prAppAndroidHardwareKeyboard). Any thread may call it, and a change arrives on the application's thread and requests
-// a frame.
+// hardKeyboardHidden. The backend keeps it for the program, as each frame's hardwareKeyboard (PrAppFrame) and as
+// prAppAndroidHardwareKeyboard. Any thread may call it, and a change arrives on the application's thread and requests a
+// frame.
 void prAppAndroidSetHardwareKeyboard(PrApp* app, bool attached);
 
 // Returns whether a hardware keyboard is attached, as the change that last arrived on the application's thread says, or
