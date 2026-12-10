@@ -71,17 +71,7 @@ constexpr PrBackendInterface kInterface{
     .built = builtMask(),
 };
 
-} // namespace
-
-} // namespace pr_impl
-
-using namespace pr_impl;
-
-const PrBackendInterface* prAppSelectInterface(void) {
-    return &kInterface;
-}
-
-static PrApp* PR_NULLABLE createApp(PrAppBackend backend, const PrAppOptions& chosen) {
+PrApp* PR_NULLABLE createApp(PrAppBackend backend, const PrAppOptions& chosen) {
     (void)chosen;
     switch (backend) {
 #if defined(PR_APP_HAS_APPKIT)
@@ -107,6 +97,16 @@ static PrApp* PR_NULLABLE createApp(PrAppBackend backend, const PrAppOptions& ch
 #endif
         default: return nullptr;
     }
+}
+
+} // namespace
+
+} // namespace pr_impl
+
+using namespace pr_impl;
+
+const PrBackendInterface* prAppSelectInterface(void) {
+    return &kInterface;
 }
 
 PrApp* PR_NULLABLE prAppCreate(PrAppBackend backend, const PrAppOptions* PR_NULLABLE options) {

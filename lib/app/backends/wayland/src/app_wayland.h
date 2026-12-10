@@ -90,10 +90,12 @@ struct WaylandApp : AppLinux {
     zwp_relative_pointer_manager_v1* PR_NULLABLE relativePointers;
     xdg_activation_v1* PR_NULLABLE activation;
     zxdg_output_manager_v1* PR_NULLABLE outputManager;
+
     // wlr-layer-shell, which wlroots compositors (sway, river, labwc), Hyprland and KDE offer and GNOME does not. With
     // it, an Overlay window is a layer surface (app_wayland_window.cpp).
     zwlr_layer_shell_v1* PR_NULLABLE layerShell;
     uint32_t layerShellVersion;
+
     wl_seat* PR_NULLABLE seat;
     uint32_t seatVersion;
     wl_pointer* PR_NULLABLE seatPointer;
