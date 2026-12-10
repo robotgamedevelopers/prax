@@ -1,0 +1,56 @@
+# robotgamedevelopers/prax
+
+This is robotgamedevelopers' maintained fork of [pdoane/prax](https://github.com/pdoane/prax), Patrick Doane's Prax
+library.
+
+## Why it exists
+
+Upstream is public, and Patrick reviews every line and tests on devices. He is not ready to take our Linux and Android
+work yet, and asked us to keep it in a fork of our own until he is. This is that fork.
+
+## What `main` is
+
+`main` is upstream's `main` plus the branches below, each merged with a merge commit that names it. Each branch is also
+an open pull request against upstream, by the number given.
+
+| Branch | Upstream PR | What it adds |
+| --- | --- | --- |
+| `rowan/clang-cl-warning-flags` | #184 | The build gives clang-cl MSVC's warning options, not GCC's. |
+| `rowan/gcc-trivially-destructible-fallback` | #183 | `type_traits.h` falls back to `__has_trivial_destructor` on GCC before 16. |
+| `download-retries` | #178 | A dependency's download is retried when it fails. |
+| `pr/slang-stamp` | #171 | `pr_slang` has a stamp output, so a no-op rebuild compiles no shader under MSBuild or Make. |
+| `pr/d3d-skip-software-adapters` | #173 | The D3D backends pass over adapters that render in software. |
+| `pr/surface-depth-names` | #172 | A session's depth range is `nearDistance` and `farDistance`, which `windows.h` does not define away. |
+| `pr/vulkan-vertex-stores-optional` | #174 | Vulkan: stores from the vertex stage are optional, for mobile GPUs without them. |
+| `appkit-modifier-repeat` | #137 | AppKit: a modifier's `flagsChanged` no longer asks whether it repeats. |
+| `pr/uikit-no-shortcuts-bar` | #175 | UIKit: no shortcuts bar while nothing is edited. |
+| `pr/uikit-hardware-keyboard` | #177 | UIKit: the frame says when a hardware keyboard is the input (on top of #175). |
+| `pr/uikit-touch-pan` | #176 | UIKit: a finger's drag pans, as Scroll events with the system's coast. |
+| `linux-split-112` | #179 | Linux: the X11 and Wayland app backends, Vulkan surfaces for both, and fontconfig system fonts. |
+| `android-surface-split` | #180 | Android: an `ANativeWindow` surface, presented by Vulkan. |
+| `android-font-split` | #181 | Android: system fonts from `/system/etc/fonts.xml`. |
+| `android-audio-aaudio` | #182 | Android: an AAudio audio backend. |
+
+Where two branches change the same lines (the Linux and Android surfaces and fonts), the merge keeps both.
+
+## How to update
+
+1. `git fetch upstream` (`upstream` is `https://github.com/pdoane/prax.git`, fetch only).
+2. Merge `upstream/main` into `main` with a merge commit. Never rebase or force-push `main`: other repositories pin its
+   commits.
+3. Run CI again (`.github/workflows/ci.yml`, by `workflow_dispatch`, or `./dev.sh ci` on a build machine), and build the
+   Linux and Android targets, which upstream's CI does not cover.
+4. When upstream merges one of the pull requests above, remove its row here.
+
+A new change is made on a branch of its own from `main`, merged here, and added to the table.
+
+## Rules
+
+- Fixes to our work are made here. They are offered upstream as pull requests when Patrick is ready for them.
+- We never push to `pdoane/prax`. It is read-only to us.
+- Upstream's files are changed only by the branches above, so that each change stays a pull request Patrick can read.
+
+## Licence
+
+Unchanged: MIT OR Apache-2.0, as upstream (`LICENSE-MIT`, `LICENSE-APACHE`). The licence files are upstream's,
+untouched.
