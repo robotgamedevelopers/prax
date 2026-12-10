@@ -130,6 +130,35 @@ TEST_CASE("a presenter's swap chain over a Wayland surface presents the newest f
     CHECK(drawPresenterSwapChainDesc(xcb, vsync) == vsync);
 }
 
+TEST_CASE("a presenter's swap chain follows the window's surface, dropped while it has none and made for a new one") {
+    // Two native windows of one window, as an Android activity's native window goes with the background and a new one
+    // comes with the foreground.
+    int first = 0;
+    int second = 0;
+    PrSurface before{.kind = PrSurfaceKind_AndroidWindow, .handle = &first};
+    PrSurface after{.kind = PrSurfaceKind_AndroidWindow, .handle = &second};
+    PrSurface none{};
+
+    // A presenter is created with a swap chain, which the frames after keep while the surface stays.
+    CHECK(drawPresenterSurfaceAction(true, before, before) == DrawPresenterSurfaceAction_Keep);
+    PrSurface copy = before;
+    CHECK(drawPresenterSurfaceAction(true, before, copy) == DrawPresenterSurfaceAction_Keep);
+    // The window goes to the background, and its surface with it: the swap chain is dropped, and stays dropped.
+    CHECK(drawPresenterSurfaceAction(true, before, none) == DrawPresenterSurfaceAction_Drop);
+    CHECK(drawPresenterSurfaceAction(false, none, none) == DrawPresenterSurfaceAction_Drop);
+    // It comes back with a new surface, which gets a swap chain of its own, kept after.
+    CHECK(drawPresenterSurfaceAction(false, none, after) == DrawPresenterSurfaceAction_Make);
+    CHECK(drawPresenterSurfaceAction(true, after, after) == DrawPresenterSurfaceAction_Keep);
+    // A presenter whose swap chain could not be made makes it again, even for the surface it tried.
+    CHECK(drawPresenterSurfaceAction(false, none, before) == DrawPresenterSurfaceAction_Make);
+
+    // A new surface makes the swap chain again even when no frame saw the old one go.
+    CHECK(drawPresenterSurfaceAction(true, after, before) == DrawPresenterSurfaceAction_Make);
+    // So does a surface of another kind with the same handle.
+    PrSurface other{.kind = PrSurfaceKind_Wayland, .handle = &second};
+    CHECK(drawPresenterSurfaceAction(true, after, other) == DrawPresenterSurfaceAction_Make);
+}
+
 // The tests that draw on the platform's GPU, which a run without one skips (harness::gpuTests).
 TEST_SUITE_BEGIN("gpu" * doctest::skip(!gpuTests()));
 

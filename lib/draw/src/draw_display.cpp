@@ -5,6 +5,7 @@
 
 #include "pr/align.h"
 #include "pr/alloc.h"
+#include "pr/atomic.h"
 #include "pr/color_space.h"
 #include "pr/float16.h"
 #include "pr/image.h"
@@ -36,16 +37,21 @@ struct DrawDisplay {
     PrGpuTexture tables[3];
 };
 
-// A presenter (PrDrawPresenter). `mapped` is the half-float texture that frames render into while the swap chain needs
-// mapping (prDrawDisplayRender). `capture` and `captureContext` belong to the latest capture request.
+// A presenter (PrDrawPresenter). `swapChain` presents to `surface`, as `desc` asked, and is null while the presenter
+// has no surface (prDrawPresenterSetSurface). `mapped` is the half-float texture that frames render into while the swap
+// chain needs mapping (prDrawDisplayRender). `capture` and `captureContext` belong to the latest capture request, and
+// `capturing` says that it is not answered yet, which the device's thread clears as it answers.
 struct DrawPresenter {
     PrDrawRenderer* renderer;
     PrDrawDisplay* display;
-    PrGpuSwapChain* swapChain;
+    PrGpuSwapChain* PR_NULLABLE swapChain;
+    PrSurface surface;
+    PrGpuSwapChainDesc desc;
     PrDrawFrame* frame;
     PrGpuTexture mapped;
     PrDrawCaptureFn PR_NULLABLE capture;
     void* PR_NULLABLE captureContext;
+    Atomic<bool> capturing;
 };
 
 namespace {
@@ -190,8 +196,19 @@ PrColorSpace writtenSpace(PrGpuSwapChainInfo info) {
 // Passes the texels of a captured frame to the presenter's capture.
 void captured(void* PR_NULLABLE context, PrPixelView texels, PrGpuSwapChainInfo info) {
     DrawPresenter* presenter = static_cast<DrawPresenter*>(context);
-    if (presenter->capture != nullptr)
+    if (presenter->capturing.exchange(false) && presenter->capture != nullptr)
         prDrawCaptureConvert(texels, info, presenter->capture, presenter->captureContext);
+}
+
+// Frees the presenter's swap chain, if it has one, once the frames in flight are done. A capture request that no frame
+// took stays the presenter's, for the next swap chain to take.
+void dropSwapChain(DrawPresenter* presenter) {
+    if (presenter->swapChain != nullptr) {
+        prGpuSwapChainCancelCapture(presenter->swapChain);
+        prGpuSwapChainDestroy(presenter->swapChain);
+    }
+    presenter->swapChain = nullptr;
+    presenter->surface = PrSurface{};
 }
 
 } // namespace
@@ -201,6 +218,13 @@ PrGpuSwapChainDesc drawPresenterSwapChainDesc(PrSurface surface, const PrGpuSwap
     if (surface.kind == PrSurfaceKind_Wayland && desc.sync == PrGpuSwapChainSync_Vsync)
         desc.sync = PrGpuSwapChainSync_Latest;
     return desc;
+}
+
+DrawPresenterSurfaceAction drawPresenterSurfaceAction(bool hasSwapChain, PrSurface held, PrSurface surface) {
+    if (surface.handle == nullptr)
+        return DrawPresenterSurfaceAction_Drop;
+    bool same = hasSwapChain && held.kind == surface.kind && held.handle == surface.handle;
+    return same ? DrawPresenterSurfaceAction_Keep : DrawPresenterSurfaceAction_Make;
 }
 
 } // namespace pr_impl
@@ -330,6 +354,9 @@ PrStatus prDrawPresenterCreate(const PrDrawPresenterDesc* desc, PrDrawPresenter*
     presenter->renderer = desc->renderer;
     presenter->display = desc->display;
     presenter->swapChain = swapChain;
+    presenter->surface = desc->surface;
+    presenter->desc = desc->swapChain;
+    presenter->capturing.storeRelaxed(false);
     presenter->frame = prDrawFrameCreate(desc->renderer);
     *out = presenter;
     return PrStatus_Ok;
@@ -338,17 +365,44 @@ PrStatus prDrawPresenterCreate(const PrDrawPresenterDesc* desc, PrDrawPresenter*
 void prDrawPresenterDestroy(PrDrawPresenter* PR_NULLABLE presenter) {
     if (presenter == nullptr)
         return;
-    prGpuSwapChainDestroy(presenter->swapChain);
+    dropSwapChain(presenter);
     prGpuTextureRelease(presenter->display->device, presenter->mapped);
     prDrawFrameDestroy(presenter->frame);
     prMemoryFree(presenter);
 }
 
+PrStatus prDrawPresenterSetSurface(PrDrawPresenter* presenter, PrSurface surface) {
+    bool hasSwapChain = presenter->swapChain != nullptr;
+    DrawPresenterSurfaceAction action = drawPresenterSurfaceAction(hasSwapChain, presenter->surface, surface);
+    if (action == DrawPresenterSurfaceAction_Keep)
+        return PrStatus_Ok;
+    dropSwapChain(presenter);
+    if (action == DrawPresenterSurfaceAction_Drop) {
+        // No frame can be captured without a swap chain.
+        if (presenter->capturing.exchange(false) && presenter->capture != nullptr)
+            presenter->capture(presenter->captureContext, PrPixelView{});
+        return PrStatus_InvalidState;
+    }
+    PrGpuSwapChainDesc swapChainDesc = drawPresenterSwapChainDesc(surface, presenter->desc);
+    PrGpuSwapChain* swapChain = nullptr;
+    PrStatus status = prGpuSwapChainCreate(presenter->display->device, surface, &swapChainDesc, &swapChain);
+    if (status != PrStatus_Ok)
+        return status;
+    presenter->swapChain = swapChain;
+    presenter->surface = surface;
+    if (presenter->capturing.load())
+        prGpuSwapChainRequestCapture(swapChain, captured, presenter);
+    return PrStatus_Ok;
+}
+
 void prDrawPresenterWait(PrDrawPresenter* presenter) {
-    prGpuSwapChainWait(presenter->swapChain);
+    if (presenter->swapChain != nullptr)
+        prGpuSwapChainWait(presenter->swapChain);
 }
 
 PrStatus prDrawPresenterPresent(PrDrawPresenter* presenter, const PrDrawPresentDesc* desc) {
+    if (presenter->swapChain == nullptr)
+        return PrStatus_InvalidState;
     PrGpuSwapChainFrame acquired{};
     PrStatus status = prGpuSwapChainAcquire(presenter->swapChain, desc->extent, &acquired);
     if (status != PrStatus_Ok)
@@ -399,5 +453,11 @@ void prDrawCaptureConvert(PrPixelView texels, PrGpuSwapChainInfo info, PrDrawCap
 void prDrawPresenterRequestCapture(PrDrawPresenter* presenter, PrDrawCaptureFn capture, void* PR_NULLABLE context) {
     presenter->capture = capture;
     presenter->captureContext = context;
+    if (presenter->swapChain == nullptr) {
+        presenter->capturing.store(false);
+        capture(context, PrPixelView{});
+        return;
+    }
+    presenter->capturing.store(true);
     prGpuSwapChainRequestCapture(presenter->swapChain, captured, presenter);
 }

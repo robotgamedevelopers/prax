@@ -117,13 +117,27 @@ PrStatus prDrawPresenterCreate(const PrDrawPresenterDesc* desc, PrDrawPresenter*
 // Waits for the frames in flight, then frees the presenter and its swap chain.
 void prDrawPresenterDestroy(PrDrawPresenter* PR_NULLABLE presenter);
 
+// Makes the presenter present to `surface`, with the swap chain description that it was created with. A window's
+// surface can change while the window lives, as an Android activity's native window goes while the activity is in the
+// background and a new one comes when it resumes, so an application passes its window's surface (prAppWindowSurface)
+// before each frame. The presenter keeps its swap chain while `surface` is the surface that it presents to (the same
+// kind and handle). For any other, it waits for its frames in flight, frees its swap chain and creates one that
+// presents to `surface`, which must outlive the presenter or the next such call. A surface whose handle is null, which
+// a window gives while it has none, frees the swap chain, and the presenter presents nothing until a call gives it a
+// surface again. Returns Ok while the presenter has a swap chain for `surface`, InvalidState for a surface whose handle
+// is null, and otherwise what prGpuSwapChainCreate returns, after which the presenter has no swap chain. A capture
+// request that no frame took moves to the new swap chain, and is answered with no pixels once the presenter has none.
+PrStatus prDrawPresenterSetSurface(PrDrawPresenter* presenter, PrSurface surface);
+
 // Waits until the swap chain can take another frame (prGpuSwapChainWait). An application that calls this before it
-// reads input and builds a frame builds the frame from the latest input.
+// reads input and builds a frame builds the frame from the latest input. Returns at once while the presenter has no
+// swap chain (prDrawPresenterSetSurface).
 void prDrawPresenterWait(PrDrawPresenter* presenter);
 
 // Acquires the swap chain's next frame, renders the frame that `desc` describes into it (prDrawDisplayRender), and
 // presents and submits it. Returns what prGpuSwapChainAcquire or prDrawDisplayRender returns, and InvalidState if the
-// device cannot begin a command buffer. Nothing is presented on failure.
+// device cannot begin a command buffer or the presenter has no swap chain (prDrawPresenterSetSurface). Nothing is
+// presented on failure.
 PrStatus prDrawPresenterPresent(PrDrawPresenter* presenter, const PrDrawPresentDesc* desc);
 
 // Returns the counts of the work that preparing the last presented frame produced (prDrawFrameStats).
@@ -141,7 +155,7 @@ void prDrawCaptureConvert(PrPixelView texels, PrGpuSwapChainInfo info, PrDrawCap
 
 // Captures the next frame that the presenter presents (prGpuSwapChainRequestCapture). That frame renders into a texture
 // that the swap chain owns and is not shown. A second request before that frame replaces the first. The presenter must
-// outlive the call to `capture`.
+// outlive the call to `capture`. While the presenter has no swap chain, `capture` is called at once with no pixels.
 void prDrawPresenterRequestCapture(PrDrawPresenter* presenter, PrDrawCaptureFn capture, void* PR_NULLABLE context);
 
 #if defined(__cplusplus)
