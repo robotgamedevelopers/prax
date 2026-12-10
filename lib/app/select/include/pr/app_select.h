@@ -22,6 +22,7 @@ enum {
     PrAppBackend_UiKit,
     PrAppBackend_Win32,
     PrAppBackend_Web,
+    PrAppBackend_Android,
     PrAppBackend_Count,
 };
 typedef uint8_t PrAppBackend;

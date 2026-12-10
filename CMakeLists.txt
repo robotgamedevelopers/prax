@@ -259,6 +259,7 @@ pr_backend_option(PR_APP_APPKIT "lib/app's AppKit backend" "${PR_MACOS}" "${PR_M
 pr_backend_option(PR_APP_UIKIT "lib/app's UIKit backend" "${PR_UIKIT}" "${PR_UIKIT}")
 pr_backend_option(PR_APP_WIN32 "lib/app's Win32 backend" "${WIN32}" "${WIN32}")
 pr_backend_option(PR_APP_WEB "lib/app's web backend" "${EMSCRIPTEN}" "${EMSCRIPTEN}")
+pr_backend_option(PR_APP_ANDROID "lib/app's Android backend" "${ANDROID}" "${ANDROID}")
 pr_backend_option(PR_AUDIO_APPLE "lib/audio's Core Audio backend" "${APPLE}" "${APPLE}")
 pr_backend_option(PR_AUDIO_WINDOWS "lib/audio's WASAPI backend" "${WIN32}" "${WIN32}")
 pr_backend_option(PR_AUDIO_MEMORY "lib/audio's memory backend" ON ON)
