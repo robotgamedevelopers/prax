@@ -44,13 +44,23 @@ Merged from the branch `nexus-v2-upstream`, where this work is ported onto upstr
 | Wayland hidden frame | d543a954 | A hidden frame's first window geometry is never empty. |
 | Wayland overlay | 780f7f31, 37db93ab, 44f18c61 | An Overlay window is a layer surface where the compositor has wlr-layer-shell. |
 
+### Also carried: the two presenter fixes, cut again for `lib/draw`
+
+Their old files (`lib/studio/app`) no longer exist upstream, so both were cut again against
+`lib/draw/src/draw_display.cpp` (branch `nexus-v2-upstream-recut`):
+
+- e33c3b72, "draw: a presenter over a Wayland surface presents the newest frame" (was c396c417).
+- d270d583, "draw: a presenter's swap chain follows its window's surface" (was 8dbacfad). New public call
+  `prDrawPresenterSetSurface`; an app calls it before each frame with `prAppWindowSurface(window)`.
+
 ### Owed
 
-Not here yet. Their files (`lib/studio/app`) no longer exist upstream, so each must be cut again against
-`lib/draw/src/draw_display.cpp`; no port exists.
-
-- c396c417, "Studio: a Wayland window's swap chain presents the newest frame".
-- 8dbacfad, "Studio: a window's swap chain follows its surface".
+- A Linux desktop job and an Android job in this fork's CI: upstream's matrix has neither, so that work is
+  built only on a fleet bench today. Android has not been built anywhere (no bench has an NDK).
+- Linux build faults in upstream's own code, found building this line on Ubuntu (clang 21, GCC 15):
+  `process_posix.cpp:169` (`extern char** environ` inside an anonymous namespace), `test_wasm_js.cpp:241`
+  (unreachable code), and sign-conversion and shadow warnings under GCC in `format.cpp`, `image_process.cpp`
+  and `texture*.cpp`. Five targets that link `libpr_process_posix.a` fail to link until the first is fixed.
 
 ### Not carried
 
