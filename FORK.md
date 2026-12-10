@@ -33,6 +33,30 @@ an open pull request against upstream, by the number given.
 
 Where two branches change the same lines (the Linux and Android surfaces and fonts), the merge keeps both.
 
+### Also carried (no upstream PR yet)
+
+Merged from the branch `nexus-v2-upstream`, where this work is ported onto upstream's split backend layout.
+
+| Work | Commits | What it adds |
+| --- | --- | --- |
+| Android app backend | afe99f7b, 41e807c2 | `lib/app`'s Android backend over NativeActivity, with insets and the keyboard. |
+| Wayland re-role | cea8bfe9 | A surface has no buffer when it takes its role again. |
+| Wayland hidden frame | d543a954 | A hidden frame's first window geometry is never empty. |
+| Wayland overlay | 780f7f31, 37db93ab, 44f18c61 | An Overlay window is a layer surface where the compositor has wlr-layer-shell. |
+
+### Owed
+
+Not here yet. Their files (`lib/studio/app`) no longer exist upstream, so each must be cut again against
+`lib/draw/src/draw_display.cpp`; no port exists.
+
+- c396c417, "Studio: a Wayland window's swap chain presents the newest frame".
+- 8dbacfad, "Studio: a window's swap chain follows its surface".
+
+### Not carried
+
+- ec21badb, "X11: global hotkeys, by passive key grabs on the root" (optional).
+- c99549fe, the Android `hardwareKeyboard` change as nexus v1 has it, on the old layout (optional).
+
 ## How to update
 
 1. `git fetch upstream` (`upstream` is `https://github.com/pdoane/prax.git`, fetch only).
