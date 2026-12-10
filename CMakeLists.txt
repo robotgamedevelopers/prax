@@ -266,6 +266,7 @@ pr_backend_option(PR_APP_X11 "lib/app's X11 backend" "${PR_LINUX_DESKTOP}" "${PR
 pr_backend_option(PR_APP_WAYLAND "lib/app's Wayland backend" "${PR_LINUX_DESKTOP}" "${PR_LINUX_DESKTOP}")
 pr_backend_option(PR_AUDIO_APPLE "lib/audio's Core Audio backend" "${APPLE}" "${APPLE}")
 pr_backend_option(PR_AUDIO_WINDOWS "lib/audio's WASAPI backend" "${WIN32}" "${WIN32}")
+pr_backend_option(PR_AUDIO_AAUDIO "lib/audio's AAudio backend" "${ANDROID}" "${ANDROID}")
 pr_backend_option(PR_AUDIO_MEMORY "lib/audio's memory backend" ON ON)
 pr_backend_option(PR_COMPRESS_BUILTIN "lib/compress's codecs of Prax's format libraries" ON ON)
 pr_backend_option(PR_COMPRESS_APPLE "lib/compress's codec of Apple's Compression library" "${APPLE}" "${APPLE}")
