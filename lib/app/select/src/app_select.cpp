@@ -28,7 +28,16 @@ namespace pr_impl {
 
 namespace {
 
-constexpr PrStringView kBackendNames[PrAppBackend_Count] = {"default", "appkit", "uikit", "win32", "web", "wayland", "x11", "android"};
+constexpr PrStringView kBackendNames[PrAppBackend_Count] = {
+    "default",
+    "appkit",
+    "uikit",
+    "win32",
+    "web",
+    "wayland",
+    "x11",
+    "android",
+};
 
 // The backends that the build includes, in order of preference, followed by Default. Default creates the first entry,
 // so in a build without backends it creates nothing.

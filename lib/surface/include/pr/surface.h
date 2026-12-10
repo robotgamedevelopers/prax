@@ -34,8 +34,8 @@ enum {
     // draws into it. Otherwise the swap chain adds a canvas that fills the element, and removes it when the swap chain
     // is destroyed. The swap chain looks up the ID when it is created.
     PrSurfaceKind_HtmlElement,
-    PrSurfaceKind_Xcb,          // `handle` points to a PrSurfaceXcb
-    PrSurfaceKind_Wayland,      // `handle` points to a PrSurfaceWayland
+    PrSurfaceKind_Xcb,           // `handle` points to a PrSurfaceXcb
+    PrSurfaceKind_Wayland,       // `handle` points to a PrSurfaceWayland
     PrSurfaceKind_AndroidWindow, // `handle` is an Android ANativeWindow, which its owner keeps acquired
 };
 typedef uint8_t PrSurfaceKind;
