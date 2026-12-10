@@ -22,6 +22,7 @@ namespace {
 constexpr uint32_t kCompositorVersion = 6;
 constexpr uint32_t kSeatVersion = 7;
 constexpr uint32_t kOutputVersion = 4;
+constexpr uint32_t kLayerShellVersion = 4;
 
 uint32_t versionOf(uint32_t offered, uint32_t spoken) {
     return offered < spoken ? offered : spoken;
@@ -70,6 +71,10 @@ void registryGlobal(void* data, wl_registry* registry, uint32_t name, const char
         app->outputManager = static_cast<zxdg_output_manager_v1*>(
             wl_registry_bind(registry, name, &zxdg_output_manager_v1_interface, versionOf(version, 3)));
         waylandOutputsDescribe(app);
+    } else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
+        app->layerShellVersion = versionOf(version, kLayerShellVersion);
+        app->layerShell = static_cast<zwlr_layer_shell_v1*>(
+            wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface, app->layerShellVersion));
     } else if (strcmp(interface, wl_data_device_manager_interface.name) == 0) {
         app->dataManager = static_cast<wl_data_device_manager*>(
             wl_registry_bind(registry, name, &wl_data_device_manager_interface, versionOf(version, 3)));
@@ -131,6 +136,11 @@ void disconnect(WaylandApp* app) {
         wl_seat_destroy(app->seat);
     if (app->outputManager != nullptr)
         zxdg_output_manager_v1_destroy(app->outputManager);
+    // The layer shell's destroy request came in its version 3; an older one is only forgotten.
+    if (app->layerShell != nullptr && app->layerShellVersion >= ZWLR_LAYER_SHELL_V1_DESTROY_SINCE_VERSION)
+        zwlr_layer_shell_v1_destroy(app->layerShell);
+    else if (app->layerShell != nullptr)
+        wl_proxy_destroy(reinterpret_cast<wl_proxy*>(app->layerShell));
     if (app->activation != nullptr)
         xdg_activation_v1_destroy(app->activation);
     if (app->relativePointers != nullptr)

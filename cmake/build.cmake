@@ -62,8 +62,8 @@ function(pr_pkg_config name)
     set_property(GLOBAL APPEND PROPERTY PR_PKG_CONFIG_PACKAGES "${name}=${modules}")
 endfunction()
 
-# Generates the client code of Wayland protocols, by their paths under wayland-protocols' directory, into `target`.
-# The headers are wayland-protocols/<name>-client-protocol.h, which the target includes privately, and the code is
+# Generates the client code of Wayland protocols, by their paths under wayland-protocols' directory, into `target`. An
+# absolute path names a protocol that the repository carries, as one outside wayland-protocols. The headers are wayland-protocols/<name>-client-protocol.h, which the target includes privately, and the code is
 # compiled with the target, without its warnings.
 #
 #   pr_wayland_protocols(<target> <protocol>...)
@@ -78,7 +78,11 @@ function(pr_wayland_protocols target)
     file(MAKE_DIRECTORY ${directory})
     foreach (protocol IN LISTS ARGN)
         get_filename_component(name ${protocol} NAME_WE)
-        set(xml ${protocols}/${protocol})
+        if (IS_ABSOLUTE ${protocol})
+            set(xml ${protocol})
+        else()
+            set(xml ${protocols}/${protocol})
+        endif()
         set(header ${directory}/${name}-client-protocol.h)
         set(code ${directory}/${name}-protocol.c)
         add_custom_command(OUTPUT ${header} ${code}
