@@ -1,4 +1,5 @@
 #include "pr/font_android.h"
+#include "pr/font_select.h"
 
 int prTestFontAndroidCApi(void);
 
@@ -6,8 +7,8 @@ int prTestFontAndroidCApi(void);
 // outside the tests' directory, so the tests create it over trees of their own instead.
 int prTestFontAndroidCApi(void) {
     PrFontSystem* (*create)(void) = prFontAndroidCreate;
-    if (create == NULL || !prFontSystemBackendIsBuilt(PrFontSystemBackend_Android))
+    const PrBackendInterface* iface = prFontSystemSelectInterface();
+    if (create == NULL || !prBackendIsBuilt(iface, PrFontSystemBackend_Android))
         return 1;
-    return prFontSystemBackendFromName(prFontSystemBackendName(PrFontSystemBackend_Android)) !=
-        PrFontSystemBackend_Android;
+    return prBackendFromName(iface, prBackendName(iface, PrFontSystemBackend_Android)) != PrFontSystemBackend_Android;
 }

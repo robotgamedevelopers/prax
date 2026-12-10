@@ -2,6 +2,7 @@
 // keeps of what a stream gives, and when it opens a stream again. No device, no thread and no clock.
 
 #include "pr/audio.h"
+#include "pr/audio_select.h"
 
 #include "audio/backends/aaudio/src/aaudio_stream.h"
 
@@ -10,8 +11,8 @@
 using namespace pr_impl;
 
 TEST_CASE("the AAudio backend's name round trips, ignoring case") {
-    CHECK(prAudioOutputBackendFromName("AAUDIO") == PrAudioOutputBackend_AAudio);
-    CHECK(prAudioOutputBackendName(PrAudioOutputBackend_AAudio) == "aaudio");
+    CHECK(prBackendFromName(prAudioOutputSelectInterface(), "AAUDIO") == PrAudioOutputBackend_AAudio);
+    CHECK(prBackendName(prAudioOutputSelectInterface(), PrAudioOutputBackend_AAudio) == "aaudio");
 }
 
 TEST_CASE("an AAudio output asks for floats of its format, shared, at low latency, as a sonification") {

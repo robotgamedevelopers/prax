@@ -887,12 +887,11 @@ void share(PrAppWindow* base, const PrAppDataContent*, PrRect, PrAppShareFn done
     answerSoon(app, appAnswerCreate(AppAnswerKind_Status, id, PrStatus_NotSupported));
 }
 
-PrStatus surface(const PrAppWindow* base, PrSurface* out) {
+PrSurface surface(const PrAppWindow* base) {
     const AndroidApp* app = windowOf(base)->app;
     if (!app->lifecycle.surface || app->native == nullptr)
-        return PrStatus_InvalidState;
-    *out = PrSurface{.kind = PrSurfaceKind_AndroidWindow, .handle = app->native};
-    return PrStatus_Ok;
+        return PrSurface{};
+    return PrSurface{.kind = PrSurfaceKind_AndroidWindow, .handle = app->native};
 }
 
 PrStatus windowCreate(PrApp* base, const PrAppWindowDesc* desc, PrAppWindow* PR_NULLABLE* PR_NONNULL out) {

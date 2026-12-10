@@ -144,5 +144,10 @@ if (PR_DEVELOP)
             backends/android/tests/test_app_android_input.cpp
             backends/android/tests/test_app_android_lifecycle.cpp
         )
+    else()
+        target_sources(app_tests PRIVATE
+            backends/android/src/android_lifecycle.cpp
+            backends/android/tests/test_app_android_lifecycle.cpp
+        )
     endif()
 endif()
