@@ -63,8 +63,9 @@ function(pr_pkg_config name)
 endfunction()
 
 # Generates the client code of Wayland protocols, by their paths under wayland-protocols' directory, into `target`. An
-# absolute path names a protocol that the repository carries, as one outside wayland-protocols. The headers are wayland-protocols/<name>-client-protocol.h, which the target includes privately, and the code is
-# compiled with the target, without its warnings.
+# absolute path names a protocol that the repository carries, as one outside wayland-protocols. The headers are
+# wayland-protocols/<name>-client-protocol.h, which the target includes privately, and the code is compiled with the
+# target, without its warnings.
 #
 #   pr_wayland_protocols(<target> <protocol>...)
 function(pr_wayland_protocols target)

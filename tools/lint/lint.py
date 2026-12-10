@@ -1747,6 +1747,7 @@ THIRD_PARTY = {
     "wayland-protocols/pointer-constraints-unstable-v1-client-protocol.h": ("lib/app/backends/wayland/src/app_wayland.h",),
     "wayland-protocols/relative-pointer-unstable-v1-client-protocol.h": ("lib/app/backends/wayland/src/app_wayland.h",),
     "wayland-protocols/viewporter-client-protocol.h": ("lib/app/backends/wayland/src/app_wayland.h",),
+    "wayland-protocols/wlr-layer-shell-unstable-v1-client-protocol.h": ("lib/app/backends/wayland/src/app_wayland.h",),
     "wayland-protocols/xdg-activation-v1-client-protocol.h": ("lib/app/backends/wayland/src/app_wayland.h",),
     "wayland-protocols/xdg-output-unstable-v1-client-protocol.h": ("lib/app/backends/wayland/src/app_wayland.h",),
     "wayland-protocols/xdg-shell-client-protocol.h": ("lib/app/backends/wayland/src/app_wayland.h",),

@@ -330,8 +330,8 @@ constexpr zwlr_layer_surface_v1_listener kLayerListener = {.configure = layerCon
 
 // Makes the overlay a surface of the overlay layer, above every window and the desktop's panels: anchored to every edge
 // of its output with no extent of its own, so that the compositor gives it the whole output, and with no exclusive
-// zone, so that it covers the panels' zones rather than moving out of them. It takes the keyboard only once the
-// program focuses it (focus), as the role says.
+// zone, so that it covers the panels' zones rather than moving out of them. It takes the keyboard only once the program
+// focuses it (focus), as the role says.
 void makeLayer(WaylandWindow* window) {
     WaylandApp* app = appOf(window);
     char name[64];
@@ -343,8 +343,10 @@ void makeLayer(WaylandWindow* window) {
         ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
     zwlr_layer_surface_v1_set_size(window->layer, 0, 0);
     zwlr_layer_surface_v1_set_exclusive_zone(window->layer, -1);
-    zwlr_layer_surface_v1_set_keyboard_interactivity(window->layer, window->layerKeyboard ?
-        ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    uint32_t interactivity = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE;
+    if (window->layerKeyboard)
+        interactivity = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE;
+    zwlr_layer_surface_v1_set_keyboard_interactivity(window->layer, interactivity);
     wl_surface_commit(window->surface);
 }
 
