@@ -681,6 +681,12 @@ def check_anonymous_namespace(report, path, text):
 # the facility only through that source.
 WRAPPERS = {
     "lib/app/backends/web/src/app_web.cpp": {"emscripten/emscripten.h", "emscripten/eventloop.h", "emscripten/html5.h"},
+    "lib/app/backends/android/src/android_input.cpp": {"android/input.h", "android/keycodes.h"},
+    "lib/app/backends/android/src/app_android.cpp": {"android/choreographer.h", "android/configuration.h",
+                                                     "android/input.h", "android/log.h", "android/looper.h",
+                                                     "android/native_activity.h", "android/native_window.h",
+                                                     "android_native_app_glue.h", "pthread.h"},
+    "lib/app/backends/android/tests/test_app_android_input.cpp": {"android/input.h", "android/keycodes.h"},
     "lib/app/backends/win32/src/app_win32.h": {"dwmapi.h", "dxgi1_6.h", "imm.h", "objbase.h", "ole2.h", "shellapi.h",
                                                  "shellscalingapi.h", "shlobj.h", "shobjidl.h", "windows.h",
                                                  "wtsapi32.h"},

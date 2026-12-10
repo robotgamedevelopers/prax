@@ -14,12 +14,15 @@
 #if defined(PR_APP_HAS_WEB)
 #include "pr/app_web.h"
 #endif
+#if defined(PR_APP_HAS_ANDROID)
+#include "pr/app_android.h"
+#endif
 
 namespace pr_impl {
 
 namespace {
 
-constexpr PrStringView kBackendNames[PrAppBackend_Count] = {"default", "appkit", "uikit", "win32", "web"};
+constexpr PrStringView kBackendNames[PrAppBackend_Count] = {"default", "appkit", "uikit", "win32", "web", "android"};
 
 // The backends that the build includes, in order of preference, followed by Default. Default creates the first entry,
 // so in a build without backends it creates nothing.
@@ -35,6 +38,9 @@ constexpr PrAppBackend kBuilt[] = {
 #endif
 #if defined(PR_APP_HAS_WEB)
     PrAppBackend_Web,
+#endif
+#if defined(PR_APP_HAS_ANDROID)
+    PrAppBackend_Android,
 #endif
     PrAppBackend_Default,
 };
@@ -85,6 +91,9 @@ PrApp* PR_NULLABLE prAppCreate(PrAppBackend backend, const PrAppOptions* PR_NULL
 #endif
 #if defined(PR_APP_HAS_WEB)
         case PrAppBackend_Web: return prAppWebCreate(&chosen, nullptr);
+#endif
+#if defined(PR_APP_HAS_ANDROID)
+        case PrAppBackend_Android: return prAppAndroidCreate(&chosen);
 #endif
         default: return nullptr;
     }
