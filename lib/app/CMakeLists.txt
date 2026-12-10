@@ -113,8 +113,9 @@ if (TARGET pr_app_x11)
     target_link_libraries(pr_app_x11 PUBLIC PkgConfig::PrAppX11)
 endif()
 
-# The Wayland backend: Wayland surfaces in xdg-shell's roles, decorated by libdecor where the compositor does not, with
-# the protocols that wayland-scanner generates the code of.
+# The Wayland backend: Wayland surfaces in xdg-shell's roles, decorated by libdecor where the compositor does not, and an
+# overlay in wlr-layer-shell's overlay layer where the compositor has it, with the protocols that wayland-scanner
+# generates the code of. wlr-layer-shell is wlroots' protocol, not wayland-protocols', so the backend carries its XML.
 pr_backend(app wayland SHARED shared linux INCLUDE backends/wayland/include SOURCES
     backends/wayland/src/app_wayland.cpp
     backends/wayland/src/app_wayland_data.cpp
@@ -133,6 +134,7 @@ if (TARGET pr_app_wayland)
         unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
         unstable/relative-pointer/relative-pointer-unstable-v1.xml
         unstable/xdg-output/xdg-output-unstable-v1.xml
+        ${CMAKE_CURRENT_SOURCE_DIR}/backends/wayland/protocols/wlr-layer-shell-unstable-v1.xml
     )
 endif()
 
@@ -140,6 +142,29 @@ endif()
 pr_backend(app web SHARED shared INCLUDE backends/web/include SOURCES backends/web/src/app_web.cpp)
 if (TARGET pr_app_web)
     pr_js_library(pr_app_web backends/web/src/app_web.js)
+endif()
+
+# The Android backend: a NativeActivity's window, input and lifecycle, over the NDK's native_app_glue, whose source it
+# builds.
+pr_backend(app android SHARED shared INCLUDE backends/android/include SOURCES
+    backends/android/src/android_input.cpp
+    backends/android/src/android_lifecycle.cpp
+    backends/android/src/app_android.cpp
+)
+if (TARGET pr_app_android)
+    if (ANDROID_NDK)
+        set(android_glue ${ANDROID_NDK}/sources/android/native_app_glue)
+    else()
+        set(android_glue ${CMAKE_ANDROID_NDK}/sources/android/native_app_glue)
+    endif()
+    target_sources(pr_app_android PRIVATE ${android_glue}/android_native_app_glue.c)
+    set_source_files_properties(${android_glue}/android_native_app_glue.c PROPERTIES COMPILE_OPTIONS "${PR_NO_WARNINGS}")
+    target_include_directories(pr_app_android SYSTEM PUBLIC $<BUILD_INTERFACE:${android_glue}>)
+    target_link_libraries(pr_app_android PUBLIC android log)
+    # The glue's ANativeActivity_onCreate is the activity's entry, which nothing in the program calls, so the shared
+    # library of a program keeps it.
+    target_link_options(pr_app_android INTERFACE
+        "$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,SHARED_LIBRARY>:LINKER:--undefined=ANativeActivity_onCreate>")
 endif()
 
 # The selector for application backends. Programs link it.
@@ -168,5 +193,17 @@ if (PR_DEVELOP)
         target_link_libraries(app_tests PRIVATE prax::app_appkit)
         target_sources(app_tests PRIVATE backends/appkit/tests/test_app_appkit_window.mm)
         set_source_files_properties(backends/appkit/tests/test_app_appkit_window.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+    endif()
+    if (TARGET pr_app_android)
+        target_link_libraries(app_tests PRIVATE prax::app_android)
+        target_sources(app_tests PRIVATE
+            backends/android/tests/test_app_android_input.cpp
+            backends/android/tests/test_app_android_lifecycle.cpp
+        )
+    else()
+        target_sources(app_tests PRIVATE
+            backends/android/src/android_lifecycle.cpp
+            backends/android/tests/test_app_android_lifecycle.cpp
+        )
     endif()
 endif()
