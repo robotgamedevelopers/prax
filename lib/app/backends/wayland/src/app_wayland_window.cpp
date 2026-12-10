@@ -247,9 +247,9 @@ libdecor_frame_interface kFrameInterface = {
     .dismiss_popup = frameDismissPopup,
 };
 
-// The application's identity, which the compositor groups its windows by: the program's name.
-void writeAppId(libdecor_frame* frame) {
-    char name[64] = "prax";
+// The program's name, from the kernel, or "prax".
+void programName(char (&name)[64]) {
+    strcpy(name, "prax");
     int file = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
     if (file >= 0) {
         ssize_t got = read(file, name, sizeof(name) - 1);
@@ -260,6 +260,12 @@ void writeAppId(libdecor_frame* frame) {
                 name[got - 1] = '\0';
         }
     }
+}
+
+// The application's identity, which the compositor groups its windows by: the program's name.
+void writeAppId(libdecor_frame* frame) {
+    char name[64];
+    programName(name);
     libdecor_frame_set_app_id(frame, name);
 }
 
@@ -282,6 +288,64 @@ void writeLimits(WaylandWindow* window) {
         libdecor_frame_unset_capabilities(window->frame, kResize);
     else
         libdecor_frame_set_capabilities(window->frame, kResize);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Overlays in the layer shell
+
+// The compositor configured the layer surface: the extent of its output, which an overlay anchored to every edge fills.
+void layerConfigure(void* data, zwlr_layer_surface_v1* layer, uint32_t serial, uint32_t width, uint32_t height) {
+    WaylandWindow* window = static_cast<WaylandWindow*>(data);
+    WaylandApp* app = appOf(window);
+    zwlr_layer_surface_v1_ack_configure(layer, serial);
+    PrUVec2 extent = width > 0 && height > 0 ? PrUVec2{width, height} : limited(window, window->floating);
+    bool first = !window->configured;
+    bool resized = extent.x != window->width || extent.y != window->height;
+    window->configured = true;
+    window->width = extent.x;
+    window->height = extent.y;
+    if ((first || resized) && window->shown && app->running && !app->inCallback)
+        runFrame(window);
+    else
+        waylandRequestFrame(window);
+    waylandLifecycleMayChange(app);
+}
+
+void makeRole(WaylandWindow* window);
+void dropRole(WaylandWindow* window);
+
+// The compositor took the layer surface away, as when its output went: the overlay takes a new one, on the output that
+// the compositor chooses now, and keeps the keyboard if it had it.
+void layerClosed(void* data, zwlr_layer_surface_v1*) {
+    WaylandWindow* window = static_cast<WaylandWindow*>(data);
+    bool keyboard = window->layerKeyboard;
+    dropRole(window);
+    if (window->shown && !appOf(window)->hidden) {
+        window->layerKeyboard = keyboard;
+        makeRole(window);
+    }
+}
+
+constexpr zwlr_layer_surface_v1_listener kLayerListener = {.configure = layerConfigure, .closed = layerClosed};
+
+// Makes the overlay a surface of the overlay layer, above every window and the desktop's panels: anchored to every edge
+// of its output with no extent of its own, so that the compositor gives it the whole output, and with no exclusive
+// zone, so that it covers the panels' zones rather than moving out of them. It takes the keyboard only once the
+// program focuses it (focus), as the role says.
+void makeLayer(WaylandWindow* window) {
+    WaylandApp* app = appOf(window);
+    char name[64];
+    programName(name);
+    window->layer = zwlr_layer_shell_v1_get_layer_surface(app->layerShell, window->surface, nullptr,
+        ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, name);
+    zwlr_layer_surface_v1_add_listener(window->layer, &kLayerListener, window);
+    zwlr_layer_surface_v1_set_anchor(window->layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_size(window->layer, 0, 0);
+    zwlr_layer_surface_v1_set_exclusive_zone(window->layer, -1);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(window->layer, window->layerKeyboard ?
+        ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    wl_surface_commit(window->surface);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -401,7 +465,7 @@ xdg_positioner* positionerOf(WaylandWindow* window) {
 // configures the role before the first frame.
 void makeRole(WaylandWindow* window) {
     WaylandApp* app = appOf(window);
-    if (app->headless || window->frame != nullptr || window->popup != nullptr)
+    if (app->headless || window->frame != nullptr || window->popup != nullptr || window->layer != nullptr)
         return;
     window->configured = false;
     // A surface takes a role only while it has no buffer: xdg_wm_base answers a buffer with invalid_surface_state, and
@@ -410,14 +474,18 @@ void makeRole(WaylandWindow* window) {
     wl_surface_attach(window->surface, nullptr, 0, 0);
     wl_surface_commit(window->surface);
     if (window->role == PrAppWindowRole_Popup) {
+        // A popup of a layer surface has no xdg parent: the layer surface adopts it (get_popup).
+        zwlr_layer_surface_v1* layerParent = window->parent != nullptr ? window->parent->layer : nullptr;
         xdg_surface* parent = window->parent != nullptr ? xdgSurfaceOf(window->parent) : nullptr;
-        if (parent == nullptr)
+        if (parent == nullptr && layerParent == nullptr)
             return;
         window->xdgSurface = xdg_wm_base_get_xdg_surface(app->wmBase, window->surface);
         xdg_surface_add_listener(window->xdgSurface, &kXdgSurfaceListener, window);
         xdg_positioner* positioner = positionerOf(window);
         window->popup = xdg_surface_get_popup(window->xdgSurface, parent, positioner);
         xdg_positioner_destroy(positioner);
+        if (layerParent != nullptr)
+            zwlr_layer_surface_v1_get_popup(layerParent, window->popup);
         xdg_popup_add_listener(window->popup, &kPopupListener, window);
         bool pressed = app->pressSerial != 0 && appLinuxSecondsNow() - app->pressTime <= kPopupGrabSeconds;
         if (pressed && app->seat != nullptr)
@@ -425,6 +493,12 @@ void makeRole(WaylandWindow* window) {
         window->width = window->floating.x;
         window->height = window->floating.y;
         wl_surface_commit(window->surface);
+        return;
+    }
+    // An overlay is a layer surface where the compositor has the layer shell, and a toplevel without decoration where
+    // it does not (GNOME), which the program makes fullscreen to cover the screen.
+    if (window->role == PrAppWindowRole_Overlay && app->layerShell != nullptr) {
+        makeLayer(window);
         return;
     }
     window->frame = libdecor_decorate(app->decor, window->surface, &kFrameInterface, window);
@@ -475,6 +549,10 @@ void dropRole(WaylandWindow* window) {
     if (window->xdgSurface != nullptr)
         xdg_surface_destroy(window->xdgSurface);
     window->xdgSurface = nullptr;
+    if (window->layer != nullptr)
+        zwlr_layer_surface_v1_destroy(window->layer);
+    window->layer = nullptr;
+    window->layerKeyboard = false;
     window->configured = false;
     // The surface keeps no buffer, so that it shows nothing until its role returns.
     wl_surface_attach(window->surface, nullptr, 0, 0);
@@ -510,7 +588,7 @@ void setExtent(PrAppWindow* base, PrUVec2 extent) {
         makeRole(window);
         return;
     }
-    if (window->maximized || window->fullscreen)
+    if (window->maximized || window->fullscreen || window->layer != nullptr)
         return;
     if (window->frame != nullptr && window->configured) {
         libdecor_state* state = libdecor_state_new(int(window->floating.x), int(window->floating.y));
@@ -570,7 +648,8 @@ bool isActive(const PrAppWindow* base) {
 }
 
 // Wayland lets a client raise its window only with a token of the user's activation, which the backend does not ask
-// for, so focusing shows a hidden window and nothing more.
+// for, so focusing shows a hidden window and nothing more; an overlay in the layer shell takes the keyboard, which the
+// compositor gives it while it shows.
 void focus(PrAppWindow* base) {
     WaylandWindow* window = windowOf(base);
     WaylandApp* app = appOf(window);
@@ -578,6 +657,12 @@ void focus(PrAppWindow* base) {
         waylandSetHidden(app, false);
     if (!window->shown)
         setVisible(window, true);
+    if (window->layer != nullptr && !window->layerKeyboard) {
+        window->layerKeyboard = true;
+        zwlr_layer_surface_v1_set_keyboard_interactivity(window->layer,
+            ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+        wl_surface_commit(window->surface);
+    }
 }
 
 void setBackdrop(PrAppWindow* base, PrAppWindowBackdrop backdrop) {

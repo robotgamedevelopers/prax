@@ -12,6 +12,7 @@
 #include "wayland-protocols/pointer-constraints-unstable-v1-client-protocol.h"
 #include "wayland-protocols/relative-pointer-unstable-v1-client-protocol.h"
 #include "wayland-protocols/viewporter-client-protocol.h"
+#include "wayland-protocols/wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "wayland-protocols/xdg-activation-v1-client-protocol.h"
 #include "wayland-protocols/xdg-output-unstable-v1-client-protocol.h"
 #include "wayland-protocols/xdg-shell-client-protocol.h"
@@ -84,6 +85,10 @@ struct WaylandApp : AppLinux {
     zwp_relative_pointer_manager_v1* PR_NULLABLE relativePointers;
     xdg_activation_v1* PR_NULLABLE activation;
     zxdg_output_manager_v1* PR_NULLABLE outputManager;
+    // wlr-layer-shell, which wlroots compositors (sway, river, labwc), Hyprland and KDE offer and GNOME does not. With
+    // it, an Overlay window is a layer surface (app_wayland_window.cpp).
+    zwlr_layer_shell_v1* PR_NULLABLE layerShell;
+    uint32_t layerShellVersion;
     wl_seat* PR_NULLABLE seat;
     uint32_t seatVersion;
     wl_pointer* PR_NULLABLE seatPointer;
@@ -150,11 +155,14 @@ struct WaylandWindow : AppLinuxWindow {
     wl_surface* surface;
     PrSurfaceWayland native;
 
-    // The role of the surface: the libdecor frame of a toplevel, or the xdg_surface and the xdg_popup of a popup. A
-    // hidden window has none.
+    // The role of the surface: the libdecor frame of a toplevel, the xdg_surface and the xdg_popup of a popup, or the
+    // layer surface of an overlay where the compositor has wlr-layer-shell. A hidden window has none. `layerKeyboard`
+    // is set once the program focused the overlay, which then takes the keyboard while it shows.
     libdecor_frame* PR_NULLABLE frame;
     xdg_surface* PR_NULLABLE xdgSurface;
     xdg_popup* PR_NULLABLE popup;
+    zwlr_layer_surface_v1* PR_NULLABLE layer;
+    bool layerKeyboard;
 
     wp_viewport* PR_NULLABLE viewport;
     wp_fractional_scale_v1* PR_NULLABLE fractional;

@@ -152,6 +152,13 @@ Copyright (c) 2026 Lucide Icons and Contributors. Used under the ISC License (be
 Feather (https://github.com/feathericons/feather), among them the chevrons, arrows, x, plus, minus, search, lock, move,
 hash, more and trash, are Copyright (c) 2013-present Cole Bemis, used under the MIT License (below).
 
+## wlr-layer-shell
+
+`lib/app/backends/wayland/protocols/wlr-layer-shell-unstable-v1.xml` is the wlr-layer-shell protocol of wlr-protocols
+(https://gitlab.freedesktop.org/wlroots/wlr-protocols, `unstable/wlr-layer-shell-unstable-v1.xml`), unchanged.
+
+Copyright © 2017 Drew DeVault. Used under the permission notice that the file carries in its `copyright` element.
+
 ---
 
 ## License texts
