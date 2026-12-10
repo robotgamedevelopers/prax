@@ -11,6 +11,9 @@
 #if defined(PR_FONT_HAS_FONTCONFIG)
 #include "pr/font_fontconfig.h"
 #endif
+#if defined(PR_FONT_HAS_ANDROID)
+#include "pr/font_android.h"
+#endif
 #if defined(PR_FONT_HAS_FREETYPE)
 #include "pr/font_freetype.h"
 #endif
@@ -28,7 +31,9 @@ constexpr uint64_t builtMask(const Backend (&built)[N]) {
     return mask & ~uint64_t(1);
 }
 
-constexpr PrStringView kSystemNames[PrFontSystemBackend_Count] = {"default", "coretext", "directwrite", "fontconfig"};
+constexpr PrStringView kSystemNames[PrFontSystemBackend_Count] = {
+    "default", "coretext", "directwrite", "fontconfig", "android",
+};
 
 // The font system backends that the build includes, in order of preference, followed by Default. Default creates the
 // first entry, so in a build without backends it creates nothing.
@@ -41,6 +46,9 @@ constexpr PrFontSystemBackend kSystemsBuilt[] = {
 #endif
 #if defined(PR_FONT_HAS_FONTCONFIG)
     PrFontSystemBackend_Fontconfig,
+#endif
+#if defined(PR_FONT_HAS_ANDROID)
+    PrFontSystemBackend_Android,
 #endif
     PrFontSystemBackend_Default,
 };
@@ -96,6 +104,9 @@ PrFontSystem* PR_NULLABLE prFontSystemCreate(PrFontSystemBackend backend) {
 #endif
 #if defined(PR_FONT_HAS_FONTCONFIG)
         case PrFontSystemBackend_Fontconfig: return prFontFontconfigCreate();
+#endif
+#if defined(PR_FONT_HAS_ANDROID)
+        case PrFontSystemBackend_Android: return prFontAndroidCreate();
 #endif
         default: return nullptr;
     }

@@ -25,6 +25,7 @@ enum {
     PrFontSystemBackend_CoreText,
     PrFontSystemBackend_DirectWrite,
     PrFontSystemBackend_Fontconfig,
+    PrFontSystemBackend_Android,
     PrFontSystemBackend_Count,
 };
 typedef uint8_t PrFontSystemBackend;
