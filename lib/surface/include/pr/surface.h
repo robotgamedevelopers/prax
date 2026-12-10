@@ -36,6 +36,7 @@ enum {
     PrSurfaceKind_HtmlElement,
     PrSurfaceKind_Xcb,          // `handle` points to a PrSurfaceXcb
     PrSurfaceKind_Wayland,      // `handle` points to a PrSurfaceWayland
+    PrSurfaceKind_AndroidWindow, // `handle` is an Android ANativeWindow, which its owner keeps acquired
 };
 typedef uint8_t PrSurfaceKind;
 

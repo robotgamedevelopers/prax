@@ -208,6 +208,7 @@ typedef struct PrAppFrame {
     PrAppWindowBackdrop backdrop;
     PrAppInsets safeArea;
     PrRect keyboard;
+    bool hardwareKeyboard;
 
     // Whether the frame resolves everything that was delivered before it, as a driver of the application that waits for
     // its input to take effect needs: a library that spreads the handling of input over frames, to stay responsive

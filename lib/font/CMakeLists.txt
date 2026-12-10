@@ -45,6 +45,12 @@ if (PR_FONT_FONTCONFIG)
 endif()
 pr_backend(font fontconfig INCLUDE backends/fontconfig/include SOURCES
     backends/fontconfig/src/font_fontconfig.cpp LINK prax::locale PkgConfig::PrFontFontconfig)
+pr_backend(font android INCLUDE backends/android/include SOURCES
+    backends/android/src/font_android.cpp LINK prax::locale prax::xml)
+if (TARGET pr_font_android AND ANDROID)
+    # On Android, a refused fonts.xml is written to the log.
+    target_link_libraries(pr_font_android PRIVATE log)
+endif()
 
 # The font system and hinter selector, which only programs link.
 pr_select(font INCLUDE select/include SOURCES select/src/font_select.cpp)
@@ -89,5 +95,16 @@ if (PR_DEVELOP)
             backends/fontconfig/tests/test_font_fontconfig.cpp
             backends/fontconfig/tests/test_font_fontconfig_c.c
         )
+    endif()
+    if (TARGET pr_font_android)
+        target_link_libraries(font_tests PRIVATE prax::font_android)
+        target_sources(font_tests PRIVATE
+            backends/android/tests/test_font_android.cpp
+            backends/android/tests/test_font_android_c.c
+        )
+        # The tests copy their fonts.xml and fonts into trees of their own under the build directory.
+        target_compile_definitions(font_tests PRIVATE
+            PR_FONT_ANDROID_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/backends/android/tests/data"
+            PR_FONT_ANDROID_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}/font_android_tests_files")
     endif()
 endif()

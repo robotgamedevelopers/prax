@@ -144,6 +144,29 @@ if (TARGET pr_app_web)
     pr_js_library(pr_app_web backends/web/src/app_web.js)
 endif()
 
+# The Android backend: a NativeActivity's window, input and lifecycle, over the NDK's native_app_glue, whose source it
+# builds.
+pr_backend(app android SHARED shared INCLUDE backends/android/include SOURCES
+    backends/android/src/android_input.cpp
+    backends/android/src/android_lifecycle.cpp
+    backends/android/src/app_android.cpp
+)
+if (TARGET pr_app_android)
+    if (ANDROID_NDK)
+        set(android_glue ${ANDROID_NDK}/sources/android/native_app_glue)
+    else()
+        set(android_glue ${CMAKE_ANDROID_NDK}/sources/android/native_app_glue)
+    endif()
+    target_sources(pr_app_android PRIVATE ${android_glue}/android_native_app_glue.c)
+    set_source_files_properties(${android_glue}/android_native_app_glue.c PROPERTIES COMPILE_OPTIONS "${PR_NO_WARNINGS}")
+    target_include_directories(pr_app_android SYSTEM PUBLIC $<BUILD_INTERFACE:${android_glue}>)
+    target_link_libraries(pr_app_android PUBLIC android log)
+    # The glue's ANativeActivity_onCreate is the activity's entry, which nothing in the program calls, so the shared
+    # library of a program keeps it.
+    target_link_options(pr_app_android INTERFACE
+        "$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,SHARED_LIBRARY>:LINKER:--undefined=ANativeActivity_onCreate>")
+endif()
+
 # The selector for application backends. Programs link it.
 pr_select(app INCLUDE select/include SOURCES select/src/app_select.cpp)
 
@@ -164,6 +187,18 @@ if (PR_DEVELOP)
             backends/shared/tests/test_app_shared_displays.cpp
             backends/shared/tests/test_app_shared_events.cpp
             backends/shared/tests/test_app_shared_title_bar.cpp
+        )
+    endif()
+    if (TARGET pr_app_android)
+        target_link_libraries(app_tests PRIVATE prax::app_android)
+        target_sources(app_tests PRIVATE
+            backends/android/tests/test_app_android_input.cpp
+            backends/android/tests/test_app_android_lifecycle.cpp
+        )
+    else()
+        target_sources(app_tests PRIVATE
+            backends/android/src/android_lifecycle.cpp
+            backends/android/tests/test_app_android_lifecycle.cpp
         )
     endif()
 endif()
