@@ -1,6 +1,7 @@
 // Displays: the display shader and presenters (draw_display.h).
 
 #include "pr/draw_display.h"
+#include "draw/src/draw_display.h"
 
 #include "pr/align.h"
 #include "pr/alloc.h"
@@ -195,6 +196,13 @@ void captured(void* PR_NULLABLE context, PrPixelView texels, PrGpuSwapChainInfo 
 
 } // namespace
 
+PrGpuSwapChainDesc drawPresenterSwapChainDesc(PrSurface surface, const PrGpuSwapChainDesc& asked) {
+    PrGpuSwapChainDesc desc = asked;
+    if (surface.kind == PrSurfaceKind_Wayland && desc.sync == PrGpuSwapChainSync_Vsync)
+        desc.sync = PrGpuSwapChainSync_Latest;
+    return desc;
+}
+
 } // namespace pr_impl
 
 using namespace pr_impl;
@@ -314,7 +322,8 @@ PrStatus prDrawPresenterCreate(const PrDrawPresenterDesc* desc, PrDrawPresenter*
     PrGpuDevice* device = prDrawRendererDevice(desc->renderer);
     PR_ASSERT(device == desc->display->device);
     PrGpuSwapChain* swapChain = nullptr;
-    PrStatus status = prGpuSwapChainCreate(device, desc->surface, &desc->swapChain, &swapChain);
+    PrGpuSwapChainDesc swapChainDesc = drawPresenterSwapChainDesc(desc->surface, desc->swapChain);
+    PrStatus status = prGpuSwapChainCreate(device, desc->surface, &swapChainDesc, &swapChain);
     if (status != PrStatus_Ok)
         return status;
     PrDrawPresenter* presenter = allocZeroed<PrDrawPresenter>();

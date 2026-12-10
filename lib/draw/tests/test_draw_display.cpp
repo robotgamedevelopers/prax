@@ -5,6 +5,7 @@
 #include "pr/float.h"
 #include "pr/gpu.h"
 
+#include "draw/src/draw_display.h"
 #include "tools/harness/harness_gpu.h"
 
 #include "tools/harness/test.h"
@@ -108,6 +109,25 @@ TEST_CASE("SDR white is the display's over what a swap chain's linear 1 is, or 1
     PrGpuSwapChainInfo pq{.format = PrGpuFormat_Rgb10A2, .space = PrColorSpace_Rec2100Pq, .unitNits = 10000};
     CHECK(prGpuSdrWhite(pq, 240) == doctest::Approx(0.024));
     CHECK(prGpuSdrWhite(pq, 0) == doctest::Approx(0.0203));
+}
+
+TEST_CASE("a presenter's swap chain over a Wayland surface presents the newest frame where it asks Vsync") {
+    PrSurfaceWayland native{};
+    PrSurface wayland{.kind = PrSurfaceKind_Wayland, .handle = &native};
+    PrSurfaceXcb xcbNative{};
+    PrSurface xcb{.kind = PrSurfaceKind_Xcb, .handle = &xcbNative};
+    PrGpuSwapChainDesc vsync{.intent = PrGpuSwapChainIntent_Hdr, .anchor = PrGpuSwapChainAnchor_Stretch};
+    // Over Wayland, Vsync becomes Latest, and the rest of the description stays as asked.
+    PrGpuSwapChainDesc given = drawPresenterSwapChainDesc(wayland, vsync);
+    CHECK(given.sync == PrGpuSwapChainSync_Latest);
+    CHECK(given.intent == PrGpuSwapChainIntent_Hdr);
+    CHECK(given.anchor == PrGpuSwapChainAnchor_Stretch);
+    // A description that asks a sync that never waits keeps it.
+    PrGpuSwapChainDesc immediate = vsync;
+    immediate.sync = PrGpuSwapChainSync_Immediate;
+    CHECK(drawPresenterSwapChainDesc(wayland, immediate).sync == PrGpuSwapChainSync_Immediate);
+    // Over any other surface, the description is as asked.
+    CHECK(drawPresenterSwapChainDesc(xcb, vsync) == vsync);
 }
 
 // The tests that draw on the platform's GPU, which a run without one skips (harness::gpuTests).

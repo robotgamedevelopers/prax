@@ -99,7 +99,10 @@ PrStatus prDrawDisplayRender(PrDrawDisplay* display, PrDrawFrame* frame, PrGpuTe
 typedef struct PrDrawPresenter PrDrawPresenter;
 
 // The objects that a presenter renders with, the surface that it presents to, and how its swap chain presents. The
-// renderer and the display must be on the same device, and they and the surface must outlive the presenter.
+// renderer and the display must be on the same device, and they and the surface must outlive the presenter. Over a
+// Wayland surface, a swap chain that asks Vsync presents the newest frame (Latest), since the Wayland backend paces the
+// window's frames by the compositor's frame callbacks itself, and a swap chain that waits for them as well blocks for
+// good once the compositor hides the surface.
 typedef struct PrDrawPresenterDesc {
     PrDrawRenderer* renderer;
     PrDrawDisplay* display;
