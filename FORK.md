@@ -43,6 +43,7 @@ Merged from the branch `nexus-v2-upstream`, where this work is ported onto upstr
 | Wayland re-role | cea8bfe9 | A surface has no buffer when it takes its role again. |
 | Wayland hidden frame | d543a954 | A hidden frame's first window geometry is never empty. |
 | Wayland overlay | 780f7f31, 37db93ab, 44f18c61 | An Overlay window is a layer surface where the compositor has wlr-layer-shell. |
+| UIKit display link rate | 91fac67a | Branch `uikit-display-link-rate`: the display link asks for the screen's fastest rate once the screen is known, so a 120 Hz iPad is not held at 60 Hz. |
 
 ### Also carried: the two presenter fixes, cut again for `lib/draw`
 
