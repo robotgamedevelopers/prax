@@ -320,6 +320,11 @@ include(lib/font_bundle/font_bundle.cmake)
 
 # The compiler of the shaders, and the shader libraries that it compiles for each backend.
 pr_slangc(PR_SLANGC)
+# Off, a Metal shader library holds a metallib, which the offline Metal compiler (xcrun metal, the Metal Toolchain)
+# makes at build time. On, it holds the Metal source that Slang generates, the device compiles it when the library is
+# created, and the build runs no Metal compiler, so it builds on a machine without the Metal Toolchain. The Metal
+# backends take source only in a build with this on (lib/gpu/CMakeLists.txt).
+option(PR_GPU_METAL_SHADER_SOURCE "Metal shader libraries hold Metal source, compiled on the device, not a metallib" OFF)
 if (APPLE)
     set(PR_SHADER_TARGETS metal)
     # A metallib runs on the platform that it was compiled for: macOS, or the devices or the simulator of a UIKit

@@ -26,7 +26,8 @@
 # device that lacks what one needs still runs the others.
 #
 #   cmake -DSLANGC=<path> -DTARGETS=<target>[|<target>...] -DVARIABLE=<name> [-DINCLUDES=<directory>[|...]]
-#         [-DDEFINES=<macro>[|...]] [-DMETAL_SDK=<sdk>] [-DPRECISE=ON] -DSOURCE=<path> -DHEADER=<path>
+#         [-DDEFINES=<macro>[|...]] [-DMETAL_SDK=<sdk>] [-DMETAL_SOURCE=ON] [-DPRECISE=ON] -DSOURCE=<path>
+#         -DHEADER=<path>
 #         -DSCRATCH=<directory> -DROOT=<directory> [-DDEPFILE=<path>] [-DSTAMP=<path>] -P shader_library.cmake
 #
 # DEFINES names macros that every target compiles the source with, each defined to 1, beside the target's own.
@@ -37,6 +38,10 @@
 #
 # ROOT is the directory that the header names the source relative to. METAL_SDK is the SDK that the metallib runs on:
 # macosx, the default, or the devices' or the simulator's SDK of a UIKit platform, as iphoneos or xrsimulator.
+#
+# METAL_SOURCE makes the Metal target's code the Metal source that Slang generates, which the device compiles when the
+# library is created, in place of a metallib that the offline Metal compiler makes here. It is off by default, and the
+# build turns it on with PR_GPU_METAL_SHADER_SOURCE (CMakeLists.txt), which also builds the Metal backends to take it.
 
 cmake_minimum_required(VERSION 3.28)
 
@@ -337,14 +342,29 @@ function(metal_compile target directory)
     if (PRECISE)
         set(math -fno-fast-math)
     endif()
-    run(xcrun -sdk ${METAL_SDK} metal -std=metal4.0 ${math} ${minimum_${METAL_SDK}} -c "${source}"
-        -o "${directory}/library.air")
-    run(xcrun -sdk ${METAL_SDK} metallib "${directory}/library.air" -o "${directory}/library.metallib")
+    if (METAL_SOURCE)
+        # The library holds Slang's Metal source as it was written above, not a metallib, behind an eight-byte marker
+        # that no metallib starts with (a metallib starts "MTLB"): "PRMSL40", then "1" where PRECISE asks for precise
+        # math and "0" where it does not. The device compiles it when the library is created (gpu_shared_metal.mm,
+        # built with PR_GPU_METAL_SHADER_SOURCE). The offline Metal compiler is not run.
+        if (PRECISE)
+            set(mode 1)
+        else()
+            set(mode 0)
+        endif()
+        set(code "${directory}/library.msl")
+        file(WRITE "${code}" "PRMSL40${mode}${text}")
+    else()
+        run(xcrun -sdk ${METAL_SDK} metal -std=metal4.0 ${math} ${minimum_${METAL_SDK}} -c "${source}"
+            -o "${directory}/library.air")
+        run(xcrun -sdk ${METAL_SDK} metallib "${directory}/library.air" -o "${directory}/library.metallib")
+        set(code "${directory}/library.metallib")
+    endif()
     entry_records("${REFLECTED}")
     slot_records(metal "${REFLECTED}")
     set(RECORDS ${RECORDS} PARENT_SCOPE)
     set(SLOTS ${SLOTS} PARENT_SCOPE)
-    set(CODES "${directory}/library.metallib" PARENT_SCOPE)
+    set(CODES "${code}" PARENT_SCOPE)
 endfunction()
 
 function(metal_finish target directory)
