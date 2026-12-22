@@ -44,6 +44,7 @@ Merged from the branch `nexus-v2-upstream`, where this work is ported onto upstr
 | Wayland hidden frame | d543a954 | A hidden frame's first window geometry is never empty. |
 | Wayland overlay | 780f7f31, 37db93ab, 44f18c61 | An Overlay window is a layer surface where the compositor has wlr-layer-shell. |
 | UIKit display link rate | 91fac67a | Branch `uikit-display-link-rate`: the display link asks for the screen's fastest rate once the screen is known, so a 120 Hz iPad is not held at 60 Hz. |
+| Metal shader source | 7dfe1608 | Branch `metal-shader-source`: with the CMake option `PR_GPU_METAL_SHADER_SOURCE` (off by default), a Metal shader library holds the Metal source that Slang generates and the device compiles it, so a machine without the Metal Toolchain builds it. Off, the metallib path is unchanged. Carried from nova-stella 9fe2563e. |
 
 ### Also carried: the two presenter fixes, cut again for `lib/draw`
 
