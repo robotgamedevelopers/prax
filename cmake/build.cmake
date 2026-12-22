@@ -230,7 +230,8 @@ function(pr_slang target source)
     add_custom_command(OUTPUT ${stamp}
         BYPRODUCTS ${header}
         COMMAND ${CMAKE_COMMAND} -DSLANGC=${PR_SLANGC} -DTARGETS=${targets} -DVARIABLE=${SLANG_VARIABLE}
-            -DMETAL_SDK=${PR_METAL_SDK} -DINCLUDES=${includes} -DDEFINES=${defines} -DSOURCE=${source}
+            -DMETAL_SDK=${PR_METAL_SDK} -DMETAL_SOURCE=${PR_GPU_METAL_SHADER_SOURCE} -DINCLUDES=${includes}
+            -DDEFINES=${defines} -DSOURCE=${source}
             -DHEADER=${header} -DSTAMP=${stamp}
             -DDEPFILE=${stamp}.d
             -DSCRATCH=${PROJECT_BINARY_DIR}/slang/${directory}/${SLANG_VARIABLE} -DROOT=${PROJECT_SOURCE_DIR}

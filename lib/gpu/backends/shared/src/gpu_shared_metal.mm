@@ -503,11 +503,35 @@ PrStatus shaderLibraryCreate(PrGpuDevice* device, PrGpuShaderEntry* entries, uin
     @autoreleasepool {
         if (entryCount == 0)
             return PrStatus_InvalidData;
-        // Every entry point shares the one metallib, which the library's bytes hold until the library is destroyed.
-        dispatch_data_t data = dispatch_data_create(entries[0].code, entries[0].codeSize, nullptr, ^{});
         NSError* error = nil;
-        id<MTLLibrary> library = [d->device newLibraryWithData:data error:&error];
-        dispatch_release(data);
+        id<MTLLibrary> library = nil;
+#ifdef PR_GPU_METAL_SHADER_SOURCE
+        // A build with PR_GPU_METAL_SHADER_SOURCE holds Slang's Metal source behind an eight-byte marker
+        // (cmake/shader_library.cmake's METAL_SOURCE), whose last byte is '1' where the library asks for precise math.
+        // No metallib starts with the marker, so anything else is still read as a metallib, and a malformed one still
+        // fails. Either way the entry points share the one library.
+        const uint8_t* bytes = static_cast<const uint8_t*>(entries[0].code);
+        size_t size = entries[0].codeSize;
+        if (size > 8 && (prMemEquals(bytes, "PRMSL400", 8) || prMemEquals(bytes, "PRMSL401", 8))) {
+            NSString* text = [[NSString alloc] initWithBytes:bytes + 8 length:size - 8 encoding:NSUTF8StringEncoding];
+            NSString* source = [text autorelease];
+            if (source == nil)
+                return PrStatus_InvalidData;
+            MTLCompileOptions* options = [[MTLCompileOptions new] autorelease];
+            options.languageVersion = MTLLanguageVersion4_0;
+            if (bytes[7] == '1') {
+                options.mathMode = MTLMathModeSafe;
+                options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+            }
+            library = [d->device newLibraryWithSource:source options:options error:&error];
+        } else
+#endif
+        {
+            // Every entry point shares the one metallib, which the library's bytes hold until the library is destroyed.
+            dispatch_data_t data = dispatch_data_create(entries[0].code, entries[0].codeSize, nullptr, ^{});
+            library = [d->device newLibraryWithData:data error:&error];
+            dispatch_release(data);
+        }
         if (library == nil) {
             NSLog(@"lib/gpu: Metal took no shader library: %@", error);
             return PrStatus_InvalidData;

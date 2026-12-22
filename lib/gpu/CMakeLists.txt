@@ -34,6 +34,11 @@ if (PR_VISIONOS)
     list(APPEND metal_shared_links "-framework CompositorServices")
 endif()
 set_source_files_properties(${metal_shared_sources} PROPERTIES COMPILE_OPTIONS -fno-objc-arc)
+if (PR_GPU_METAL_SHADER_SOURCE)
+    # A shader library's Metal code may be source behind cmake/shader_library.cmake's marker (METAL_SOURCE).
+    set_source_files_properties(backends/shared/src/gpu_shared_metal.mm PROPERTIES
+                                COMPILE_DEFINITIONS PR_GPU_METAL_SHADER_SOURCE=1)
+endif()
 pr_backend_shared(gpu metal_shared SOURCES ${metal_shared_sources} LINK prax::gpu_shared ${metal_shared_links})
 pr_backend(gpu metal SHARED shared metal_shared INCLUDE backends/metal/include SOURCES backends/metal/src/gpu_metal.mm)
 set_source_files_properties(backends/metal/src/gpu_metal.mm PROPERTIES COMPILE_OPTIONS -fno-objc-arc)
