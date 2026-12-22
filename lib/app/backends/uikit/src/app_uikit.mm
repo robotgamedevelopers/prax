@@ -713,13 +713,16 @@ using namespace pr_impl;
     self.frameRequested = YES;
     if (self.displayLink == nil) {
         self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(displayFrame:)];
-#if !TARGET_OS_VISION
-        UIScreen* screen = uiKitScreenOf(self.host, self.view);
-        float fastest = screen != nil ? float(screen.maximumFramesPerSecond) : 60.0f;
-        self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(MIN(30.0f, fastest), fastest, fastest);
-#endif
         [self.displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     }
+#if !TARGET_OS_VISION
+    // The link can be made before the view has a scene, when no screen is known and the rate falls back to 60. Ask
+    // again once the screen is known, so a 120 Hz display is driven at 120 Hz.
+    UIScreen* screen = uiKitScreenOf(self.host, self.view);
+    float fastest = screen != nil ? float(screen.maximumFramesPerSecond) : 60.0f;
+    if (self.displayLink.preferredFrameRateRange.maximum != fastest)
+        self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(MIN(30.0f, fastest), fastest, fastest);
+#endif
     self.displayLink.paused = NO;
 }
 - (void)requestFrameAt:(double)time {
