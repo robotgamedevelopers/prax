@@ -237,7 +237,8 @@ bool laidOut(const LayoutTree* tree, LayoutNodeIndex node) {
         return false;
     // A node that a frame made since the last layout keeps the placement of the node that held its slot before, which
     // can name a box that is gone or is elsewhere. A placement holds only if each box that it passes through is an
-    // ancestor of the box before it, as a containing block always is.
+    // ancestor of the box before it, as a containing block always is, and has a fragment. A slot that held a text or an
+    // inline box in the last layout, and holds a new box now, has none.
     for (LayoutNodeIndex at = node;;) {
         LayoutNodeIndex parent = layoutCachePlacement(tree->cache, at).parent;
         if (parent == kPrLayoutNodeNone)
@@ -245,7 +246,7 @@ bool laidOut(const LayoutTree* tree, LayoutNodeIndex node) {
         LayoutNodeIndex above = layoutTreeNode(tree, at).parent;
         while (above != kPrLayoutNodeNone && above != parent)
             above = layoutTreeNode(tree, above).parent;
-        if (above == kPrLayoutNodeNone)
+        if (above == kPrLayoutNodeNone || layoutCachePlaced(tree->cache, parent) == nullptr)
             return false;
         at = parent;
     }
