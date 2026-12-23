@@ -216,6 +216,41 @@ TEST_CASE("a line's stops run along it, with a stop for each part where a level 
         nullptr, 0) == 0);
 }
 
+TEST_CASE("text made since the last layout in a reused slot is in no box that the layout gave no fragment") {
+    Fixture f;
+    PrLayoutBoxStyle box = block();
+    box.width = prLayoutLengthPx(400);
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, box);
+    PrLayoutNode kept = f.text(f.element(root, block()), "kept");
+    PrLayoutNode oldBox = f.element(root, block());
+    PrLayoutNode oldText = f.text(oldBox, "old");
+    f.layout(px(800, 600));
+
+    // A text takes the slot of the box, and its placement gives up the fragment that the box had.
+    prLayoutTreeErase(f.tree, oldBox);
+    PrLayoutNode between = f.text(root, "between");
+    REQUIRE(uint32_t(between) == uint32_t(oldBox));
+    f.layout(px(800, 600));
+
+    // The slots hold a box and its text again. The text's placement, from the first layout, names the slot of the box.
+    prLayoutTreeErase(f.tree, between);
+    PrLayoutNode newBox = f.element(root, block());
+    PrLayoutNode newText = f.text(newBox, "new");
+    REQUIRE(uint32_t(newBox) == uint32_t(oldBox));
+    REQUIRE(uint32_t(newText) == uint32_t(oldText));
+
+    PrLayoutLineStop stops[16];
+    CHECK(prLayoutLineStops(f.tree, root, PrLayoutTextPosition{kept, 0}, PrLayoutTextAffinity_Downstream,
+        PrLayoutLineStep_Same, nullptr, stops, 16) == 5);
+    PrLayoutRect rect{};
+    CHECK(!prLayoutNodeTextCaret(f.tree, newText, 0, PrLayoutTextAffinity_Downstream, PrLayoutCoordinates_Viewport,
+        &rect));
+
+    f.layout(px(800, 600));
+    CHECK(prLayoutNodeTextCaret(f.tree, newText, 0, PrLayoutTextAffinity_Downstream, PrLayoutCoordinates_Viewport,
+        &rect));
+}
+
 TEST_CASE("the position nearest a point: the nearer edge of the character under it, on the nearest line") {
     Block b("ab\n\ncd");
     PrRect a = b.caret(0);
