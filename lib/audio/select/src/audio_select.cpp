@@ -13,6 +13,9 @@
 #if defined(PR_AUDIO_HAS_MEMORY)
 #include "pr/audio_memory.h"
 #endif
+#if defined(PR_AUDIO_HAS_PULSE)
+#include "pr/audio_pulse.h"
+#endif
 #if defined(PR_AUDIO_HAS_WINDOWS)
 #include "pr/audio_windows.h"
 #endif
@@ -21,7 +24,10 @@ namespace pr_impl {
 
 namespace {
 
-constexpr PrStringView kBackendNames[PrAudioOutputBackend_Count] = {"default", "apple", "windows", "aaudio", "memory"};
+constexpr PrStringView kBackendNames[PrAudioOutputBackend_Count] = {
+    "default", "apple", "windows", "aaudio", "pulse",
+    "memory",
+};
 
 // The backends that the build includes, the platform's own first, followed by Default. Default creates the first entry,
 // so in a build without backends it creates nothing.
@@ -34,6 +40,9 @@ constexpr PrAudioOutputBackend kBuilt[] = {
 #endif
 #if defined(PR_AUDIO_HAS_AAUDIO)
     PrAudioOutputBackend_AAudio,
+#endif
+#if defined(PR_AUDIO_HAS_PULSE)
+    PrAudioOutputBackend_Pulse,
 #endif
 #if defined(PR_AUDIO_HAS_MEMORY)
     PrAudioOutputBackend_Memory,
@@ -82,6 +91,9 @@ PrAudioOutput* PR_NULLABLE prAudioOutputCreate(PrAudioOutputBackend backend, PrA
 #endif
 #if defined(PR_AUDIO_HAS_AAUDIO)
         case PrAudioOutputBackend_AAudio: return prAudioAAudioCreate(format, clock);
+#endif
+#if defined(PR_AUDIO_HAS_PULSE)
+        case PrAudioOutputBackend_Pulse: return prAudioPulseCreate(format, clock);
 #endif
 #if defined(PR_AUDIO_HAS_MEMORY)
         case PrAudioOutputBackend_Memory: return prAudioMemoryCreate(format, PrAudioMemoryPace_System, clock);

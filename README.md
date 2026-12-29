@@ -130,6 +130,7 @@ third-party library. A development build (`PR_DEVELOP`), an examples build (`PR_
 | audio | `PR_AUDIO_MEMORY` | output kept in memory, for a run without a device | every platform | on |
 | audio | `PR_AUDIO_APPLE` | Core Audio | Apple platforms | on |
 | audio | `PR_AUDIO_WINDOWS` | WASAPI | Windows | on |
+| audio | `PR_AUDIO_PULSE` | PulseAudio, and PipeWire through its PulseAudio server | desktop Linux | on |
 | compression | `PR_COMPRESS_BUILTIN` | Prax's codecs, for Deflate, Brotli, LZFSE, LZ4 and Zstandard | every platform | on |
 | compression | `PR_COMPRESS_APPLE` | Apple's Compression library, for Deflate, Brotli and LZFSE | Apple platforms | on |
 | credentials | `PR_CREDENTIAL_KEYCHAIN` | the Keychain | Apple platforms | on |

@@ -21,6 +21,7 @@ enum {
     PrAudioOutputBackend_Apple,     // Core Audio
     PrAudioOutputBackend_Windows,   // WASAPI
     PrAudioOutputBackend_AAudio,    // Android AAudio
+    PrAudioOutputBackend_Pulse,     // PulseAudio, and PipeWire through it
     PrAudioOutputBackend_Memory,    // keeps the samples in memory
     PrAudioOutputBackend_Count,
 };

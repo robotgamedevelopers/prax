@@ -31,6 +31,17 @@ if (TARGET pr_audio_aaudio)
     target_link_libraries(pr_audio_aaudio PUBLIC prax::clock)
 endif()
 
+# PulseAudio, the Linux desktop's, whose server PipeWire is too. It loads libpulse as the program runs, so the build
+# needs none.
+pr_backend(audio pulse INCLUDE backends/pulse/include SOURCES
+    backends/pulse/src/audio_pulse.cpp
+    backends/pulse/src/pulse_api.cpp
+    backends/pulse/src/pulse_output.cpp
+    LINK ${CMAKE_DL_LIBS})
+if (TARGET pr_audio_pulse)
+    target_link_libraries(pr_audio_pulse PUBLIC prax::clock)
+endif()
+
 # The audio output selector, which only programs link.
 pr_select(audio INCLUDE select/include SOURCES select/src/audio_select.cpp)
 target_link_libraries(pr_audio_select PUBLIC prax::clock)
@@ -49,5 +60,12 @@ if (PR_DEVELOP)
         else()
             target_sources(audio_tests PRIVATE backends/aaudio/src/aaudio_stream.cpp)
         endif()
+    endif()
+    # The PulseAudio output runs over a server that its tests stand in for, on every platform.
+    target_sources(audio_tests PRIVATE backends/pulse/tests/test_audio_pulse.cpp)
+    if (TARGET pr_audio_pulse)
+        target_link_libraries(audio_tests PRIVATE prax::audio_pulse)
+    else()
+        target_sources(audio_tests PRIVATE backends/pulse/src/pulse_output.cpp)
     endif()
 endif()
