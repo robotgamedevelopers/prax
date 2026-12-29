@@ -184,8 +184,9 @@ struct X11App : AppLinux {
 
     // The window that has the keyboard, or null.
     X11Window* PR_NULLABLE focused;
-    // The global hotkeys: each a key grabbed on the root with its modifiers, under every combination of Caps Lock and Num
-    // Lock, and whether its key is down, so that the press that the key repeats delivers no second event.
+
+    // The global hotkeys: each a key grabbed on the root with its modifiers, under every combination of Caps Lock and
+    // Num Lock, and whether its key is down, so that the press that the key repeats delivers no second event.
     RawArray<X11Hotkey> hotkeys;
 };
 
