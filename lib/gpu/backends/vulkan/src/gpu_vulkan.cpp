@@ -846,6 +846,10 @@ PrStatus initialize(GpuSharedDevice* device) {
     }
     d->info.features |= features | (d->bindless ? PrGpuFeatureFlag_Bindless : 0) | PrGpuFeatureFlag_Indirect |
         PrGpuFeatureFlag_BorderAddress;
+    VkPhysicalDeviceProperties adapter;
+    d->vk.GetPhysicalDeviceProperties(d->physical, &adapter);
+    if (adapter.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+        d->info.features |= PrGpuFeatureFlag_SharedMemory;
     d->info.maxTextureSize = d->limits.maxImageDimension2D;
     // Vulkan's flags for sample counts are the counts themselves. A float color format has the counts of the color
     // limit, and a depth format those of the depth limit.

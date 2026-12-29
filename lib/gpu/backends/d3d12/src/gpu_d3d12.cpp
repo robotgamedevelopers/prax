@@ -3705,6 +3705,10 @@ PrStatus initializeDevice(GpuSharedDevice* device) {
         d->info.features |= PrGpuFeatureFlag_Timestamps;
     if (d->spanTicks != nullptr)
         d->info.features |= PrGpuFeatureFlag_SpanTimestamps;
+    D3D12_FEATURE_DATA_ARCHITECTURE1 architecture{};
+    if (SUCCEEDED(d->device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &architecture, sizeof(architecture))) &&
+            architecture.UMA)
+        d->info.features |= PrGpuFeatureFlag_SharedMemory;
     // Inline ray queries are of tier 1.1.
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5{};
     if (SUCCEEDED(d->device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5))) &&

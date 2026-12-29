@@ -95,6 +95,10 @@ enum {
     // Shaders trace rays inline against acceleration structures (RayQuery in Slang), which command buffers build
     // (prGpuCommandsBuildBottomLevel and prGpuCommandsBuildTopLevel).
     PrGpuFeatureFlag_RayQuery = 1u << 13,
+
+    // The device has no memory of its own: it reads its textures from the processor's, as an integrated GPU does, so a
+    // renderer weighs the bytes of a texel before its arithmetic. Direct3D 12 and Vulkan report it.
+    PrGpuFeatureFlag_SharedMemory = 1u << 14,
 };
 typedef uint32_t PrGpuFeatureFlags;
 
