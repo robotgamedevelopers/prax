@@ -60,6 +60,19 @@ TEST_CASE("a memory output keeps what it renders on its own thread, at the pace 
     prAudioOutputDestroy(output);
 }
 
+TEST_CASE("an output of any usage plays alike where the system tells none apart") {
+    TestClock clock;
+    const PrAudioUsage usages[] = {PrAudioUsage_Interface, PrAudioUsage_Game};
+    for (PrAudioUsage usage : usages) {
+        PrAudioOutput* output =
+            prAudioOutputCreateWithUsage(PrAudioOutputBackend_Memory, PrAudioFormat{48000, 2}, usage, clock.get());
+        REQUIRE(output != nullptr);
+        CHECK(prAudioOutputFormat(output).sampleRate == 48000);
+        CHECK(prAudioOutputFormat(output).channels == 2);
+        prAudioOutputDestroy(output);
+    }
+}
+
 TEST_CASE("a memory output that its host paces renders on the host's thread as its clock moves") {
     TestClock clock;
     PrAudioOutput* output = prAudioMemoryCreate(PrAudioFormat{48000, 1}, PrAudioMemoryPace_Host, clock.get());

@@ -3,6 +3,7 @@
 
 #include "pr/audio.h"
 #include "pr/audio_select.h"
+#include "pr/mem.h"
 
 #include "audio/backends/aaudio/src/aaudio_stream.h"
 
@@ -16,7 +17,7 @@ TEST_CASE("the AAudio backend's name round trips, ignoring case") {
 }
 
 TEST_CASE("an AAudio output asks for floats of its format, shared, at low latency, as a sonification") {
-    AAudioRequest request = aaudioRequest(PrAudioFormat{48000, 2});
+    AAudioRequest request = aaudioRequest(PrAudioFormat{48000, 2}, PrAudioUsage_Interface);
     CHECK(request.sampleRate == 48000);
     CHECK(request.channelCount == 2);
     CHECK(request.format == kAAudioFormatPcmFloat);
@@ -25,9 +26,19 @@ TEST_CASE("an AAudio output asks for floats of its format, shared, at low latenc
     // A sonification mixes with what other apps play, and follows the ringer's volume and silent mode.
     CHECK(request.usage == kAAudioUsageAssistanceSonification);
     CHECK(request.contentType == kAAudioContentTypeSonification);
-    AAudioRequest mono = aaudioRequest(PrAudioFormat{44100, 1});
+    AAudioRequest mono = aaudioRequest(PrAudioFormat{44100, 1}, PrAudioUsage_Interface);
     CHECK(mono.sampleRate == 44100);
     CHECK(mono.channelCount == 1);
+}
+
+TEST_CASE("an AAudio output for a game asks as an interface's does, but for the usage and the content that it says") {
+    AAudioRequest request = aaudioRequest(PrAudioFormat{48000, 2}, PrAudioUsage_Game);
+    CHECK(request.usage == kAAudioUsageGame);
+    CHECK(request.contentType == kAAudioContentTypeMusic);
+    AAudioRequest other = aaudioRequest(PrAudioFormat{48000, 2}, PrAudioUsage_Interface);
+    other.usage = request.usage;
+    other.contentType = request.contentType;
+    CHECK(prMemEquals(&request, &other, sizeof(request)));
 }
 
 TEST_CASE("an AAudio output plays the format that its stream reports, and refuses one that it cannot render") {

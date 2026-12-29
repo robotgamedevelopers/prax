@@ -25,6 +25,14 @@ typedef struct PrAudioFormat {
     uint32_t channels;      // samples per frame, at most kPrAudioMaxChannels
 } PrAudioFormat;
 
+// What an output plays, on a system that sets the volume of a sound and says when it is silent by what the sound is, as
+// Android does. Other systems play every usage alike.
+enum {
+    PrAudioUsage_Interface,     // the sounds of an interface, such as a keyboard's clicks, which follow the ringer
+    PrAudioUsage_Game,          // a game's sounds and music, at the volume of media, whatever the ringer is set to
+};
+typedef uint8_t PrAudioUsage;
+
 // Writes `frames` frames to `samples`. Called on the output's thread.
 typedef void (*PrAudioRenderFn)(void* PR_NULLABLE context, float* samples, uint32_t frames);
 

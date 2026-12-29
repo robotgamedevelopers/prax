@@ -75,6 +75,13 @@ const PrBackendInterface* prAudioOutputSelectInterface(void) {
 }
 
 PrAudioOutput* PR_NULLABLE prAudioOutputCreate(PrAudioOutputBackend backend, PrAudioFormat format, const PrClock* clock) {
+    return prAudioOutputCreateWithUsage(backend, format, PrAudioUsage_Interface, clock);
+}
+
+PrAudioOutput* PR_NULLABLE prAudioOutputCreateWithUsage(PrAudioOutputBackend backend, PrAudioFormat format,
+        PrAudioUsage usage, const PrClock* clock) {
+    // Only Android tells usages apart.
+    (void)usage;
     PR_ASSERT(format.sampleRate != 0 && format.channels != 0 && format.channels <= kPrAudioMaxChannels);
     if (backend == PrAudioOutputBackend_Default) {
         uint32_t environment = 0;
@@ -90,7 +97,7 @@ PrAudioOutput* PR_NULLABLE prAudioOutputCreate(PrAudioOutputBackend backend, PrA
         case PrAudioOutputBackend_Windows: return prAudioWindowsCreate(format, clock);
 #endif
 #if defined(PR_AUDIO_HAS_AAUDIO)
-        case PrAudioOutputBackend_AAudio: return prAudioAAudioCreate(format, clock);
+        case PrAudioOutputBackend_AAudio: return prAudioAAudioCreate(format, usage, clock);
 #endif
 #if defined(PR_AUDIO_HAS_PULSE)
         case PrAudioOutputBackend_Pulse: return prAudioPulseCreate(format, clock);

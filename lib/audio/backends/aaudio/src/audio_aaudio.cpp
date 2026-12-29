@@ -25,6 +25,8 @@ static_assert(kAAudioFormatPcmFloat == AAUDIO_FORMAT_PCM_FLOAT);
 static_assert(kAAudioSharingModeShared == AAUDIO_SHARING_MODE_SHARED);
 static_assert(kAAudioPerformanceModeLowLatency == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
 static_assert(kAAudioUsageAssistanceSonification == AAUDIO_USAGE_ASSISTANCE_SONIFICATION);
+static_assert(kAAudioUsageGame == AAUDIO_USAGE_GAME);
+static_assert(kAAudioContentTypeMusic == AAUDIO_CONTENT_TYPE_MUSIC);
 static_assert(kAAudioContentTypeSonification == AAUDIO_CONTENT_TYPE_SONIFICATION);
 static_assert(kAAudioErrorDisconnected == AAUDIO_ERROR_DISCONNECTED);
 
@@ -37,6 +39,7 @@ const char* const kLogTag = "prax";
 
 struct AAudioOutput : PrAudioOutput {
     PrAudioFormat requested;
+    PrAudioUsage usage;
     PrAudioFormat format;           // what the first stream plays, which every stream after it must play too
     PrAudioRenderFn render;
     void* context;
@@ -129,7 +132,7 @@ bool openStream(AAudioOutput* output) {
         __android_log_print(ANDROID_LOG_WARN, kLogTag, "audio: no AAudio stream builder (%s)", resultText(result));
         return false;
     }
-    AAudioRequest request = aaudioRequest(output->requested);
+    AAudioRequest request = aaudioRequest(output->requested, output->usage);
     AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
     AAudioStreamBuilder_setSampleRate(builder, request.sampleRate);
     AAudioStreamBuilder_setChannelCount(builder, request.channelCount);
@@ -237,9 +240,10 @@ PrAudioFormat formatOf(const PrAudioOutput* output) {
 
 using namespace pr_impl;
 
-PrAudioOutput* PR_NULLABLE prAudioAAudioCreate(PrAudioFormat format, const PrClock* clock) {
+PrAudioOutput* PR_NULLABLE prAudioAAudioCreate(PrAudioFormat format, PrAudioUsage usage, const PrClock* clock) {
     AAudioOutput* output = allocZeroed<AAudioOutput>();
     output->requested = format;
+    output->usage = usage;
     output->clock = clock;
     output->destroyFn = destroy;
     output->formatFn = formatOf;

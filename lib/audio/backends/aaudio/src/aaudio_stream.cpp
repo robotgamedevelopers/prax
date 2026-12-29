@@ -4,15 +4,16 @@
 
 namespace pr_impl {
 
-AAudioRequest aaudioRequest(PrAudioFormat format) {
+AAudioRequest aaudioRequest(PrAudioFormat format, PrAudioUsage usage) {
+    bool game = usage == PrAudioUsage_Game;
     return AAudioRequest{
         .sampleRate = int32_t(format.sampleRate),
         .channelCount = int32_t(format.channels),
         .format = kAAudioFormatPcmFloat,
         .sharingMode = kAAudioSharingModeShared,
         .performanceMode = kAAudioPerformanceModeLowLatency,
-        .usage = kAAudioUsageAssistanceSonification,
-        .contentType = kAAudioContentTypeSonification,
+        .usage = game ? kAAudioUsageGame : kAAudioUsageAssistanceSonification,
+        .contentType = game ? kAAudioContentTypeMusic : kAAudioContentTypeSonification,
     };
 }
 

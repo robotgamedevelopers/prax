@@ -36,6 +36,10 @@ const PrBackendInterface* prAudioOutputSelectInterface(void);
 // device.
 PrAudioOutput* PR_NULLABLE prAudioOutputCreate(PrAudioOutputBackend backend, PrAudioFormat format, const PrClock* clock);
 
+// Creates an output as prAudioOutputCreate does, for sounds of `usage`. prAudioOutputCreate's are an interface's.
+PrAudioOutput* PR_NULLABLE prAudioOutputCreateWithUsage(PrAudioOutputBackend backend, PrAudioFormat format,
+    PrAudioUsage usage, const PrClock* clock);
+
 #if defined(__cplusplus)
 }
 #endif

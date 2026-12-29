@@ -16,11 +16,14 @@ constexpr int32_t kAAudioFormatPcmFloat = 2;                // AAUDIO_FORMAT_PCM
 constexpr int32_t kAAudioSharingModeShared = 1;             // AAUDIO_SHARING_MODE_SHARED
 constexpr int32_t kAAudioPerformanceModeLowLatency = 12;    // AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
 constexpr int32_t kAAudioUsageAssistanceSonification = 13;  // AAUDIO_USAGE_ASSISTANCE_SONIFICATION
+constexpr int32_t kAAudioUsageGame = 14;                    // AAUDIO_USAGE_GAME
+constexpr int32_t kAAudioContentTypeMusic = 2;              // AAUDIO_CONTENT_TYPE_MUSIC
 constexpr int32_t kAAudioContentTypeSonification = 4;       // AAUDIO_CONTENT_TYPE_SONIFICATION
 constexpr int32_t kAAudioErrorDisconnected = -899;          // AAUDIO_ERROR_DISCONNECTED
 
 // What the output asks a stream builder for: interleaved floats of the caller's format, in shared mode at low latency,
-// as a sonification, which mixes with other apps and follows the ringer's volume and silent mode.
+// as a sonification, which follows the ringer's volume and silent mode, or as a game, which follows the volume of
+// media.
 struct AAudioRequest {
     int32_t sampleRate;
     int32_t channelCount;
@@ -31,8 +34,8 @@ struct AAudioRequest {
     int32_t contentType;
 };
 
-// The request for an output of `format`.
-AAudioRequest aaudioRequest(PrAudioFormat format);
+// The request for an output of `format` for sounds of `usage`.
+AAudioRequest aaudioRequest(PrAudioFormat format, PrAudioUsage usage);
 
 // The format that an opened stream plays, from what it reports: its rate, its channels and its sample format. A zero
 // format ({0, 0}) is a stream that the output cannot render to: not of floats, without a rate, or with no channels or
