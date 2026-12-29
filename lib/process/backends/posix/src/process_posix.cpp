@@ -34,11 +34,6 @@
 #if defined(__linux__)
 #include <sys/syscall.h>
 #endif
-#if !defined(__APPLE__)
-extern "C" {
-extern char** environ;
-}
-#endif
 
 namespace pr_impl {
 
@@ -171,7 +166,8 @@ char** environment() {
 #if defined(__APPLE__)
     return *_NSGetEnviron();
 #else
-    return ::environ;
+    // <unistd.h> declares it.
+    return environ;
 #endif
 }
 
