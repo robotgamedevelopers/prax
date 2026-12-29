@@ -355,6 +355,7 @@ void destroy(PrApp* base) {
     for (uint32_t i = 0; i < app->monitors.count; ++i)
         prRawStringReset(&app->monitors.data[i].name);
     app->monitors.reset();
+    app->hotkeys.reset();
     app->scrollAxes.reset();
     x11ClipboardReset(app);
     disconnect(app);
@@ -442,5 +443,7 @@ PrApp* PR_NULLABLE prAppX11Create(const PrAppOptions* options) {
     app->trashPathFn = appLinuxTrashPath;
     app->dataReadFn = x11DataRead;
     app->dataWriteFn = x11DataWrite;
+    app->hotkeyRegisterFn = x11HotkeyRegister;
+    app->hotkeyUnregisterFn = x11HotkeyUnregister;
     return app;
 }

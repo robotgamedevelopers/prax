@@ -88,6 +88,14 @@ struct X11Monitor {
 
 struct X11Window;
 
+// A global hotkey (prAppHotkeyRegister): its tag, its X11 keycode and core modifiers, and whether it is held.
+struct X11Hotkey {
+    uint64_t tag;
+    uint8_t keycode;
+    uint16_t modifiers;
+    bool down;
+};
+
 // A scroll axis of a master pointer, which XInput2 reports as a valuator: the device and the valuator, whether it
 // scrolls across, the change of its value that one step of a wheel makes, and its last value, if known.
 struct X11ScrollAxis {
@@ -176,6 +184,9 @@ struct X11App : AppLinux {
 
     // The window that has the keyboard, or null.
     X11Window* PR_NULLABLE focused;
+    // The global hotkeys: each a key grabbed on the root with its modifiers, under every combination of Caps Lock and Num
+    // Lock, and whether its key is down, so that the press that the key repeats delivers no second event.
+    RawArray<X11Hotkey> hotkeys;
 };
 
 // A window's state, after the shared state (app_shared_linux.h).
