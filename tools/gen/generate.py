@@ -66,9 +66,10 @@ def pairs(directory, *stems):
 
 
 GENERATORS = {
+    "av1": Generator(("av1_spec",), pairs("av1/src", "av1_tables")),
     "brotli": Generator(("rfcs",), pairs("brotli/src", "brotli_tables")),
     "charset": Generator(("encodings",), files("charset/include/pr", "charset_names.h")
-                         + pairs("charset/src", "charset_labels", "charset_tables")),
+                         + pairs("charset/src", "charset_labels", "charset_tables", "charset_pdf_doc")),
     "css": Generator(("webref", "drafts"),
                      files("css/include/pr", "css_descriptors.h", "css_keywords.h", "css_properties.h")
                      + pairs("css/src", "css_at_rule", "css_color", "css_keyword", "css_property", "css_pseudo",
@@ -77,9 +78,12 @@ GENERATORS = {
     "dom": Generator(("webref",), files("dom/include/pr", "dom_event_handler.h", "dom_input_type.h", "dom_tag.h")
                      + pairs("dom/src", "dom_attribute", "dom_event_handler", "dom_tag")),
     "float": Generator((), files("core/src", "float_convert_tables.h")),
+    "font": Generator(("agl",), pairs("font/src", "font_glyph_list")),
     "gpu": Generator((), files("gpu/include/pr", "gpu_format.h") + files("gpu/src", "gpu_formats.h")),
     "html": Generator(("webref", "entities"), pairs("html/src", "html_adjust")
                       + files("html_entity/src", "html_entity.cpp")),
+    "hyphen": Generator(("hyphenation", "encodings", "libhyphen"), pairs("text/src", "text_hyphen_data")
+                        + pairs("text/tests", "text_hyphen_fixtures")),
     "intl": Generator(("cldr", "unicode", "tzdb"), pairs(
         "intl/src", "intl_calendar_data", "intl_collation_data", "intl_collation_root_data", "intl_currency_data",
         "intl_date_data", "intl_display_data", "intl_list_data", "intl_locale_data", "intl_number_data",
@@ -89,6 +93,10 @@ GENERATORS = {
                         + pairs("locale/src", "locale_data", "locale_id_data")),
     "mathml": Generator(("mathml",), pairs("font/src", "font_math_unicode") + pairs("mathml/src", "mathml_dictionary")
                         + pairs("tex/src", "tex_dictionary")),
+    "pdf": Generator(("arlington",), pairs("pdf/src", "pdf_model_data")),
+    "pdf_cmaps": Generator(("cmaps",), pairs("pdf/src", "pdf_cmap_data")),
+    "pdf_fonts": Generator(("core14_afm",), pairs("pdf/src", "pdf_standard_fonts")),
+    "shaping": Generator(("unicode", "microsoft-use"), pairs("text/backends/builtin/src", "ot_syllable_data")),
     "svg": Generator(("webref",), files("svg/include/pr", "svg_attribute.h")
                      + pairs("svg/src", "svg_animate_names", "svg_attribute")),
     "time_zone": Generator(("tzdb", "cldr"), files("date_time/include/pr", "time_zones.h")

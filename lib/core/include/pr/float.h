@@ -57,6 +57,7 @@ PR_CRT_IMPORT float __cdecl expf(float x);
 PR_CRT_IMPORT float __cdecl floorf(float x);
 PR_CRT_IMPORT float __cdecl log2f(float x);
 PR_CRT_IMPORT float __cdecl logf(float x);
+PR_CRT_IMPORT float __cdecl nearbyintf(float x);
 PR_CRT_IMPORT float __cdecl roundf(float x);
 PR_CRT_IMPORT float __cdecl sinf(float x);
 PR_CRT_IMPORT float __cdecl sqrtf(float x);
@@ -328,6 +329,34 @@ static inline double prF64FloorMod(double a, double step) {
     return r == 0 ? (step < 0 ? -0.0 : 0.0) : r;
 }
 
+// Returns the value at `t`, in [0, 1), of the range from `min` to `max`: `min` plus `t` of the range or, for a positive
+// `step`, the multiple of `step` past `min` that `t` picks among those in the range, where one within a thousandth of
+// `step` of `max` is `max`. A `max` below `min` is `min`. Any NaN gives NaN, an infinite `min` gives `min`, an infinite
+// range NaN, and an infinite `step` `min`. A `step` that is not positive, or too small to count the steps, is ignored.
+static inline double prF64RangeAt(double t, double min, double max, double step) {
+    if (prF64IsNan(min) || prF64IsNan(max) || prF64IsNan(step))
+        return kPrF64Nan;
+    if (!prF64IsFinite(min))
+        return min;
+    if (max < min)
+        max = min;
+    double range = max - min;
+    if (!prF64IsFinite(range))
+        return kPrF64Nan;
+    if (!prF64IsFinite(step) && step > 0)
+        return min;
+    if (!(step > 0) || !prF64IsFinite(range / step))
+        return min + t * range;
+    // A last step that a division made inexact still reaches `max`.
+    double epsilon = step / 1000 > 0 ? step / 1000 : 0x1.0p-1074;
+    double steps = prF64Floor(range / step);
+    if (prF64Abs(min + steps * step - max) > epsilon && prF64Abs(min + (steps + 1) * step - max) <= epsilon)
+        steps += 1;
+    double index = prF64Floor(t * (steps + 1));
+    double value = min + index * step;
+    return index == steps && prF64Abs(value - max) <= epsilon ? max : value;
+}
+
 // Returns `value` truncated toward zero and clamped to the range of an int32_t, or 0 for NaN.
 PR_CONSTEXPR int32_t prF64SaturateI32(double value) {
     if (prF64IsNan(value))
@@ -441,6 +470,11 @@ static inline float prF32Ceil(float value) {
 // Returns `value` rounded to the nearest integer, with halves rounded away from zero.
 static inline float prF32Round(float value) {
     return PR_MATH_BUILTIN(roundf)(value);
+}
+
+// Rounds to the nearest integer, the even one of two that are as near (IEEE 754's roundTiesToEven).
+static inline float prF32RoundEven(float value) {
+    return PR_MATH_BUILTIN(nearbyintf)(value);
 }
 
 // Returns the remainder of `x` divided by `y`, with the sign of `x`, as computed by the C library.

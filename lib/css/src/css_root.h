@@ -16,8 +16,8 @@
 #include "css/src/css_object.h"
 #include "css/src/css_owner.h"
 #include "css/src/css_pseudo.h"
+#include "css/src/css_registry.h"
 #include "css/src/css_style.h"
-#include "css/src/css_syntax_definition.h"
 #include "dom/src/dom_hooks.h"
 #include "dom/src/dom_node.h"
 
@@ -101,15 +101,6 @@ void cssElementAnimated(PrDomElement* element);
 // Frees the element's style data, and the sheet that the element owns.
 void cssElementStyleDestroy(CssElementStyle* PR_NULLABLE style);
 
-// A custom property registered by CSS.registerProperty (css-properties-values-api-1/#registered-custom-property).
-struct CssRegisteredProperty {
-    PrRawString name;
-    PrRawString syntax;                  // syntax as it was given
-    PrRawString initialValue;            // the null string if none was given
-    CssSyntaxDefinition definition;      // result of parsing `syntax`
-    bool inherits;
-};
-
 // The functions through which CSS reaches the presentation of a document. The presentation gives them to the document's
 // CSS state while it presents the document, and each takes the presentation.
 struct CssPresentationHooks {
@@ -126,6 +117,14 @@ struct CssPresentationHooks {
     // Returns true if the presentation will request fonts at its next layout, which keeps the document's FontFaceSet
     // pending on the environment (css-font-loading-3/#fontfaceset-pending-on-the-environment).
     bool (*awaitsFontRequests)(const void* presentation);
+
+    // Lays the document out if that may request fonts (awaitsFontRequests), so that the faces its text needs start
+    // loading now rather than at the next rendering update.
+    void (*requestFonts)(void* presentation);
+
+    // Returns true if a face that the presentation's text uses outside the document's FontFaceSet is loading, which
+    // keeps the set pending on the environment too.
+    bool (*loadsFonts)(const void* presentation);
 
     // An effect that targets the element or one of its pseudo-elements changed: its keyframes, its timing, its
     // animation or its playback. The element is styled again, which computes the effect's keyframes for it.
@@ -149,9 +148,9 @@ struct CssRoot {
     // For a document, the sheets constructed for it, which hold no reference. A sheet removes itself as it is freed.
     RawArray<PrCssStyleSheet* PR_NONNULL> constructed;
 
-    // The registered custom properties (css-properties-values-api-1/#dom-window-registeredpropertyset-slot), in the
-    // order in which they were registered.
-    RawArray<CssRegisteredProperty> registered;
+    // For a document, the custom properties that CSS.registerProperty registered
+    // (css-properties-values-api-1/#dom-window-registeredpropertyset-slot).
+    CssRegistry registered;
 
     PrCssFontFaceSet* PR_NULLABLE fonts;             // css-font-loading-3/#document-font-face-set, created on first use
     PrCssFontCallback fontCallback;                  // notified of font loads, or a null faceStatus for none
@@ -213,7 +212,7 @@ PrCssStyleSheetList* cssDocumentStyleSheets(PrDomDocument* document);
 // Registers the custom property `name` (css-properties-values-api-1/#register-a-custom-property). Returns Syntax for a
 // name that is not a custom property name, a syntax that is not a syntax string, or an initial value that the syntax
 // does not accept. Returns NotAllowed for a name that is already registered. A null `initialValue` means that none was
-// given.
+// given. A registration restyles every element of the document.
 PrStatus cssRegisterProperty(PrDomDocument* document, PrStringView name, PrStringView syntax,
     bool inherits, PrStringView initialValue);
 

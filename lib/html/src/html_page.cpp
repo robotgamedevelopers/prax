@@ -16,6 +16,7 @@
 #include "pr/css_presentation.h"
 #include "pr/dom_xml.h"
 #include "pr/float.h"
+#include "pr/image.h"
 #include "pr/image_texture_source.h"
 #include "pr/mime.h"
 #include "pr/mime_sniff.h"
@@ -38,6 +39,8 @@
 #include "css/src/css_presentation_hooks.h"
 #include "css/src/css_root.h"
 #include "css/src/css_serialize.h"
+#include "css/src/css_view.h"
+#include "dom/src/dom_agent.h"
 #include "dom/src/dom_attribute.h"
 #include "dom/src/dom_custom.h"
 #include "dom/src/dom_element_state.h"
@@ -45,13 +48,16 @@
 #include "dom/src/dom_resource.h"
 #include "html/src/html_canvas.h"
 #include "html/src/html_document.h"
+#include "html/src/html_form_submission.h"
 #include "html/src/html_forms.h"
+#include "html/src/html_history.h"
 #include "html/src/html_image.h"
 #include "html/src/html_image_source.h"
 #include "html/src/html_link.h"
 #include "html/src/html_markdown.h"
 #include "html/src/html_media.h"
 #include "html/src/html_parser.h"
+#include "html/src/html_pdf.h"
 #include "html/src/html_render_blocking.h"
 #include "html/src/html_svg_image.h"
 #include "html/src/html_window.h"
@@ -109,13 +115,15 @@ enum {
     HtmlLoadKind_Markdown, // an HTML document built from the Markdown (isMarkdownDocument)
     HtmlLoadKind_Text,     // html/#read-text
     HtmlLoadKind_Media,    // html/#read-media
+    HtmlLoadKind_Pdf,      // the PDF viewer's document (html/#navigate-ua-inline, html_pdf.h)
     HtmlLoadKind_HandOff,  // not shown: handed off to external software (html/#hand-off-to-external-software)
 };
 typedef uint8_t HtmlLoadKind;
 
-// Returns how a browsing context shows a response of the MIME type `type`. A type that the engine does not render, such
-// as a PDF's, since it has no PDF viewer, is handed off, and the context keeps its document. No type, or one that
-// mimesniff counts as unknown (mimesniff/#mime-type-sniffing-algorithm), is HTML.
+// Returns how a browsing context shows a response of the MIME type `type` (html/#loading-a-document). A PDF shows in
+// the engine's PDF viewer, as its PDF viewer supported is true (html/#pdf-viewer-supported). A type that the engine
+// does not render is handed off, and the context keeps its document. No type, or one that mimesniff counts as unknown
+// (mimesniff/#mime-type-sniffing-algorithm), is HTML.
 HtmlLoadKind loadKindOf(PrStringView type) {
     PrStringView essence = prMimeTypeEssenceFromString(type);
     if (essence.size == 0 || prAsciiEqualsFold(essence, "text/html") || prAsciiEqualsFold(essence, "unknown/unknown") ||
@@ -130,14 +138,18 @@ HtmlLoadKind loadKindOf(PrStringView type) {
         return HtmlLoadKind_Text;
     if (mediaHostOf(essence) != PrDomTag_Unknown)
         return HtmlLoadKind_Media;
+    if (htmlIsPdfMimeType(essence))
+        return HtmlLoadKind_Pdf;
     return HtmlLoadKind_HandOff;
 }
 
 // Returns the options that parse Markdown of the content type `type`. Its variant parameter (RFC 7763) chooses
 // CommonMark alone for `CommonMark` and GFM's extensions for `GFM`, compared without regard to case. Any other variant,
-// or none, is parsed with the extensions that GitHub renders.
+// or none, is parsed with the extensions that GitHub renders and front matter, which a Markdown file can lead with, as
+// GitHub and static site generators read it, and which can give the document its title and its language.
 PrMarkdownOptions markdownOptionsOf(PrStringView type) {
     PrMarkdownOptions options = prMarkdownOptionsDefault();
+    options.extensions |= PrMarkdownExtensionFlag_FrontMatter;
     PrMimeType* parsed = nullptr;
     PrStringView variant{nullptr, 0};
     if (prMimeTypeCreate(type, &parsed) && prMimeTypeParameter(parsed, "variant", &variant)) {
@@ -188,6 +200,14 @@ bool scriptKind(const PrDomElement* element, PrHtmlScriptKind* out) {
 // load sees the fonts that the document started loading.
 bool delaysLoad(DomFetchDestination destination) {
     return destination != DomFetchDestination_Media && destination != DomFetchDestination_Empty;
+}
+
+// Returns true if a fetch for `destination` loads a document into a navigable, as a navigation does: a frame's, an
+// iframe's, an object's or an embed's document, or a document that a link preloads.
+bool navigates(DomFetchDestination destination) {
+    return destination == DomFetchDestination_Document || destination == DomFetchDestination_Frame ||
+        destination == DomFetchDestination_Iframe || destination == DomFetchDestination_Object ||
+        destination == DomFetchDestination_Embed;
 }
 
 void advance(PrHtmlPage* page);
@@ -290,27 +310,27 @@ HtmlResourceReport reportOf(const HtmlFetch* fetch) {
         .url = prRawStringView(&fetch->url),
         .initiator = fetch->initiator,
         .timing = fetch->timing,
-        .anchor = fetch->anchor,
+        .requested = fetch->requested,
         .responseType = fetch->responseType,
         .responseStatus = fetch->responseStatus,
         .contentType = prRawStringView(&fetch->contentType),
         .contentEncoding = prRawStringView(&fetch->contentEncoding),
         .serverTiming = prRawStringView(&fetch->serverTiming),
         .sentReferrer = prRawStringView(&fetch->sentReferrer),
+        .error = fetch->error,
     };
 }
 
-// Reports the finished fetch to the timeline of its window. A fetch that a CORS check blocked has no entry
-// (resource-timing/#resources-included-in-the-performanceresourcetiming-interface). The container of a document that a
-// redirect brought from another origin learns nothing of its response.
+// Reports the finished fetch to the timeline of its window, as a network error if a policy blocked it
+// (fetch/#fetch-finale). The container of a document that a redirect brought from another origin learns nothing of its
+// response.
 void reportFetch(HtmlFetch* fetch) {
     PrHtmlPage* page = fetch->page;
     bool fetched = fetch->responseStatus != 0 || fetch->error != PrNetError_None;
-    if (page == nullptr || fetch->fetcher == nullptr || !fetched || fetch->error == PrNetError_Blocked)
+    if (page == nullptr || fetch->fetcher == nullptr || !fetched)
         return;
     HtmlResourceReport report = reportOf(fetch);
-    bool frame = fetch->destination == DomFetchDestination_Document || fetch->destination == DomFetchDestination_Object;
-    if (frame && fetch->timing.crossOriginRedirect)
+    if (navigates(fetch->destination) && fetch->timing.crossOriginRedirect)
         report.responseType = PrFetchResponseType_Opaque;
     htmlPerformanceMarkResource(page->window, &report);
 }
@@ -327,6 +347,16 @@ void freeDataBody(void* PR_NULLABLE context, PrByteView) {
     prMemoryFree(body);
 }
 
+// Returns true if the document of the page's window has the origin of `url`, the URL of a response, or false for the
+// null view or a URL that does not parse.
+bool isSameOriginAs(const PrHtmlPage* page, PrStringView url) {
+    PrUrl* parsed = nullptr;
+    bool same = url.data != nullptr && prUrlCreate(url, nullptr, PrCharset_Utf8, &parsed) == PrStatus_Ok &&
+        htmlWindowIsSameOriginAsUrl(page->window, parsed);
+    prUrlDestroy(parsed);
+    return same;
+}
+
 // Passes the response to the fetch's callback, and releases the agent's reference.
 void completeFetch(HtmlFetch* fetch) {
     PrHtmlPage* page = fetch->page;
@@ -339,7 +369,7 @@ void completeFetch(HtmlFetch* fetch) {
         return;
     }
     // The body that the fetch read becomes a blob without a copy, which a receiver that keeps it retains.
-    PrBlob* body = nullptr;
+    const PrBlob* body = nullptr;
     if (fetch->status == PrStatus_Ok) {
         body = prBlobCreate(PrByteView{fetch->body.data, fetch->body.count}, freeBody, nullptr);
         fetch->body = RawArray<uint8_t>{};
@@ -352,6 +382,7 @@ void completeFetch(HtmlFetch* fetch) {
         .contentLanguage = prRawStringView(&fetch->contentLanguage),
         .url = prRawStringView(&fetch->responseUrl),
         .opaque = fetch->responseType == PrFetchResponseType_Opaque,
+        .sameOrigin = page != nullptr && isSameOriginAs(page, prRawStringView(&fetch->responseUrl)),
         .sniffFlags = fetch->sniffFlags,
     };
     // A frame's document, which the callback may commit, takes the timing and the policies of this fetch
@@ -560,8 +591,7 @@ bool nestedResponseAllowed(PrStringView origin, PrFetchEmbedderPolicy policy, co
 void fetchEvent(void* PR_NULLABLE context, PrFetch* handle, PrFetchEvent event) {
     HtmlFetch* fetch = static_cast<HtmlFetch*>(context);
     // A frame document that its container fetches is refused if the container's embedder policy forbids it.
-    bool frame = fetch->mode == PrFetchMode_Navigate &&
-        (fetch->destination == DomFetchDestination_Document || fetch->destination == DomFetchDestination_Object);
+    bool frame = fetch->mode == PrFetchMode_Navigate && navigates(fetch->destination);
     if (frame && (event == PrFetchEvent_Response || event == PrFetchEvent_Redirect)) {
         HtmlNavigationResponse response = navigationResponseOf(handle);
         bool allowed = nestedResponseAllowed(prRawStringView(&fetch->origin), fetch->embedderPolicy, response);
@@ -637,6 +667,10 @@ PrFetchDestination fetchDestinationOf(DomFetchDestination destination) {
     switch (destination) {
         case DomFetchDestination_Document:
             return PrFetchDestination_Document;
+        case DomFetchDestination_Frame:
+            return PrFetchDestination_Frame;
+        case DomFetchDestination_Iframe:
+            return PrFetchDestination_Iframe;
         case DomFetchDestination_Script:
             return PrFetchDestination_Script;
         case DomFetchDestination_Style:
@@ -652,7 +686,9 @@ PrFetchDestination fetchDestinationOf(DomFetchDestination destination) {
         case DomFetchDestination_Json:
             return PrFetchDestination_Json;
         case DomFetchDestination_Object:
-            break;
+            return PrFetchDestination_Object;
+        case DomFetchDestination_Embed:
+            return PrFetchDestination_Embed;
     }
     return PrFetchDestination_Object;
 }
@@ -707,7 +743,7 @@ struct FetchSettings {
 // (html/#cors-settings-attribute-credentials-mode).
 FetchSettings fetchSettingsOf(DomFetchDestination destination, DomCorsSettings cors) {
     FetchSettings settings{PrFetchMode_NoCors, PrFetchCredentials_Include, delaysLoad(destination)};
-    if (destination == DomFetchDestination_Document || destination == DomFetchDestination_Object) {
+    if (navigates(destination)) {
         settings.mode = PrFetchMode_Navigate;
         return settings;
     }
@@ -752,7 +788,7 @@ HtmlFetch* createFetch(PrHtmlPage* page, PrStringView url, DomFetchDestination d
     if (settings.delaysLoad)
         ++page->delayingFetches;
     fetch->destination = destination;
-    fetch->anchor = htmlPerformanceFetchAnchor(page->window, page->host.fetcher);
+    fetch->requested = htmlWindowClockNow(page->window);
     fetch->delaysLoad = settings.delaysLoad;
     fetch->agent = page->window->agent;
     fetch->fetcher = page->host.fetcher;
@@ -783,6 +819,26 @@ void answerFetch(HtmlFetch* fetch, PrStatus status) {
     htmlWindowQueueTask(fetch->page->window, completeFetchTask, fetch, dropFetch);
 }
 
+// The media types of the formats that a server may choose between by a request's Accept header, as a CDN chooses AVIF
+// or WebP over JPEG for a client that names them.
+constexpr PrStringView kNegotiatedImages[] = {"image/avif", "image/webp", "image/apng"};
+
+// Returns the Accept header of a request for an image: the negotiated formats that `images` decodes, before the value
+// that fetch/#fetching gives an image's request, so that a server sends only those that the page decodes.
+PrRawString imageAccept(const PrImageCodecSet* images) {
+    PrTextBuffer value{};
+    for (PrStringView type : kNegotiatedImages) {
+        if (!prImageCodecSetSupportsType(images, type))
+            continue;
+        prTextBufferAppend(&value, type);
+        prTextBufferAppend(&value, ",");
+    }
+    prTextBufferAppend(&value, "image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5");
+    PrRawString accept = prRawStringCopy(prTextBufferView(&value));
+    prTextBufferReset(&value);
+    return accept;
+}
+
 // Fetches `url`, an absolute URL without a fragment, for `destination` with `settings`, and calls `done` with `data`
 // and the result. The result of a data: URL, or a network error for a context without a fetcher, is passed during this
 // call. Any other result is passed in a task once the response arrives. If the context drops the fetch first, it calls
@@ -797,14 +853,19 @@ void startFetch(PrHtmlPage* page, PrStringView url, DomFetchDestination destinat
         if (prAsciiStartsWithFold(url, "data:"))
             status = prUrlProcessData(url, body, &contentType);
         // The decoded body becomes a blob without a copy, which a receiver that keeps it retains.
-        PrBlob* blob = nullptr;
+        const PrBlob* blob = nullptr;
         if (status == PrStatus_Ok)
             blob = prBlobCreate(prStringBytes(prRawStringView(body)), freeDataBody, body);
         else
             freeDataBody(body, PrByteView{});
+        // A data: URL's origin is opaque, which is the origin of no document.
         DomFetchResult result{
-            status, uint16_t(status == PrStatus_Ok ? 200 : 0), blob, prRawStringView(&contentType),
-            PrStringView{nullptr, 0}, status == PrStatus_Ok ? url : PrStringView{nullptr, 0}, false,
+            .status = status,
+            .responseStatus = uint16_t(status == PrStatus_Ok ? 200 : 0),
+            .body = blob,
+            .contentType = prRawStringView(&contentType),
+            .contentLanguage = PrStringView{nullptr, 0},
+            .url = status == PrStatus_Ok ? url : PrStringView{nullptr, 0},
         };
         done(data, &result);
         prBlobRelease(blob);
@@ -812,6 +873,8 @@ void startFetch(PrHtmlPage* page, PrStringView url, DomFetchDestination destinat
         return;
     }
     HtmlFetch* fetch = createFetch(page, url, destination, settings);
+    if (destination == DomFetchDestination_Image && page->host.images != nullptr)
+        fetch->requestHeaders.push(HtmlFetchHeader{prRawStringCopy("Accept"), imageAccept(page->host.images)});
     fetch->initiator = initiator;
     // An element's valid attribute overrides its document's policy (html/#referrer-policy-attribute).
     domReferrerPolicyFromToken(referrerPolicy, &fetch->referrerPolicy);
@@ -1094,7 +1157,7 @@ PrStatus executeScript(PrHtmlPage* page, const PreparedScript* prepared) {
     // a failed module that another graph fetches again since is no module of this one's.
     bool failed = module ? prepared->moduleFailed : prRawStringIsNull(&prepared->source);
     if (failed) {
-        domEventFire(prepared->element, "error");
+        domEventFire(prepared->element, "error", domDocumentNow(prepared->element->document));
         return PrStatus_Ok;
     }
     PrHtmlScript script{
@@ -1120,7 +1183,7 @@ PrStatus executeScript(PrHtmlPage* page, const PreparedScript* prepared) {
     page->window->currentScript = previous;
     page->runningScript = running;
     if (status == PrStatus_Ok && prepared->external)
-        domEventFire(prepared->element, "load");
+        domEventFire(prepared->element, "load", domDocumentNow(prepared->element->document));
     return status;
 }
 
@@ -1136,7 +1199,7 @@ void scriptFetched(void* PR_NULLABLE data, const DomFetchResult* result) {
         PrStringView body = domFetchText(result);
         PrCharset charset = script->charset;
         if (script->kind == PrHtmlScriptKind_Classic) {
-            PrCharset response = prCharsetFromMimeType(result->contentType);
+            PrCharset response = prMimeTypeCharsetFromString(result->contentType);
             charset = prCharsetSniffBom(body);
             if (charset == PrCharset_None)
                 charset = response != PrCharset_None ? response : script->charset;
@@ -1353,10 +1416,11 @@ PrStatus stopIfDiscarded(const PrHtmlPage* page, PrStatus status) {
 // The HTML parser's scripting hook. The script text starts at the parser's script start.
 PrStatus prepareScript(void* context, PrDomElement* element) {
     PrHtmlPage* page = static_cast<PrHtmlPage*>(context);
-    // The parser performs a microtask checkpoint before a script that it meets, unless a script runs
-    // (html/#scriptEndTag).
-    if (!page->runningScript)
-        domAgentCheckpoint(page->window->agent);
+    // The parser performs a microtask checkpoint before a script that it meets if the JavaScript execution context
+    // stack is empty (html/#scriptEndTag), and not when script writes the markup.
+    PrDomAgent* agent = page->window->agent;
+    if (!domAgentScriptRunning(agent))
+        domAgentCheckpoint(agent);
     htmlInputPosition(htmlInputText(&page->parser.tokenizer), &page->locationAt, page->parser.scriptStart, &page->line,
         &page->column);
     return stopIfDiscarded(page, prepareScriptAt(page, element, page->line, page->column));
@@ -1382,11 +1446,6 @@ void queueTask(void* PR_NULLABLE context, void (*run)(void* data), void* data, v
 
 void queueDelayingTask(void* PR_NULLABLE context, void (*run)(void* data), void* data, void (*PR_NULLABLE drop)(void* data)) {
     htmlWindowQueueTask(static_cast<PrHtmlPage*>(context)->window, run, data, drop, true);
-}
-
-bool queueMicrotask(void* PR_NULLABLE context, void (*run)(void* data), void (*drop)(void* data), void* data) {
-    PrHtmlPage* page = static_cast<PrHtmlPage*>(context);
-    return page->host.microtask != nullptr && page->host.microtask(page->host.context, page, run, drop, data);
 }
 
 bool compileHandler(void* PR_NULLABLE context, PrDomEventTarget* target, PrDomElement* element,
@@ -1474,6 +1533,82 @@ bool changeEncoding(void* data, PrCharset charset) {
     return false;
 }
 
+// Fires a page transition event named `type` at the window, with its document as the target
+// (html/#fire-a-page-transition-event). No document is kept for a traversal to show again, so none persists.
+void firePageTransition(PrHtmlWindow* window, PrStringView type) {
+    PrDomEventInit init = prDomEventInitDefault();
+    init.bubbles = true;
+    init.cancelable = true;
+    init.timeStamp = htmlWindowClockNow(window);
+    PrDomEvent* event = prHtmlPageTransitionEventAsEvent(prHtmlPageTransitionEventCreate(type, &init, false));
+    event->trusted = true;
+    domEventDispatch(window, event, window->document);
+    domEventRelease(event);
+}
+
+// Fires beforeunload at the documents of the page and of the frames nested in it, in tree order, as checking whether
+// unloading is canceled does (html/#checking-if-unloading-is-canceled). Each document is unloading while its event
+// runs. Unloading goes on whatever the events say: a prompt that a canceled event asks for would accept it, as a
+// browser that WebDriver drives answers one.
+void fireBeforeUnload(PrHtmlPage* page) {
+    PrDomDocument* document = page->window->document;
+    if (document == nullptr || page->discarded)
+        return;
+    domNodeHold(document);
+    ++document->unloadCounter;
+    PrDomEvent* event = prHtmlBeforeUnloadEventAsEvent(htmlBeforeUnloadEventCreate(htmlWindowClockNow(page->window)));
+    domEventDispatch(page->window, event, document);
+    domEventRelease(event);
+    --document->unloadCounter;
+    domNodeUnhold(document);
+    // A frame's script may remove frames, which the page discards but keeps until a task of its own.
+    RawArray<PrHtmlPage* PR_NONNULL> children;
+    children.append(page->children.data, page->children.count);
+    for (PrHtmlPage* child : children)
+        fireBeforeUnload(child);
+    children.reset();
+}
+
+// Unloads the page's document (html/#unload-a-document), which no session history entry keeps: pagehide fires if the
+// document shows, the document becomes hidden, and unload fires.
+void unloadDocument(PrHtmlPage* page) {
+    PrHtmlWindow* window = page->window;
+    PrDomDocument* document = window->document;
+    ++document->unloadCounter;
+    if (document->pageShowing) {
+        document->pageShowing = false;
+        firePageTransition(window, "pagehide");
+        // html/#update-the-visibility-state
+        if (prHtmlDocumentVisibilityState(document) != PrHtmlVisibility_Hidden) {
+            document->unloadHidden = true;
+            domEventFire(document, "visibilitychange", htmlWindowClockNow(window), {.bubbles = true});
+        }
+        document->unloadHidden = true;
+    }
+    domEventFire(window, "unload", htmlWindowClockNow(window), {}, document);
+    --document->unloadCounter;
+}
+
+// Unloads the documents of the frames nested in the page, and then the page's own
+// (html/#unload-a-document-and-its-descendants). The page's document is unloading while its frames' documents unload
+// too, so that a frame's script can neither open it nor navigate it.
+void unloadDocumentAndDescendants(PrHtmlPage* page) {
+    PrDomDocument* document = page->window->document;
+    if (document == nullptr || page->discarded)
+        return;
+    domNodeHold(document);
+    ++document->unloadCounter;
+    RawArray<PrHtmlPage* PR_NONNULL> children;
+    children.append(page->children.data, page->children.count);
+    for (PrHtmlPage* child : children)
+        unloadDocumentAndDescendants(child);
+    children.reset();
+    if (page->window->document == document)
+        unloadDocument(page);
+    --document->unloadCounter;
+    domNodeUnhold(document);
+}
+
 // Discards the window's document, which a script may still hold. The document loses the objects that the window gave
 // it, which the document refers to without holding them, and its listeners, as its closed window loses its own: the
 // window keeps the document until the window is freed, and a listener's callback could otherwise keep the window.
@@ -1506,6 +1641,7 @@ void newDocument(PrHtmlPage* page) {
     window->document->media = &window->media;
     window->document->global = window;
     window->document->host = &page->documentHost;
+    window->document->clock = window->clock;
     window->document->customElements = window->customElements;
     if (page->host.font != nullptr && page->host.shaper != nullptr) {
         PrCssPresentationEmbedding embedding =
@@ -1536,7 +1672,7 @@ void fireElementEvents(PrHtmlPage* page) {
         HtmlElementEvent event = page->elementEvents.data[0];
         page->elementEvents.erase(0);
         if (event.generation == event.element->state->generation)
-            domEventFire(event.element, event.error ? "error" : "load");
+            domEventFire(event.element, event.error ? "error" : "load", domDocumentNow(event.element->document));
         domNodeUnhold(event.element);
     }
 }
@@ -1546,6 +1682,9 @@ void dropElementEvents(PrHtmlPage* page) {
     for (uint32_t i = 0; i < page->elementEvents.count; ++i)
         domNodeUnhold(page->elementEvents.data[i].element);
     page->elementEvents.clear();
+    for (PrDomElement* embed : page->unrenderedEmbeds)
+        domNodeUnhold(embed);
+    page->unrenderedEmbeds.clear();
 }
 
 void fireElementEventsTask(void* context) {
@@ -1684,8 +1823,10 @@ void dropFrame(PrHtmlPage* page, PrDomElement* element) {
             continue;
         for (uint32_t k = 0; k < page->children.count; ++k) {
             PrHtmlPage* child = page->children.data[k];
-            if (child->window == window->frames.data[i].window)
-                discardPage(child);
+            if (child->window != window->frames.data[i].window)
+                continue;
+            domElementState(element)->embedShowedDocument |= child->showedDocument;
+            discardPage(child);
         }
         if (!page->reapQueued) {
             page->reapQueued = true;
@@ -1725,7 +1866,7 @@ void attachFrame(PrHtmlPage* page, PrDomElement* element, PrStringView source, P
         sandbox = *snapshot;
     else if (element->tag == PrDomTag_Iframe && domAttribute(element, PrDomNamespace_None, "sandbox") != nullptr)
         sandbox |= htmlSandboxParse(domAttributeValue(element, "sandbox"));
-    PrHtmlHost childHost = prHtmlHostDefault();
+    PrHtmlHost childHost = prHtmlHostDefault(nullptr);
     childHost.navigatorCompatibilityMode = page->host.navigatorCompatibilityMode;
     if (page->host.frame != nullptr)
         page->host.frame(page->host.context, page, &childHost);
@@ -1735,8 +1876,9 @@ void attachFrame(PrHtmlPage* page, PrDomElement* element, PrStringView source, P
         childHost.compile = nullptr;
         childHost.evaluate = nullptr;
     }
-    if (childHost.agent == nullptr)
-        childHost.agent = window->agent;
+    // A frame's document renders in the rendering updates of the window around it, on its agent and its clock.
+    childHost.agent = window->agent;
+    childHost.clock = window->clock;
     if (childHost.font == nullptr)
         childHost.font = page->host.font;
     if (childHost.shaper == nullptr)
@@ -1762,8 +1904,11 @@ void attachFrame(PrHtmlPage* page, PrDomElement* element, PrStringView source, P
     HtmlPageOptions options{.parent = window, .sandbox = sandbox};
     PrHtmlPage* child = htmlPageCreate(&childHost, &options);
     child->initialBlank = kind == FrameDocument_InitialBlank;
+    child->showedDocument = domElementState(element)->embedShowedDocument;
     child->targetName = prRawStringCopy(domAttributeValue(element, "name"));
     child->defaultCharset = page->defaultCharset;
+    child->intercept = page->intercept;
+    child->interceptContext = page->interceptContext;
     prHtmlPageSetDisplay(child, &page->display);
     prHtmlPageSetUserPreferences(child, &page->preferences);
     // A page whose languages the host has not set gives none, so that the host's first set is the first for each frame.
@@ -1779,7 +1924,7 @@ void attachFrame(PrHtmlPage* page, PrDomElement* element, PrStringView source, P
         cssPresentationElementContentChanged(element);
     if (kind == FrameDocument_Error)
         child->navigationFailure = PrStatus_Io;
-    prHtmlPageLoad(child, source, url, &headers);
+    htmlPageLoad(child, source, url, &headers);
     child->navigationFailure = PrStatus_Ok;
 }
 
@@ -1860,7 +2005,7 @@ void frameSrcdocTask(void* data) {
         if (child != nullptr && child->initialBlank) {
             child->awaitingSource = false;
             PrHtmlResponseHeaders headers{};
-            prHtmlPageLoad(child, prRawStringView(&fetch->url), "about:srcdoc", &headers);
+            htmlPageLoad(child, prRawStringView(&fetch->url), "about:srcdoc", &headers);
         } else {
             commitFrame(fetch, prRawStringView(&fetch->url), "about:srcdoc", PrHtmlResponseHeaders{});
         }
@@ -1994,11 +2139,25 @@ void navigateFrame(PrHtmlPage* page, PrDomElement* element, PrStringView url, Pr
         return;
     EmbedFetch* fetch = newEmbedFetch(page, element, prRawStringCopy(url));
     PrRawString request = prUrlSerialize(resolved, PrUrlSerialization_ExcludeFragment);
-    startFetch(page, prRawStringView(&request), DomFetchDestination_Document,
-        element->tag == PrDomTag_Frame ? PrFetchInitiator_Frame : PrFetchInitiator_Iframe, referrerPolicy,
-        fetchSettingsOf(DomFetchDestination_Document, DomCorsSettings_NoCors), frameFetched, fetch, dropEmbedFetch);
+    bool isFrame = element->tag == PrDomTag_Frame;
+    DomFetchDestination destination = isFrame ? DomFetchDestination_Frame : DomFetchDestination_Iframe;
+    PrFetchInitiator initiator = isFrame ? PrFetchInitiator_Frame : PrFetchInitiator_Iframe;
+    startFetch(page, prRawStringView(&request), destination, initiator, referrerPolicy,
+        fetchSettingsOf(destination, DomCorsSettings_NoCors), frameFetched, fetch, dropEmbedFetch);
     prRawStringReset(&request);
     prUrlDestroy(resolved);
+}
+
+// Returns true if the iframe's src names a javascript: URL, which runs in the frame's document and does not replace it.
+bool srcIsJavascript(PrHtmlPage* page, PrDomElement* element) {
+    if (domAttributeValue(element, "srcdoc").data != nullptr)
+        return false;
+    PrStringView src = domAttributeValue(element, "src");
+    PrUrl* resolved = nullptr;
+    bool javascript = src.size != 0 && domDocumentParseUrl(page->window->document, src, &resolved) == PrStatus_Ok &&
+        prUrlScheme(resolved) == "javascript";
+    prUrlDestroy(resolved);
+    return javascript;
 }
 
 // Handles a change to an iframe's frame (html/#the-iframe-element). An iframe connected in the window's document
@@ -2008,6 +2167,22 @@ void navigateFrame(PrHtmlPage* page, PrDomElement* element, PrStringView url, Pr
 // inserted (html/#process-the-iframe-attributes, initialInsertion), and fires load at once if it shows about:blank.
 void frameChanged(PrHtmlPage* page, PrDomElement* element) {
     bool initialInsertion = htmlFrameWindow(element) == nullptr;
+    // An inserted iframe holds a new browsing context, which has shown nothing.
+    if (initialInsertion)
+        domElementState(element)->embedShowedDocument = false;
+    // A frame that navigates unloads the document that it shows first, unless it runs a javascript: URL in it, and one
+    // whose document is unloading does not navigate. Their events run script, which may change the frame again, so its
+    // attributes are read after them.
+    PrHtmlWindow* shown = htmlFrameWindow(element);
+    PrHtmlPage* shownPage = shown != nullptr ? htmlDocumentPage(shown->document) : nullptr;
+    if (shownPage != nullptr && shownPage->window == shown && inWindow(page, element)) {
+        if (shown->document->unloadCounter != 0)
+            return;
+        if (!srcIsJavascript(page, element)) {
+            fireBeforeUnload(shownPage);
+            unloadDocumentAndDescendants(shownPage);
+        }
+    }
     PrStringView srcdoc = domAttributeValue(element, "srcdoc");
     PrStringView src = domAttributeValue(element, "src");
     PrUrl* resolved = nullptr;
@@ -2052,7 +2227,7 @@ void frameChanged(PrHtmlPage* page, PrDomElement* element) {
         PrRawString href = parsed ? prUrlSerialize(resolved, PrUrlSerialization_Whole) : prRawStringCopy("about:blank");
         attachFrame(page, element, "", prRawStringView(&href), PrHtmlResponseHeaders{}, FrameDocument_InitialBlank);
         prRawStringReset(&href);
-        domEventFire(element, "load");
+        domEventFire(element, "load", domDocumentNow(element->document));
     } else if (parsed && isBlank(resolved)) {
         attachFrame(page, element, "", "about:blank", PrHtmlResponseHeaders{}, FrameDocument_InitialBlank);
         page->children.data[page->children.count - 1]->awaitingSource = true;
@@ -2079,10 +2254,6 @@ bool decodeImage(void* PR_NULLABLE context, PrByteView bytes, PrStringView url, 
     PrHtmlPage* page = static_cast<PrHtmlPage*>(context);
     PrStringView text = prStringFromBytes(bytes);
     *out = DomDecodedImage{};
-    uint32_t width = 0;
-    uint32_t height = 0;
-    if (!htmlImageSize(text, &width, &height))
-        return false;
     if (htmlImageIsSvg(text)) {
         out->variants = htmlSvgImageVariants(page, text, url, false, &out->natural);
     } else if (page->host.images != nullptr && prImageTextureSourceOpenBytes(bytes, page->host.images, nullptr,
@@ -2095,6 +2266,10 @@ bool decodeImage(void* PR_NULLABLE context, PrByteView bytes, PrStringView url, 
         out->natural.height = prLayoutUnitFromPx(float(extent.y));
     }
     return out->image != nullptr || out->variants.painter != nullptr;
+}
+
+bool decodesImageType(void* PR_NULLABLE context, PrStringView type) {
+    return htmlDecodesImageType(type, static_cast<PrHtmlPage*>(context)->host.images);
 }
 
 // Divides the natural size of the current request by its pixel density
@@ -2128,15 +2303,17 @@ PrTextureCacheState decodeState(PrTextureCache* PR_NULLABLE textures, const PrTe
     // that the read starts at once. A trim of the cache does not cancel a read that has started.
     PrTextureCacheAsk ask = prTextureCacheAskEncoded(0);
     ask.priority = PrTextureCachePriority_High;
-    PrTextureRegion region{};
-    PrTextureCacheState state = prTextureCacheRealize(textures, picture, ask, &region);
+    const PrTexture* texture = nullptr;
+    PrTextureCacheState state = prTextureCacheRealize(textures, picture, ask, &texture);
+    prTextureRelease(texture);
     return state == PrTextureCacheState_Partial ? PrTextureCacheState_Pending : state;
 }
 
 // Shows `bytes` as the element's image, according to the state of its current request, and notifies the element's
 // presentation. A raster image starts to realize in the window's textures, so that it is decoded before it is drawn.
 // The window waits for that decode (htmlImagesShow). Returns false for a raster image that does not decode. That is an
-// image whose bytes do not open within the image library's limits, or whose realization failed at once.
+// image whose bytes do not open within the image library's limits, or whose realization failed at once, or any raster
+// image of a host that decodes none. The natural size is the decoded image's, or the SVG image's own.
 bool showImage(PrHtmlPage* page, PrDomElement* element, PrStringView bytes) {
     DomElementState* state = element->state;
     prTextureSourceRelease(state->picture);
@@ -2144,7 +2321,12 @@ bool showImage(PrHtmlPage* page, PrDomElement* element, PrStringView bytes) {
     domImageVariantsRelease(state->variants);
     state->variants = DomImageVariants{};
     bool decodes = true;
-    if (state->image == PrDomImageState_CompletelyAvailable && htmlImageIsSvg(bytes)) {
+    uint32_t svgWidth = 0;
+    uint32_t svgHeight = 0;
+    if (state->image == PrDomImageState_CompletelyAvailable && htmlSvgImageSize(bytes, &svgWidth, &svgHeight)) {
+        state->naturalWidth = svgWidth;
+        state->naturalHeight = svgHeight;
+        correctForDensity(state);
         bool rendering = element->space == PrDomNamespace_Svg;
         state->variants = htmlSvgImageVariants(page, bytes, prRawStringView(&state->imageUrl), rendering,
             &state->vectorNatural);
@@ -2163,6 +2345,9 @@ bool showImage(PrHtmlPage* page, PrDomElement* element, PrStringView bytes) {
             correctForDensity(state);
             htmlImageWaitDecode(page->window, element, nullptr);
         }
+    } else if (state->image == PrDomImageState_CompletelyAvailable) {
+        // A raster image is not a supported image type for a host that decodes none (html/#img-error).
+        decodes = false;
     }
     imageContentChanged(element);
     return decodes;
@@ -2191,7 +2376,7 @@ struct BrokenImage {
 void fireBrokenImage(void* data) {
     BrokenImage* broken = static_cast<BrokenImage*>(data);
     if (broken->element->state->generation == broken->generation)
-        domEventFire(broken->element, "error");
+        domEventFire(broken->element, "error", domDocumentNow(broken->element->document));
     domNodeUnhold(broken->element);
     prMemoryFree(broken);
 }
@@ -2318,9 +2503,7 @@ void imageFetched(void* PR_NULLABLE data, const DomFetchResult* result) {
     if (isCurrent(fetch)) {
         DomElementState* state = fetch->element->state;
         state->imageFetching = false;
-        bool loaded = result->status == PrStatus_Ok &&
-            htmlImageSize(domFetchText(result), &state->naturalWidth, &state->naturalHeight);
-        correctForDensity(state);
+        bool loaded = result->status == PrStatus_Ok;
         PrStringView url = prRawStringView(&fetch->url);
         PrStringView request = prStringSlice(url, 0, prStringFindByte(url, '#'));
         DomCorsSettings cors = corsOf(fetch->element);
@@ -2426,9 +2609,7 @@ void requestImage(PrHtmlPage* page, PrDomElement* element, PrStringView request)
     };
     page->imageRequests.push(queued);
     ++page->delayingFetches;
-    // A page without script has no microtasks, nor lazy loading, and fetches at once.
-    if (!queueMicrotask(page, imageRequestRun, imageRequestDropped, queued))
-        imageRequestRun(queued);
+    domAgentQueueMicrotask(page->window->agent, imageRequestRun, imageRequestDropped, queued);
 }
 
 // Lets the image requests that wait for their microtasks go with the page's document: they fetch nothing, and delay
@@ -2473,8 +2654,6 @@ void updateImage(PrHtmlPage* page, PrDomElement* element, PrStringView source, d
         PrRawString request = prUrlSerialize(url, PrUrlSerialization_ExcludeFragment);
         if (const HtmlAvailableImage* available = availableImage(page, prRawStringView(&request), corsOf(element))) {
             PrStringView bytes = prStringFromBytes(prBlobBytes(available->bytes));
-            htmlImageSize(bytes, &state->naturalWidth, &state->naturalHeight);
-            correctForDensity(state);
             state->image = PrDomImageState_CompletelyAvailable;
             state->imageCrossOrigin = available->crossOrigin;
             bool decodes = showImage(page, element, bytes);
@@ -2538,58 +2717,157 @@ void updateSvgImage(PrHtmlPage* page, PrDomElement* element) {
     updateImage(page, element, source);
 }
 
-// Receives the result of fetching an object's data. The type attribute, or else the resource's own type, decides how
-// the result is shown. HTML and an XML MIME type, which includes an SVG image's, are shown as a document in the nested
-// browsing context. Another image type is shown as an image. Any other type shows the element's fallback content, which
-// a plugin would otherwise replace. A resource that fails to fetch fires error.
-void objectFetched(void* PR_NULLABLE data, const DomFetchResult* result) {
-    EmbedFetch* fetch = static_cast<EmbedFetch*>(data);
-    PrDomElement* element = fetch->element;
-    if (isCurrent(fetch) && inWindow(fetch->page, element)) {
-        DomElementState* state = element->state;
-        PrStringView type = domAttributeValue(element, "type");
-        PrStringView essence = prMimeTypeEssenceFromString(type.size != 0 ? type : result->contentType);
-        if (!domFetchIsOk(result)) {
-            queueElementEvent(fetch->page, element, true);
-        } else if (prAsciiStartsWithFold(essence, "image/") && !prMimeTypeIsXml(essence)) {
-            bool decoded = htmlImageSize(domFetchText(result), &state->naturalWidth, &state->naturalHeight);
-            if (decoded)
-                state->image = PrDomImageState_CompletelyAvailable;
-            if (!showImage(fetch->page, element, decoded ? domFetchText(result) : PrStringView{})) {
-                decoded = false;
-                breakImage(element);
-            }
-            queueImageEvent(fetch->page, element, !decoded);
-        } else if (prAsciiEqualsFold(essence, "text/html") || prMimeTypeIsXml(essence)) {
-            PrRawString url = embedResponseUrl(fetch, result);
-            attachFrame(fetch->page, element, domFetchText(result), prRawStringView(&url),
-                PrHtmlResponseHeaders{essence, result->contentLanguage, PrStringView{nullptr, 0}});
-            prRawStringReset(&url);
-        }
-    }
-    dropEmbedFetch(fetch);
+// Gives the object or embed element that `fetch` is for a content navigable, navigated to the response that `result`
+// holds as a resource of the MIME type `type` (html/#navigate).
+void navigateEmbedded(EmbedFetch* fetch, const DomFetchResult* result, PrStringView type) {
+    PrRawString url = embedResponseUrl(fetch, result);
+    attachFrame(fetch->page, fetch->element, domFetchText(result), prRawStringView(&url), PrHtmlResponseHeaders{
+        .contentType = type,
+        .contentLanguage = result->contentLanguage,
+        .referrerPolicy = referrerPolicyOfFetch(fetch->page),
+        .crossOriginEmbedderPolicy = embedderPolicyOfFetch(fetch->page),
+    });
+    prRawStringReset(&url);
 }
 
-// Handles a change to an object element's content (html/#the-object-element) by fetching the resource that its data
-// attribute names.
-void objectChanged(PrHtmlPage* page, PrDomElement* element) {
+// Returns the type of the resource that an object or embed fetched, as html/#the-object-element determines it, or the
+// null view for an unknown type. The Content-Type of the response is its type, unless it is application/octet-stream,
+// which an image type of the type attribute overrides. A response without one takes the type attribute, or else its
+// computed type (mimesniff/#computed-mime-type), unless that is application/octet-stream. The engine's one plugin, the
+// PDF viewer, claims no pattern of URLs.
+PrStringView embeddedResourceType(const PrDomElement* element, const DomFetchResult* result) {
+    constexpr PrStringView kUnknown{nullptr, 0};
+    const PrDomAttr* attribute = domAttribute(element, PrDomNamespace_None, "type");
+    PrStringView declared = attribute != nullptr ? prRawStringView(&attribute->value) : kUnknown;
+    auto binary = [](PrStringView type) {
+        return prAsciiEqualsFold(prMimeTypeEssenceFromString(type), "application/octet-stream");
+    };
+    if (result->contentType.size != 0) {
+        if (!binary(result->contentType))
+            return result->contentType;
+        if (attribute == nullptr || binary(declared))
+            return kUnknown;
+        PrStringView essence = prMimeTypeEssenceFromString(declared);
+        return prAsciiStartsWithFold(essence, "image/") && !prMimeTypeIsXml(essence) ? declared : kUnknown;
+    }
+    PrStringView tentative = declared;
+    if (attribute == nullptr) {
+        PrMimeSniffResource resource{.supplied = result->contentType, .flags = result->sniffFlags};
+        tentative = prMimeSniffComputedType(&resource, prStringBytes(domFetchText(result)));
+    }
+    return binary(tentative) ? kUnknown : tentative;
+}
+
+// Returns true if an object or embed shows a resource of the type `type` as an image: an image type that is not an XML
+// MIME type, as an SVG image's is.
+bool embeddedImageType(PrStringView type) {
+    PrStringView essence = prMimeTypeEssenceFromString(type);
+    return prAsciiStartsWithFold(essence, "image/") && !prMimeTypeIsXml(essence);
+}
+
+// Returns true if an object or embed shows a resource of the type `type`: as an image, or as a document of a type that
+// a navigable displays (loadKindOf).
+bool embeddedTypeShown(PrStringView type) {
+    PrStringView essence = prMimeTypeEssenceFromString(type);
+    return essence.size != 0 && (embeddedImageType(essence) || loadKindOf(essence) != HtmlLoadKind_HandOff);
+}
+
+// Returns true if the window's document shows no PDF in an object or embed element, or in a navigable, as a sandboxed
+// document does (HtmlSandboxFlag_Plugins).
+bool pdfSandboxed(const PrHtmlWindow* window) {
+    return (window->sandbox & HtmlSandboxFlag_Plugins) != 0;
+}
+
+// Unloads what an object or embed element shows: its image, and its content navigable.
+void clearEmbedded(PrHtmlPage* page, PrDomElement* element) {
     DomElementState* state = domElementState(element);
-    ++state->generation;
     state->imageFetching = false;
     state->image = PrDomImageState_Broken;
     state->naturalWidth = 0;
     state->naturalHeight = 0;
     showImage(page, element, PrStringView{});
     dropFrame(page, element);
+}
+
+// Shows the resource that an object or embed fetched, as its resource type (embeddedResourceType) says, and returns
+// false if it shows nothing. An image type that is not an XML MIME type is shown as an image, which fires load, or
+// error if it does not decode. Any other type that a navigable displays, such as HTML, text, an XML MIME type, which
+// includes an SVG image's, or a PDF, is shown as a document in the element's content navigable, which navigates to the
+// response, and whose load fires load at the element. Any other type, or an unknown one, shows nothing, as a PDF does
+// in a sandboxed document.
+bool showEmbedded(EmbedFetch* fetch, const DomFetchResult* result) {
+    PrDomElement* element = fetch->element;
+    DomElementState* state = element->state;
+    PrStringView resourceType = embeddedResourceType(element, result);
+    if (!embeddedTypeShown(resourceType))
+        return false;
+    if (embeddedImageType(resourceType)) {
+        bool decoded = true;
+        state->image = PrDomImageState_CompletelyAvailable;
+        if (!showImage(fetch->page, element, domFetchText(result))) {
+            decoded = false;
+            breakImage(element);
+        }
+        queueImageEvent(fetch->page, element, !decoded);
+        return true;
+    }
+    // The navigation computes the response's type from its own Content-Type and bytes.
+    PrMimeSniffResource resource{.supplied = result->contentType, .flags = result->sniffFlags};
+    PrStringView type = prMimeSniffComputedType(&resource, prStringBytes(domFetchText(result)));
+    if (htmlIsPdfMimeType(type) && pdfSandboxed(fetch->page->window))
+        return false;
+    navigateEmbedded(fetch, result, type);
+    return true;
+}
+
+void embedElementChanged(PrHtmlPage* page, PrDomElement* element);
+
+// Updates the embed elements inside an object whose content changed, which are potentially active only while it shows
+// its fallback content (embedActive).
+void objectFallbackChanged(PrHtmlPage* page, PrDomElement* object) {
+    PrDomNode* root = prDomElementAsNode(object);
+    for (PrDomNode* node = domNodeNext(root, root); node != nullptr; node = domNodeNext(root, node)) {
+        PrDomElement* element = domElementFromNode(node);
+        if (element != nullptr && domIsHtml(element, PrDomTag_Embed))
+            embedElementChanged(page, element);
+    }
+}
+
+// Receives the result of fetching an object's data, which shows as showEmbedded decides, or else shows the element's
+// fallback content. A resource that fails to fetch, or whose status is not ok, fires error.
+void objectFetched(void* PR_NULLABLE data, const DomFetchResult* result) {
+    EmbedFetch* fetch = static_cast<EmbedFetch*>(data);
+    PrDomElement* element = fetch->element;
+    if (isCurrent(fetch) && inWindow(fetch->page, element)) {
+        element->state->imageFetching = false;
+        bool shown = false;
+        if (!domFetchIsOk(result))
+            queueElementEvent(fetch->page, element, true);
+        else
+            shown = showEmbedded(fetch, result);
+        if (!shown)
+            objectFallbackChanged(fetch->page, element);
+    }
+    dropEmbedFetch(fetch);
+}
+
+// Handles a change to an object element's content (html/#the-object-element) by fetching the resource that its data
+// attribute names. The object shows no fallback content while the fetch is under way (imageFetching).
+void objectChanged(PrHtmlPage* page, PrDomElement* element) {
+    ++domElementState(element)->generation;
+    clearEmbedded(page, element);
     PrStringView data = domAttributeValue(element, "data");
-    if (!inWindow(page, element) || data.size == 0)
+    if (!inWindow(page, element) || data.size == 0) {
+        objectFallbackChanged(page, element);
         return;
+    }
     PrUrl* url = nullptr;
     if (domDocumentParseUrl(element->document, data, &url) == PrStatus_Ok && !loadsItself(page, url)) {
+        element->state->imageFetching = true;
+        objectFallbackChanged(page, element);
         EmbedFetch* fetch = newEmbedFetch(page, element, prUrlSerialize(url, PrUrlSerialization_Whole));
         PrRawString request = prUrlSerialize(url, PrUrlSerialization_ExcludeFragment);
-        startFetch(page, prRawStringView(&request), DomFetchDestination_Object,
-            element->tag == PrDomTag_Embed ? PrFetchInitiator_Embed : PrFetchInitiator_Object,
+        startFetch(page, prRawStringView(&request), DomFetchDestination_Object, PrFetchInitiator_Object,
             domAttributeValue(element, "referrerpolicy"),
             fetchSettingsOf(DomFetchDestination_Object, DomCorsSettings_NoCors), objectFetched, fetch, dropEmbedFetch);
         prRawStringReset(&request);
@@ -2599,13 +2877,123 @@ void objectChanged(PrHtmlPage* page, PrDomElement* element) {
     prUrlDestroy(url);
 }
 
+// Returns true if an embed element is potentially active (html/#concept-embed-active), but for being rendered, which
+// its setup steps check: it is connected in the window's document, has a src or a type attribute, a src that is not
+// empty, and no ancestor that is a media element or an object that is not showing its fallback content, as an object
+// whose fetch is under way does not yet.
+bool embedActive(const PrHtmlPage* page, PrDomElement* element) {
+    const PrDomAttr* src = domAttribute(element, PrDomNamespace_None, "src");
+    if (!inWindow(page, element) || (src == nullptr && !domHasAttribute(element, "type")))
+        return false;
+    if (src != nullptr && prRawStringView(&src->value).size == 0)
+        return false;
+    for (PrDomElement* ancestor = domElementFromNode(element->parent); ancestor != nullptr;
+            ancestor = domElementFromNode(ancestor->parent)) {
+        if (domIsHtml(ancestor, PrDomTag_Audio) || domIsHtml(ancestor, PrDomTag_Video))
+            return false;
+        const DomElementState* state = ancestor->state;
+        bool content = state != nullptr && (state->embed != 0 || state->image == PrDomImageState_CompletelyAvailable ||
+            state->imageFetching);
+        if (domIsHtml(ancestor, PrDomTag_Object) && content)
+            return false;
+    }
+    return true;
+}
+
+// Receives the response to an embed's src. A network error fires load. Other content shows as an object's does
+// (showEmbedded), or else displays no plugin (html/#display-no-plugin) and fires nothing. A response that is not ok
+// still shows, as it would to a plugin, which may use what an error response holds.
+void embedFetched(void* PR_NULLABLE data, const DomFetchResult* result) {
+    EmbedFetch* fetch = static_cast<EmbedFetch*>(data);
+    PrDomElement* element = fetch->element;
+    if (isCurrent(fetch) && inWindow(fetch->page, element)) {
+        if (result->status != PrStatus_Ok) {
+            queueElementEvent(fetch->page, element, false);
+        } else {
+            clearEmbedded(fetch->page, element);
+            showEmbedded(fetch, result);
+        }
+    }
+    dropEmbedFetch(fetch);
+}
+
+// An embed element's setup steps waiting in a task (html/#the-embed-element-setup-steps), for the element's content
+// that `generation` counts.
+struct EmbedSetup {
+    PrHtmlPage* page;
+    PrDomElement* element;
+    uint32_t generation;
+};
+
+void dropEmbedSetup(void* data) {
+    EmbedSetup* setup = static_cast<EmbedSetup*>(data);
+    domNodeUnhold(setup->element);
+    prMemoryFree(setup);
+}
+
+// Runs an embed element's setup steps, unless another task has since been queued to run them. An embed with a src
+// fetches it, as a navigation request whose response delays the document's load event, and shows what it fetched as an
+// object shows it (embedFetched). html/#the-embed-element-setup-steps show only content that a plugin supports, which
+// for the engine is a PDF, and display no plugin for HTML, text and images. The engine shows them, and fires load for
+// them, since content relies on an embed of an HTML page, and whatwg/html#513 means to make embed process content as
+// object does. So an embed displays no plugin, and fetches nothing, if its type attribute names a type that it would
+// not show, or if it has only a type. It does too if its src is not of a fetch scheme, such as a javascript: URL, which
+// names nothing that an embed shows: it is neither fetched nor run, and fires no load, as the network error of a fetch
+// would.
+void embedSetupTask(void* data) {
+    EmbedSetup* setup = static_cast<EmbedSetup*>(data);
+    PrHtmlPage* page = setup->page;
+    PrDomElement* element = setup->element;
+    if (element->state->generation == setup->generation && embedActive(page, element) && !cssViewIsRendered(element)) {
+        // An embed that is not being rendered is not potentially active, and waits to be (htmlPageRenderEmbeds).
+        if (!page->unrenderedEmbeds.contains(element)) {
+            domNodeHold(element);
+            page->unrenderedEmbeds.push(element);
+        }
+    } else if (element->state->generation == setup->generation && embedActive(page, element)) {
+        PrUrl* url = nullptr;
+        const PrDomAttr* type = domAttribute(element, PrDomNamespace_None, "type");
+        bool parsed = domHasAttribute(element, "src") &&
+            domDocumentParseUrl(element->document, domAttributeValue(element, "src"), &url) == PrStatus_Ok;
+        if (!parsed || !prFetchSchemeIsFetch(prUrlScheme(url)) ||
+                (type != nullptr && !embeddedTypeShown(prRawStringView(&type->value)))) {
+            clearEmbedded(page, element);
+        } else if (!loadsItself(page, url)) {
+            EmbedFetch* fetch = newEmbedFetch(page, element, prUrlSerialize(url, PrUrlSerialization_Whole));
+            PrRawString request = prUrlSerialize(url, PrUrlSerialization_ExcludeFragment);
+            startFetch(page, prRawStringView(&request), DomFetchDestination_Embed, PrFetchInitiator_Embed,
+                domAttributeValue(element, "referrerpolicy"),
+                fetchSettingsOf(DomFetchDestination_Embed, DomCorsSettings_NoCors), embedFetched, fetch,
+                dropEmbedFetch);
+            prRawStringReset(&request);
+        }
+        prUrlDestroy(url);
+    }
+    dropEmbedSetup(setup);
+}
+
+// Handles a change to an embed element (html/#the-embed-element). An embed that is potentially active queues its setup
+// steps when it becomes so, and when its src or type changes. One that is not shows nothing, and unloads its content.
+void embedElementChanged(PrHtmlPage* page, PrDomElement* element) {
+    DomElementState* state = domElementState(element);
+    ++state->generation;
+    if (!embedActive(page, element)) {
+        clearEmbedded(page, element);
+        return;
+    }
+    EmbedSetup* setup = allocZeroed<EmbedSetup>();
+    domNodeHold(element);
+    *setup = EmbedSetup{page, element, state->generation};
+    htmlWindowQueueTask(page->window, embedSetupTask, setup, dropEmbedSetup, true);
+}
+
 // Returns true if the element has activation behavior that follows its hyperlink: an a or area element
 // (html/#the-a-element, html/#the-area-element), or an SVG or MathML a element that is a hyperlink
 // (SVG2/linking.html#AElement, mathml-core/#the-a-element).
 bool activates(void* PR_NULLABLE, const PrDomElement* element) {
     if (element->space == PrDomNamespace_Svg || element->space == PrDomNamespace_MathMl)
         return element->tag == PrDomTag_A && domElementLink(element);
-    if (htmlSummaryActivates(element) || htmlInputActivates(element))
+    if (htmlSummaryActivates(element) || htmlInputActivates(element) || htmlButtonActivates(element))
         return true;
     // Only a hyperlink, which has an href, activates (html/#hyperlink). A click in an editing host places the caret, so
     // a link there does not navigate.
@@ -2628,6 +3016,8 @@ void activate(void* PR_NULLABLE context, PrDomElement* element, PrDomEvent* even
         htmlSummaryActivate(element, event);
     else if (htmlInputActivates(element))
         htmlInputActivate(element);
+    else if (htmlButtonActivates(element))
+        htmlButtonActivate(element);
     else
         htmlWindowFollowHyperlink(static_cast<PrHtmlPage*>(context)->window, element);
 }
@@ -2666,6 +3056,10 @@ void embedChanged(void* PR_NULLABLE context, PrDomElement* element, PrStringView
         case PrDomTag_Object:
             if (connection || attribute == "data" || attribute == "type")
                 objectChanged(page, element);
+            return;
+        case PrDomTag_Embed:
+            if (connection || attribute == "src" || attribute == "type")
+                embedElementChanged(page, element);
             return;
         case PrDomTag_Audio:
         case PrDomTag_Video:
@@ -2749,8 +3143,9 @@ void setExtentFeatures(PrHtmlPage* page, PrVec2 extent) {
     }
 }
 
-// Brings a frame's viewport up to date as its iframe's content box, after the parent's layout. A frame whose iframe has
-// no box keeps its last viewport.
+// Brings a frame up to date with its iframe in the parent's layout, which this brings up to date: its viewport is the
+// iframe's content box, and its preferred color scheme is the scheme that the iframe uses
+// (css-color-adjust-1/#color-scheme-page). A frame whose iframe has no box keeps its last viewport.
 void updateFrameViewport(PrHtmlPage* page) {
     PrHtmlWindow* parentWindow = page->window->parent;
     PrHtmlPage* parent = parentWindow != nullptr ? htmlDocumentPage(parentWindow->document) : nullptr;
@@ -2764,10 +3159,15 @@ void updateFrameViewport(PrHtmlPage* page) {
     if (container == nullptr)
         return;
     cssPresentationFlush(parent->presentation);
+    PrAppUserPreferences preferences = page->preferences;
+    bool dark = cssPresentationUsesDarkScheme(parent->presentation, container);
+    preferences.colorScheme = dark ? PrAppColorScheme_Dark : PrAppColorScheme_Light;
+    if (preferences.colorScheme != page->preferences.colorScheme)
+        prHtmlPageSetUserPreferences(page, &preferences);
     PrLayoutNode box = cssPresentationBox(parent->presentation, prDomElementAsNode(container));
     if (box == kPrLayoutNodeNone)
         return;
-    PrLayoutRect content = prLayoutNodeReplacedContent(cssPresentationOwnTree(parent->presentation), box);
+    PrLayoutRect content = prLayoutNodeReplacedContent(parent->presentation->tree, box);
     PrVec2 extent = prLayoutVecToPx(prLayoutRectExtent(content));
     if (extent.x > 0 && extent.y > 0)
         prHtmlPageSetViewport(page, extent);
@@ -2825,7 +3225,7 @@ void setReadiness(PrDomDocument* document, DomReadiness readiness) {
     document->readiness = readiness;
     cssFontsReadinessChanged(document);
     domNotifyReadinessChanged(document);
-    domEventFire(document, "readystatechange");
+    domEventFire(document, "readystatechange", domDocumentNow(document));
 }
 
 // Prepares the context's parser for `document`. The parser runs the scripts that it inserts if the host runs scripts.
@@ -2944,7 +3344,7 @@ void continueEnd(PrHtmlPage* page) {
         page->contentLoaded = true;
         if (page->endStatus == PrStatus_Ok) {
             htmlPerformanceLoadMoment(page->window, PrHtmlPerformanceMoment_DomContentLoadedEventStart);
-            domEventFire(document, "DOMContentLoaded", {.bubbles = true});
+            domEventFire(document, "DOMContentLoaded", domDocumentNow(document), {.bubbles = true});
             htmlPerformanceLoadMoment(page->window, PrHtmlPerformanceMoment_DomContentLoadedEventEnd);
         }
         // A page discarded before now, or by a listener of DOMContentLoaded, ends without the steps that run its script
@@ -2994,9 +3394,14 @@ void continueEnd(PrHtmlPage* page) {
         htmlPerformanceLoadMoment(page->window, PrHtmlPerformanceMoment_DomComplete);
         setReadiness(document, DomReadiness_Complete);
         htmlPerformanceLoadMoment(page->window, PrHtmlPerformanceMoment_LoadEventStart);
-        domEventFire(page->window, "load", {}, document);
+        domEventFire(page->window, "load", htmlWindowClockNow(page->window), {}, document);
         htmlPerformanceLoadMoment(page->window, PrHtmlPerformanceMoment_LoadEventEnd);
         htmlPerformanceQueueNavigation(page->window);
+        // The document shows once it has loaded, unless a load handler replaced it or it already shows.
+        if (!page->discarded && page->window->document == document && !document->pageShowing) {
+            document->pageShowing = true;
+            firePageTransition(page->window, "pageshow");
+        }
     }
     page->completelyLoaded = true;
     frameLoadEnded(page);
@@ -3046,14 +3451,10 @@ PrStringView firstLanguage(PrStringView header) {
     return first.size != 0 ? first : PrStringView{nullptr, 0};
 }
 
-void rendered(void* context);
-
-// Gives `window` what every window of the page shares: the host's clock and services, and the page's rendering
-// callback. Starts the window's clock.
+// Gives `window` what every window of the page shares: the host's clock and services. Starts the window's clock.
 void shareWithWindow(PrHtmlPage* page, PrHtmlWindow* window) {
-    window->clock = page->host.now;
-    window->wallClock = page->host.wallNow;
-    window->clockContext = page->host.context;
+    PR_ASSERT(page->host.clock != nullptr || page->host.agent != nullptr);
+    window->clock = page->host.clock != nullptr ? page->host.clock : prDomAgentClock(page->host.agent);
     window->storage[PrHtmlStorageKind_Local].provider = page->host.localStorage;
     window->storage[PrHtmlStorageKind_Session].provider = page->host.sessionStorage;
     window->renderer = page->host.renderer;
@@ -3067,10 +3468,6 @@ void shareWithWindow(PrHtmlPage* page, PrHtmlWindow* window) {
     prRawStringReset(&window->languages);
     window->languages = prRawStringClone(&page->languages);
     window->animationFrames = page->host.animationFrames;
-    if (page->host.rendered != nullptr) {
-        window->rendered = rendered;
-        window->renderedContext = page;
-    }
     htmlWindowStartClock(window);
 }
 
@@ -3085,6 +3482,7 @@ void closeWindow(PrHtmlPage* page) {
     htmlWindowClearTasks(window);
     htmlMediaReset(window);
     htmlCanvasReset(window);
+    htmlPdfReset(window);
     htmlRenderBlockingReset(window);
     domListenersDestroy(window->listeners);
     window->listeners = nullptr;
@@ -3212,10 +3610,12 @@ void switchBrowsingContext(PrHtmlPage* page, HtmlOpenerPolicy policy) {
 // of the page's initial about:blank. That requires the same origin (html/#initialise-the-document-object), and the same
 // secureness (isSecureDocument), which the window's realm was created with. A document at about:srcdoc, or at
 // about:blank with no creator, inherits the origin of the initial about:blank. Any other document has its URL's origin,
-// which never matches the opaque origin of a host-created top-level about:blank.
-bool keepsInitialWindow(const PrHtmlPage* page, const PrUrl* url, const PrHtmlWindow* PR_NULLABLE creator, bool secure) {
+// which never matches the opaque origin of a host-created top-level about:blank. A document for inline content has an
+// opaque origin of its own (html/#navigate-ua-inline), which matches none.
+bool keepsInitialWindow(const PrHtmlPage* page, const PrUrl* url, const PrHtmlWindow* PR_NULLABLE creator, bool secure,
+        bool inlineContent) {
     const PrHtmlWindow* window = page->window;
-    if (page->loaded || page->navigationFailure != PrStatus_Ok || secure != window->secureContext)
+    if (page->loaded || inlineContent || secure != window->secureContext)
         return false;
     if (isSrcdoc(url))
         return true;
@@ -3243,10 +3643,23 @@ PrFetchEmbedderPolicy documentEmbedderPolicy(const PrHtmlPage* page, const PrUrl
 PrStatus beginDocument(PrHtmlPage* page, PrStringView url, const PrHtmlResponseHeaders* PR_NULLABLE headers) {
     PrHtmlResponseHeaders given = headers != nullptr ? *headers : PrHtmlResponseHeaders{};
     PrStringView contentType = given.contentType.data != nullptr ? given.contentType : "text/html";
+    // The error page of a failed navigation and the PDF viewer's document display inline content that doesn't have a
+    // DOM (html/#navigate-ua-inline), in an HTML document of an opaque origin of its own.
+    bool error = page->navigationFailure != PrStatus_Ok;
+    bool inlineContent = error || loadKindOf(contentType) == HtmlLoadKind_Pdf;
+    if (inlineContent)
+        contentType = "text/html";
     PrUrl* documentUrl = nullptr;
     PrStatus status = prUrlCreate(url, nullptr, PrCharset_Utf8, &documentUrl);
     if (status != PrStatus_Ok)
         return status;
+    // The document that the window showed unloads, with those of its frames, before the new one takes its place. Its
+    // handlers may remove the frame that holds the page, which then takes no document.
+    unloadDocumentAndDescendants(page);
+    if (page->discarded) {
+        prUrlDestroy(documentUrl);
+        return PrStatus_InvalidState;
+    }
     if (page->scriptCreated) {
         htmlParserReset(&page->parser);
         page->scriptCreated = false;
@@ -3316,7 +3729,7 @@ PrStatus beginDocument(PrHtmlPage* page, PrStringView url, const PrHtmlResponseH
     }
     if (reset)
         prRawStringReset(&page->targetName);
-    bool replacing = switches || !keepsInitialWindow(page, documentUrl, creator, secure);
+    bool replacing = switches || !keepsInitialWindow(page, documentUrl, creator, secure, inlineContent);
     if (replacing) {
         closeWindow(page);
         htmlDocumentSetReplaced(page->window->document);
@@ -3335,7 +3748,8 @@ PrStatus beginDocument(PrHtmlPage* page, PrStringView url, const PrHtmlResponseH
     document->aboutBaseUrl = aboutBaseUrl;
     page->window->openerPolicy = openerPolicy;
     page->window->embedderPolicy = embedderPolicy;
-    page->window->errorDocument = page->navigationFailure != PrStatus_Ok;
+    page->window->errorDocument = error;
+    page->window->inlineContent = inlineContent;
     // The host is told about a new window only after its document has its URL, because the URL decides what the
     // window's realm exposes.
     if (replacing && page->host.windowOpened != nullptr)
@@ -3357,11 +3771,9 @@ PrStatus beginDocument(PrHtmlPage* page, PrStringView url, const PrHtmlResponseH
     htmlWindowStartClock(page->window);
     HtmlResourceReport report{};
     bool fetched = documentFetchReport(page, &report);
-    if (fetched) {
-        // The time origin is the start of the navigation, which the fetch began.
-        htmlWindowBackdateClock(page->window, htmlWindowClock(page->window) - report.anchor.clock);
-        report.anchor.windowTime = 0;
-    }
+    // The time origin is the start of the navigation, which the fetch began.
+    if (fetched)
+        htmlWindowBackdateClock(page->window, report.requested);
     PrStringView committedUrl = prRawStringView(&committed);
     htmlPerformanceBeginNavigation(page->window, committedUrl, fetched ? &report : nullptr, navigationType);
     // The document's referrer is what its request sent. A srcdoc document's is its container's URL.
@@ -3382,8 +3794,10 @@ PrStatus beginDocument(PrHtmlPage* page, PrStringView url, const PrHtmlResponseH
         }
     }
     prRawStringReset(&committed);
+    bool replaces = commit != HtmlHistoryCommit_Initial && page->showedDocument;
+    page->showedDocument |= commit != HtmlHistoryCommit_Initial;
     if (page->host.documentCommitted != nullptr)
-        page->host.documentCommitted(page->host.context, page);
+        page->host.documentCommitted(page->host.context, page, replaces);
     page->window->revealing = true;
     document->kind = prMimeTypeIsXml(contentType) ? DomDocumentKind_Xml : DomDocumentKind_Html;
     PrTextBuffer essence = {};
@@ -3428,6 +3842,16 @@ PrStatus loadMediaDocument(PrHtmlPage* page, PrDomTag tag) {
     return status;
 }
 
+// Loads the window's new document as the PDF viewer's document of the PDF `bytes` (html_pdf.h), which acts as if its
+// parse stopped (html/#navigate-ua-inline). Returns the status of the end of the load (finishParse).
+PrStatus loadPdfDocument(PrHtmlPage* page, PrStringView bytes) {
+    page->loading = true;
+    htmlPdfLoad(page, bytes);
+    PrStatus status = finishParse(page, PrStatus_Ok, true);
+    page->loading = false;
+    return status;
+}
+
 // Runs the XML parse of the window's document as far as its input has arrived, and returns its status. A document that
 // is not well-formed shows its error once its parse ends, and its load goes on as for any other document, with Ok.
 PrStatus runXmlParser(PrHtmlPage* page) {
@@ -3458,7 +3882,7 @@ void continueInTasks(PrHtmlPage* page, PrStringView source) {
 PrCharset transportCharsetOf(const PrHtmlResponseHeaders* PR_NULLABLE headers) {
     if (headers == nullptr || headers->contentType.data == nullptr)
         return PrCharset_None;
-    return prCharsetFromMimeType(headers->contentType);
+    return prMimeTypeCharsetFromString(headers->contentType);
 }
 
 // Starts the load's document again, to parse its bytes in the charset that a meta element named
@@ -3640,6 +4064,18 @@ void parseStream(void* data) {
     if (!page->window->streaming || parsePaused(page))
         return;
     PrStringView input = prTextBufferView(&page->streamInput);
+    if (page->streamPdf) {
+        if (!page->streamEnded)
+            return;
+        page->window->streaming = false;
+        page->streamPdf = false;
+        PrTextBuffer bytes = page->streamInput;
+        page->streamInput = PrTextBuffer{};
+        page->streamRead = 0;
+        loadPdfDocument(page, prTextBufferView(&bytes));
+        prTextBufferReset(&bytes);
+        return;
+    }
     if (page->window->document->kind == DomDocumentKind_Xml) {
         parseXmlStream(page, input);
         return;
@@ -3829,12 +4265,6 @@ constexpr DomGlobalTasks kWindowTasks = {
     .idle = windowIsIdle,
 };
 
-// Tells the host that a rendering update of the browsing context's window finished (PrHtmlHost::rendered).
-void rendered(void* context) {
-    PrHtmlPage* page = static_cast<PrHtmlPage*>(context);
-    page->host.rendered(page->host.context, page);
-}
-
 // The start of a serialized javascript: URL.
 constexpr PrStringView kJavascriptScheme = "javascript:";
 
@@ -4004,10 +4434,12 @@ bool popupRequested(const RawArray<WindowFeature>& features) {
         !featureIsSet(features, "scrollbars", false) || !featureIsSet(features, "status", false);
 }
 
-// Asks the host of the closing page to close it (html/#definitely-close-a-top-level-traversable), from the task that
-// close() queued.
+// Closes the page from the task that close() queued (html/#close-a-top-level-traversable): its documents are asked
+// whether to unload, and unload, and then the host closes it (html/#definitely-close-a-top-level-traversable).
 void closePageTask(void* data) {
     PrHtmlPage* page = static_cast<PrHtmlPage*>(data);
+    fireBeforeUnload(page);
+    unloadDocumentAndDescendants(page);
     page->host.closeWindow(page->host.context, page);
 }
 
@@ -4026,10 +4458,12 @@ struct Navigation {
     PrHtmlWindow* PR_NULLABLE source;     // the window that started the navigation, held, or null for a traversal
     bool sameOrigin;                      // true if the document that started the navigation shares the origin of the
                                           // page
+    HtmlPostResource* PR_NULLABLE post;   // what the request sends with POST, or null for GET
 };
 
 void dropNavigation(void* data) {
     Navigation* navigation = static_cast<Navigation*>(data);
+    htmlPostResourceDestroy(navigation->post);
     prRawStringReset(&navigation->url);
     prRawStringReset(&navigation->origin);
     prRawStringReset(&navigation->referrer);
@@ -4075,13 +4509,13 @@ void runJavascriptUrl(PrHtmlPage* page, const Navigation* navigation) {
         // nothing.
         page->openerPolicyResult = HtmlOpenerPolicyResult{.policy = page->window->openerPolicy};
         page->hasOpenerPolicyResult = true;
-        prHtmlPageLoad(page, prRawStringView(&result), prRawStringView(&documentUrl), &headers);
+        htmlPageLoad(page, prRawStringView(&result), prRawStringView(&documentUrl), &headers);
         prRawStringReset(&documentUrl);
     } else if (insertion && page->initialBlank) {
         // A script that leaves the initial about:blank of an inserted iframe in place ends with the iframe's load event
         // (html/#navigate-to-a-javascript:-url).
         if (PrDomElement* container = htmlFrameContainer(page->window->document))
-            domEventFire(container, "load");
+            domEventFire(container, "load", domDocumentNow(container->document));
     }
     prRawStringReset(&result);
 }
@@ -4107,6 +4541,9 @@ void runNavigation(void* data) {
             page->nextReferrer = navigation->referrer;
             page->nextReferrerPolicy = navigation->referrerPolicy;
             navigation->referrer = prRawStringNull();
+            htmlPostResourceDestroy(page->nextPost);
+            page->nextPost = navigation->post;
+            navigation->post = nullptr;
             startNavigation(page, prRawStringView(&navigation->url), prRawStringView(&navigation->origin));
         }
     }
@@ -4149,6 +4586,7 @@ void releaseDocumentLoad(HtmlDocumentLoad* load) {
     prRawStringReset(&load->serverTiming);
     prRawStringReset(&load->referrer);
     prRawStringReset(&load->sentReferrer);
+    htmlPostResourceDestroy(load->post);
     prMutexReset(&load->lock);
     prMemoryFree(load);
 }
@@ -4195,7 +4633,7 @@ void loadFailure(PrHtmlPage* page, PrStringView url, PrNetError error) {
     prTextBufferAppend(&html, "</p>");
     PrHtmlResponseHeaders headers{.contentType = "text/html;charset=utf-8"};
     page->navigationFailure = PrStatus_Io;
-    prHtmlPageLoad(page, prTextBufferView(&html), url, &headers);
+    htmlPageLoad(page, prTextBufferView(&html), url, &headers);
     page->navigationFailure = PrStatus_Ok;
     prTextBufferReset(&html);
 }
@@ -4331,10 +4769,8 @@ void receivePiece(void* PR_NULLABLE data) {
                     break;
                 load->timing = piece->timing;
                 HtmlResourceReport report{};
-                if (documentFetchReport(page, &report)) {
-                    report.anchor.windowTime = 0;
+                if (documentFetchReport(page, &report))
                     htmlPerformanceEndNavigationFetch(page->window, &report);
-                }
                 endDocumentLoad(page);
                 prHtmlPageEndLoad(page);
                 break;
@@ -4464,13 +4900,21 @@ void beginLoadOnLoop(void* PR_NULLABLE data) {
         return;
     PrFetchRequestDesc desc{
         .url = prRawStringView(&load->url),
-        .destination = PrFetchDestination_Document,
+        .destination = load->destination,
         .mode = PrFetchMode_Navigate,
         .credentials = PrFetchCredentials_Include,
         .origin = prRawStringView(&load->origin),
         .referrer = prRawStringView(&load->referrer),
         .referrerPolicy = load->referrerPolicy,
     };
+    PrFetchHeader contentType{};
+    if (const HtmlPostResource* post = load->post) {
+        contentType = PrFetchHeader{"Content-Type", prRawStringView(&post->contentType)};
+        desc.method = "POST";
+        desc.headers = &contentType;
+        desc.headerCount = 1;
+        desc.body = prStringBytes(prRawStringView(&post->body));
+    }
     if (prFetchCreate(load->fetcher, &desc, documentLoadEvent, load, &load->fetch) != PrStatus_Ok) {
         postPiece(load, newPiece(HtmlLoadPiece_Fail));
         endLoadOnLoop(load);
@@ -4544,6 +4988,7 @@ void abortDocument(PrHtmlPage* page) {
         return;
     htmlParserReset(&page->parser);
     page->window->streaming = false;
+    page->streamPdf = false;
     prTextBufferReset(&page->streamInput);
     page->streamRead = 0;
     releaseWaiting(page);
@@ -4559,6 +5004,7 @@ void queueVisibilityChange(PrHtmlWindow* window) {
         PrDomDocument* held = static_cast<PrDomDocument*>(data);
         PrDomEventInit init = prDomEventInitDefault();
         init.bubbles = true;
+        init.timeStamp = domDocumentNow(held);
         PrDomEvent* event = prDomEventCreate("visibilitychange", &init);
         event->trusted = true;
         domEventDispatch(held, event);
@@ -4573,7 +5019,9 @@ void queueVisibilityChange(PrHtmlWindow* window) {
 void queueLanguageChange(PrHtmlWindow* window) {
     auto fire = [](void* data) {
         PrHtmlWindow* held = static_cast<PrHtmlWindow*>(data);
-        PrDomEvent* event = prDomEventCreate("languagechange", nullptr);
+        PrDomEventInit init = prDomEventInitDefault();
+        init.timeStamp = htmlWindowClockNow(held);
+        PrDomEvent* event = prDomEventCreate("languagechange", &init);
         event->trusted = true;
         domEventDispatch(held, event);
         domEventRelease(event);
@@ -4583,15 +5031,13 @@ void queueLanguageChange(PrHtmlWindow* window) {
     htmlWindowQueueTask(window, fire, window, [](void* data) { domEventTargetRelease(static_cast<PrHtmlWindow*>(data)); });
 }
 
-// Navigates the page to the document at `url`, as prHtmlPageNavigate describes, with a fetch from `origin`: a
-// document's serialized origin, or the null view for a navigation that the user started.
 bool documentFetchReport(PrHtmlPage* page, HtmlResourceReport* out) {
     HtmlDocumentLoad* load = page->documentLoad;
     if (load == nullptr) {
         PrHtmlWindow* parent = page->window->parent;
         PrHtmlPage* holder = parent != nullptr ? htmlDocumentPage(parent->document) : nullptr;
         const HtmlFetch* fetch = holder != nullptr ? holder->completingFetch : nullptr;
-        if (fetch == nullptr || fetch->destination != DomFetchDestination_Document)
+        if (fetch == nullptr || fetch->destination == DomFetchDestination_Document || !navigates(fetch->destination))
             return false;
         *out = reportOf(fetch);
         out->initiator = PrFetchInitiator_Navigation;
@@ -4602,7 +5048,7 @@ bool documentFetchReport(PrHtmlPage* page, HtmlResourceReport* out) {
         .url = prRawStringView(&load->url),
         .initiator = PrFetchInitiator_Navigation,
         .timing = load->timing,
-        .anchor = load->anchor,
+        .requested = load->requested,
         .responseType = PrFetchResponseType_Basic,
         .responseStatus = load->responseStatus,
         .contentType = prRawStringView(&load->contentType),
@@ -4613,6 +5059,27 @@ bool documentFetchReport(PrHtmlPage* page, HtmlResourceReport* out) {
     return true;
 }
 
+// Returns the destination of the fetches that navigate `page`: Document for a top-level page, and for the page of a
+// frame, iframe, object or embed element, that element's destination (html/#create-navigation-params-by-fetching).
+PrFetchDestination navigationDestinationOf(const PrHtmlPage* page) {
+    const PrHtmlWindow* parent = page->window->parent;
+    if (parent == nullptr)
+        return PrFetchDestination_Document;
+    for (const HtmlFrame& frame : parent->frames) {
+        if (frame.window != page->window)
+            continue;
+        switch (frame.container->tag) {
+            case PrDomTag_Frame: return PrFetchDestination_Frame;
+            case PrDomTag_Object: return PrFetchDestination_Object;
+            case PrDomTag_Embed: return PrFetchDestination_Embed;
+            default: return PrFetchDestination_Iframe;
+        }
+    }
+    return PrFetchDestination_Iframe;
+}
+
+// Navigates the page to the document at `url`, as prHtmlPageNavigate describes, with a fetch from `origin`: a
+// document's serialized origin, or the null view for a navigation that the user started.
 PrStatus startNavigation(PrHtmlPage* page, PrStringView url, PrStringView origin) {
     if (page->host.fetcher == nullptr || page->loading || page->runningScript || page->window->streaming)
         return PrStatus_InvalidState;
@@ -4626,13 +5093,16 @@ PrStatus startNavigation(PrHtmlPage* page, PrStringView url, PrStringView origin
     load->page = page;
     load->agent = page->window->agent;
     load->fetcher = page->host.fetcher;
+    load->destination = navigationDestinationOf(page);
     load->url = prRawStringCopy(url);
     load->origin = prRawStringCopy(origin);
-    load->anchor = htmlPerformanceFetchAnchor(page->window, page->host.fetcher);
+    load->requested = htmlWindowClockNow(page->window);
     load->referrer = page->nextReferrer;
     load->referrerPolicy = page->nextReferrerPolicy;
+    load->post = page->nextPost;
     page->nextReferrer = prRawStringNull();
     page->nextReferrerPolicy = PrFetchReferrerPolicy_Default;
+    page->nextPost = nullptr;
     prMutexInit(&load->lock);
     load->references.store(2);
     page->documentLoad = load;
@@ -4740,6 +5210,9 @@ PrRawString urlAuthorization(const PrUrl* url) {
 PrStatus htmlDocumentOpen(PrDomDocument* document) {
     if (!takesDynamicMarkup(document))
         return PrStatus_InvalidState;
+    // html/#document-open-steps: does nothing while the document unloads.
+    if (document->unloadCounter != 0)
+        return PrStatus_Ok;
     PrHtmlPage* page = htmlDocumentPage(document);
     // A document that no browsing context shows, as one that its browsing context left or one that script made, is
     // opened as any other, with a parser that runs no scripts.
@@ -4787,6 +5260,8 @@ PrStatus htmlDocumentWrite(PrDomDocument* document, PrStringView text) {
             return PrStatus_Ok;
         // If the insertion point is undefined, the document is opened anew (html/#document-write-steps).
         HtmlParser* parser = htmlDocumentParser(document);
+        if (parser == nullptr && document->unloadCounter != 0)
+            return PrStatus_Ok;
         if (parser == nullptr) {
             htmlDocumentOpen(document);
             parser = htmlDocumentParser(document);
@@ -4802,7 +5277,7 @@ PrStatus htmlDocumentWrite(PrDomDocument* document, PrStringView text) {
     }
     // If the insertion point is undefined, the document is opened anew, unless an external or module script is writing.
     if (!page->scriptCreated) {
-        if (page->ignoreDestructiveWrites != 0)
+        if (page->ignoreDestructiveWrites != 0 || document->unloadCounter != 0)
             return PrStatus_Ok;
         htmlDocumentOpen(document);
         if (!page->scriptCreated)
@@ -4834,11 +5309,42 @@ PrStatus htmlDocumentClose(PrDomDocument* document) {
 }
 
 void htmlPageFrames(PrHtmlPage* page, RawArray<PrHtmlPage*>* out) {
-    for (uint32_t i = 0; i < page->window->frames.count; ++i) {
+    // The window holds its frames in the order they were made, and each takes its place by its iframe's.
+    const RawArray<HtmlFrame>& frames = page->window->frames;
+    RawArray<const PrDomNode*> containers;
+    uint32_t start = out->count;
+    for (uint32_t i = 0; i < frames.count; ++i) {
         for (uint32_t k = 0; k < page->children.count; ++k) {
-            if (page->children.data[k]->window == page->window->frames.data[i].window)
-                out->push(page->children.data[k]);
+            PrHtmlPage* child = page->children.data[k];
+            if (child->window != frames.data[i].window)
+                continue;
+            const PrDomNode* container = prDomElementAsNode(frames.data[i].container);
+            uint32_t at = containers.count;
+            containers.push(container);
+            out->push(child);
+            for (; at != 0 && domNodeShadowIncludingPrecedes(container, containers.data[at - 1]); --at) {
+                containers.data[at] = containers.data[at - 1];
+                out->data[start + at] = out->data[start + at - 1];
+            }
+            containers.data[at] = container;
+            out->data[start + at] = child;
         }
+    }
+    containers.reset();
+}
+
+void htmlPageRenderEmbeds(PrHtmlPage* page) {
+    for (uint32_t i = 0; i < page->unrenderedEmbeds.count;) {
+        PrDomElement* element = page->unrenderedEmbeds.data[i];
+        bool active = embedActive(page, element);
+        if (active && !cssViewIsRendered(element)) {
+            ++i;
+            continue;
+        }
+        page->unrenderedEmbeds.erase(i);
+        if (active)
+            embedElementChanged(page, element);
+        domNodeUnhold(element);
     }
 }
 
@@ -4883,16 +5389,46 @@ bool htmlWindowIsCompletelyLoaded(const PrHtmlWindow* window) {
     return page == nullptr || page->window != window || page->completelyLoaded;
 }
 
+HtmlPostResource* PR_NULLABLE htmlPostResourceCopy(const HtmlPostResource* PR_NULLABLE post) {
+    if (post == nullptr)
+        return nullptr;
+    HtmlPostResource* copy = allocZeroed<HtmlPostResource>();
+    copy->body = prRawStringClone(&post->body);
+    copy->contentType = prRawStringClone(&post->contentType);
+    return copy;
+}
+
+void htmlPostResourceDestroy(HtmlPostResource* PR_NULLABLE post) {
+    if (post == nullptr)
+        return;
+    prRawStringReset(&post->body);
+    prRawStringReset(&post->contentType);
+    prMemoryFree(post);
+}
+
 bool htmlPageNavigate(PrHtmlWindow* window, const PrHtmlWindow* PR_NULLABLE source, PrStringView url,
-        HtmlHistoryCommit commit, uint32_t step, PrFetchReferrerPolicy referrerPolicy) {
+        HtmlHistoryCommit commit, uint32_t step, PrFetchReferrerPolicy referrerPolicy, const HtmlPostResource* post) {
     PrHtmlPage* page = htmlDocumentPage(window->document);
     if (page == nullptr || page->window != window)
         return false;
+    // A browsing context whose document is unloading does not navigate (html/#navigate).
+    if (window->document->unloadCounter != 0)
+        return true;
     bool javascript = hasJavascriptScheme(url);
-    if (!javascript && page->host.fetcher == nullptr)
-        return false;
     if (source != nullptr && !htmlWindowAllowedToNavigate(source, window))
         return false;
+    // The page's interceptor may take a navigation that a document starts, and leave the page where it is.
+    if (!javascript && source != nullptr && page->intercept != nullptr && !page->intercept(page->interceptContext, url))
+        return true;
+    if (!javascript && page->host.fetcher == nullptr)
+        return false;
+    // A navigation to another document asks the documents that it would unload before it returns, so that its caller
+    // sees what their beforeunload handlers did.
+    if (!javascript) {
+        fireBeforeUnload(page);
+        if (page->discarded || page->window != window)
+            return true;
+    }
     // A traversal does not replace the ongoing navigation of the iframe's source.
     if (source != nullptr)
         cancelFrameSource(page);
@@ -4915,6 +5451,9 @@ bool htmlPageNavigate(PrHtmlWindow* window, const PrHtmlWindow* PR_NULLABLE sour
     navigation->commit = commit;
     navigation->step = step;
     navigation->javascript = javascript;
+    // A javascript: URL fetches nothing (html/#navigate-to-a-javascript:-url).
+    if (!javascript)
+        navigation->post = htmlPostResourceCopy(post);
     // The task belongs to the window, and a closed window runs no tasks, so the answer holds until the task runs.
     navigation->sameOrigin = source != nullptr && htmlWindowIsSameOrigin(source, window);
     htmlWindowQueueTask(window, runNavigation, navigation, dropNavigation);
@@ -5045,31 +5584,6 @@ void htmlPageClose(PrHtmlWindow* window, PrHtmlWindow* incumbent) {
     htmlWindowQueueTask(window, closePageTask, page, nullptr);
 }
 
-void htmlPageFollowFrameScheme(PrHtmlPage* parent, PrHtmlPage* page) {
-    if (parent->presentation == nullptr)
-        return;
-    for (uint32_t i = 0; i < parent->window->frames.count; ++i) {
-        const HtmlFrame& frame = parent->window->frames.data[i];
-        if (frame.window != page->window)
-            continue;
-        PrAppUserPreferences preferences = page->preferences;
-        bool dark = cssPresentationUsesDarkScheme(parent->presentation, frame.container);
-        preferences.colorScheme = dark ? PrAppColorScheme_Dark : PrAppColorScheme_Light;
-        if (preferences.colorScheme != page->preferences.colorScheme)
-            prHtmlPageSetUserPreferences(page, &preferences);
-        return;
-    }
-}
-
-void htmlPresentationPrepareJob(PrCssPresentation* presentation, PrLayoutVec extent) {
-    sizeEmbeddedSvgs(presentation->document);
-    cssPresentationPrepareJob(presentation, extent);
-    if (!cssPresentationSvgIdle(presentation) && svgPresentationUpdate(presentation)) {
-        cssPresentationPrepareJob(presentation, extent);
-        svgPresentationUpdate(presentation);
-    }
-}
-
 bool htmlPresentationUpdate(PrCssPresentation* presentation, PrLayoutVec extent, PrLayoutVec viewport) {
     sizeEmbeddedSvgs(presentation->document);
     cssPresentationUpdateBoxes(presentation, extent);
@@ -5081,10 +5595,80 @@ bool htmlPresentationUpdate(PrCssPresentation* presentation, PrLayoutVec extent,
     return cssPresentationUpdateLayout(presentation, viewport);
 }
 
-PrStatus htmlPageBeginStreamedLoad(PrHtmlPage* page, PrStringView url, const PrHtmlResponseHeaders* PR_NULLABLE headers) {
+PrStatus htmlPageLoad(PrHtmlPage* page, PrStringView source, PrStringView url, const PrHtmlResponseHeaders* PR_NULLABLE headers) {
     if (page->loading || page->runningScript || page->window->streaming)
         return PrStatus_InvalidState;
     if (headers != nullptr && loadKindOf(headers->contentType) == HtmlLoadKind_HandOff)
+        return PrStatus_NotSupported;
+    dropDocumentLoad(page);
+    PrStatus status = beginDocument(page, url, headers);
+    if (status != PrStatus_Ok)
+        return status;
+    PrDomDocument* document = page->window->document;
+    PrDomTag media = mediaHostOf(prRawStringView(&document->contentType));
+    if (media != PrDomTag_Unknown)
+        return loadMediaDocument(page, media);
+    if (headers != nullptr && loadKindOf(headers->contentType) == HtmlLoadKind_Pdf)
+        return loadPdfDocument(page, source);
+    page->loading = true;
+    page->transportCharset = transportCharsetOf(headers);
+    page->reparse = PrCharset_None;
+    if (document->kind == DomDocumentKind_Xml) {
+        startXmlParser(page);
+        PrRawString decoded = {};
+        prXmlParserAppend(page->xml.parser, domXmlDecode(source, page->transportCharset, &decoded, &document->charset));
+        prXmlParserEnd(page->xml.parser);
+        prRawStringReset(&decoded);
+        status = runXmlParser(page);
+        if (!prXmlParserIsEnded(page->xml.parser)) {
+            // The parse waits for a script, and continues in tasks once the script runs.
+            continueInTasks(page, source);
+            return PrStatus_Ok;
+        }
+        domXmlBuilderReset(&page->xml);
+    } else if (isMarkdownDocument(document)) {
+        startDecoder(page, markdownCharsetOf(page, source), HtmlConfidence_Certain);
+        PrRawString decoded = {};
+        HtmlMarkdownBuilder builder;
+        htmlMarkdownBuilderInitDocument(&builder, document, HtmlParseFlag_DeclarativeShadowRoots,
+            &page->markdownOptions);
+        page->parsing = true;
+        htmlMarkdownBuilderAppend(&builder,
+            prCharsetDecodeView(&page->decoder, source, PrCharsetInput_Final, &decoded));
+        htmlMarkdownBuilderEnd(&builder);
+        page->parsing = false;
+        htmlMarkdownBuilderReset(&builder);
+        prRawStringReset(&decoded);
+    } else {
+        sniffCharset(page, source, true);
+        parseHtmlSource(page, source);
+        while (page->reparse != PrCharset_None) {
+            status = restartDocument(page);
+            if (status != PrStatus_Ok) {
+                page->loading = false;
+                return status;
+            }
+            parseHtmlSource(page, source);
+        }
+        status = page->parser.status;
+        if (status == PrStatus_Ok && page->parser.paused) {
+            // The parse waits for a script, and continues in tasks once the script runs. The load keeps its bytes,
+            // which a change of encoding parses again.
+            continueInTasks(page, source);
+            return PrStatus_Ok;
+        }
+        htmlParserReset(&page->parser);
+    }
+    status = finishParse(page, status, true);
+    page->loading = false;
+    return status;
+}
+
+PrStatus htmlPageBeginStreamedLoad(PrHtmlPage* page, PrStringView url, const PrHtmlResponseHeaders* PR_NULLABLE headers) {
+    if (page->loading || page->runningScript || page->window->streaming)
+        return PrStatus_InvalidState;
+    HtmlLoadKind kind = headers != nullptr ? loadKindOf(headers->contentType) : HtmlLoadKind_Html;
+    if (kind == HtmlLoadKind_HandOff)
         return PrStatus_NotSupported;
     PrStatus status = beginDocument(page, url, headers);
     if (status != PrStatus_Ok)
@@ -5099,6 +5683,10 @@ PrStatus htmlPageBeginStreamedLoad(PrHtmlPage* page, PrStringView url, const PrH
     page->streamQueued = false;
     page->streamSniffed = false;
     page->streamFlushed = false;
+    // A PDF reads once its bytes have all arrived.
+    page->streamPdf = kind == HtmlLoadKind_Pdf;
+    if (page->streamPdf)
+        return PrStatus_Ok;
     page->transportCharset = transportCharsetOf(headers);
     page->reparse = PrCharset_None;
     if (isMarkdownDocument(page->window->document)) {
@@ -5177,11 +5765,11 @@ void htmlImagesDrop(PrHtmlWindow* window) {
     decodes.reset();
 }
 
-PrHtmlPage* htmlPageCreate(const PrHtmlHost* PR_NULLABLE host, const HtmlPageOptions* PR_NULLABLE options) {
+PrHtmlPage* htmlPageCreate(const PrHtmlHost* host, const HtmlPageOptions* PR_NULLABLE options) {
     HtmlPageOptions setup = options != nullptr ? *options : HtmlPageOptions{};
     PrHtmlPage* page = allocZeroed<PrHtmlPage>();
     page->window = htmlWindowCreate();
-    page->host = host != nullptr ? *host : prHtmlHostDefault();
+    page->host = *host;
     const PrHtmlWindowOpening* opening = setup.opening;
     // An opened page runs where the page that opens it does, so that their scripts reach each other's objects.
     if (opening != nullptr)
@@ -5224,7 +5812,11 @@ PrHtmlPage* htmlPageCreate(const PrHtmlHost* PR_NULLABLE host, const HtmlPageOpt
         page->window->historyDocument = htmlHistoryCommit(page->window->history, page->window->historyNavigable,
             "about:blank", HtmlHistoryCommit_Initial, 0);
     page->ownsAgent = page->host.agent == nullptr;
-    page->window->agent = page->ownsAgent ? prDomAgentCreate(nullptr) : page->host.agent;
+    if (page->ownsAgent) {
+        page->window->agent = prDomAgentCreate(page->window->clock, nullptr);
+    } else {
+        page->window->agent = page->host.agent;
+    }
     domAgentAddGlobal(page->window->agent, page, &kWindowTasks);
     cssMediaEnvironmentInit(&page->window->media, page->host.execute != nullptr);
     page->defaultCharset = PrCharset_Windows1252;
@@ -5234,16 +5826,17 @@ PrHtmlPage* htmlPageCreate(const PrHtmlHost* PR_NULLABLE host, const HtmlPageOpt
     prHtmlPageSetViewport(page, PrVec2{800, 600});
     page->documentHost = DomDocumentHost{
         .context = page,
+        .agent = page->window->agent,
         .fetch = fetchHost,
         .compress = page->host.compress,
         .decodeImage = decodeImage,
+        .decodesImageType = decodesImageType,
         .updatePresentation = updatePresentationNow,
         .viewport = viewportNow,
         .sameOriginContainer = sameOriginContainer,
         .sheetsChanged = sheetsChanged,
         .queueTask = queueTask,
         .queueDelayingTask = queueDelayingTask,
-        .queueMicrotask = queueMicrotask,
         .compile = compileHandler,
         .embedChanged = embedChanged,
         .embedRemoved = embedRemoved,
@@ -5284,11 +5877,11 @@ PrStringView prHtmlWindowOpeningUrl(const PrHtmlWindowOpening* opening) {
     return opening->url;
 }
 
-PrHtmlPage* prHtmlPageCreate(const PrHtmlHost* PR_NULLABLE host) {
+PrHtmlPage* prHtmlPageCreate(const PrHtmlHost* host) {
     return htmlPageCreate(host, nullptr);
 }
 
-PrHtmlPage* prHtmlPageOpen(const PrHtmlHost* PR_NULLABLE host, const PrHtmlWindowOpening* opening) {
+PrHtmlPage* prHtmlPageOpen(const PrHtmlHost* host, const PrHtmlWindowOpening* opening) {
     HtmlPageOptions options{.opening = opening};
     return htmlPageCreate(host, &options);
 }
@@ -5301,6 +5894,8 @@ void prHtmlPageDestroy(PrHtmlPage* PR_NULLABLE page) {
         htmlParserReset(&page->parser);
     prRawStringReset(&page->targetName);
     domEventTargetRelease(page->initiator);
+    prRawStringReset(&page->nextReferrer);
+    htmlPostResourceDestroy(page->nextPost);
     prRawStringReset(&page->languages);
     for (uint32_t i = 0; i < page->children.count; ++i)
         prHtmlPageDestroy(page->children.data[i]);
@@ -5319,6 +5914,7 @@ void prHtmlPageDestroy(PrHtmlPage* PR_NULLABLE page) {
     page->inOrder.reset();
     dropElementEvents(page);
     page->elementEvents.reset();
+    page->unrenderedEmbeds.reset();
     htmlPointersReset(page);
     htmlImagesDrop(page->window);
     closeWindow(page);
@@ -5353,71 +5949,18 @@ PrDomAgent* prHtmlPageAgent(PrHtmlPage* page) {
     return page->window->agent;
 }
 
+const PrClock* prHtmlPageClock(const PrHtmlPage* page) {
+    return page->window->clock;
+}
+
 PrStatus prHtmlPageLoad(PrHtmlPage* page, PrStringView source, PrStringView url,
         const PrHtmlResponseHeaders* PR_NULLABLE headers) {
-    if (page->loading || page->runningScript || page->window->streaming)
-        return PrStatus_InvalidState;
-    if (headers != nullptr && loadKindOf(headers->contentType) == HtmlLoadKind_HandOff)
-        return PrStatus_NotSupported;
-    dropDocumentLoad(page);
-    PrStatus status = beginDocument(page, url, headers);
-    if (status != PrStatus_Ok)
-        return status;
-    PrDomDocument* document = page->window->document;
-    PrDomTag media = mediaHostOf(prRawStringView(&document->contentType));
-    if (media != PrDomTag_Unknown)
-        return loadMediaDocument(page, media);
-    page->loading = true;
-    page->transportCharset = transportCharsetOf(headers);
-    page->reparse = PrCharset_None;
-    if (document->kind == DomDocumentKind_Xml) {
-        startXmlParser(page);
-        PrRawString decoded = {};
-        prXmlParserAppend(page->xml.parser, domXmlDecode(source, page->transportCharset, &decoded, &document->charset));
-        prXmlParserEnd(page->xml.parser);
-        prRawStringReset(&decoded);
-        status = runXmlParser(page);
-        if (!prXmlParserIsEnded(page->xml.parser)) {
-            // The parse waits for a script, and continues in tasks once the script runs.
-            continueInTasks(page, source);
-            return PrStatus_Ok;
-        }
-        domXmlBuilderReset(&page->xml);
-    } else if (isMarkdownDocument(document)) {
-        startDecoder(page, markdownCharsetOf(page, source), HtmlConfidence_Certain);
-        PrRawString decoded = {};
-        HtmlMarkdownBuilder builder;
-        htmlMarkdownBuilderInitDocument(&builder, document, HtmlParseFlag_DeclarativeShadowRoots,
-            &page->markdownOptions);
-        page->parsing = true;
-        htmlMarkdownBuilderAppend(&builder,
-            prCharsetDecodeView(&page->decoder, source, PrCharsetInput_Final, &decoded));
-        htmlMarkdownBuilderEnd(&builder);
-        page->parsing = false;
-        htmlMarkdownBuilderReset(&builder);
-        prRawStringReset(&decoded);
-    } else {
-        sniffCharset(page, source, true);
-        parseHtmlSource(page, source);
-        while (page->reparse != PrCharset_None) {
-            status = restartDocument(page);
-            if (status != PrStatus_Ok) {
-                page->loading = false;
-                return status;
-            }
-            parseHtmlSource(page, source);
-        }
-        status = page->parser.status;
-        if (status == PrStatus_Ok && page->parser.paused) {
-            // The parse waits for a script, and continues in tasks once the script runs. The load keeps its bytes,
-            // which a change of encoding parses again.
-            continueInTasks(page, source);
-            return PrStatus_Ok;
-        }
-        htmlParserReset(&page->parser);
-    }
-    status = finishParse(page, status, true);
-    page->loading = false;
+    PrStatus status = htmlPageLoad(page, source, url, headers);
+    // The load stands for the task that a navigation's response parses in, which ends in a microtask checkpoint
+    // (html/#event-loop-processing-model). Within a task, or within script, the checkpoint comes as that ends.
+    PrDomAgent* agent = page->window->agent;
+    if (!agent->runningTask && !domAgentScriptRunning(agent))
+        domAgentCheckpoint(agent);
     return status;
 }
 
@@ -5568,6 +6111,10 @@ bool prHtmlPageIsFetching(const PrHtmlPage* page) {
     return false;
 }
 
+bool prHtmlPageRendersNext(const PrHtmlPage* page) {
+    return htmlWindowWantsFrame(page->window);
+}
+
 uint32_t prHtmlPageFetchCount(const PrHtmlPage* page) {
     uint32_t count = page->documentLoad != nullptr ? 1 : 0;
     for (const HtmlFetch* fetch = page->fetches; fetch != nullptr; fetch = fetch->next)
@@ -5704,12 +6251,7 @@ bool prHtmlPresentationUpdate(PrCssPresentation* presentation, PrLayoutVec exten
     return htmlPresentationUpdate(presentation, extent, extent);
 }
 
-void prHtmlPresentationStart(PrCssPresentation* presentation, PrLayoutVec extent) {
-    htmlPresentationPrepareJob(presentation, extent);
-    cssPresentationPostJob(presentation, extent, extent);
-}
-
-double prHtmlPageTimeOrigin(PrHtmlPage* page) {
+PrClockTime prHtmlPageTimeOrigin(PrHtmlPage* page) {
     return page->window->timeOrigin;
 }
 

@@ -8,6 +8,7 @@
 
 #include "layout/src/layout_effects.h"
 
+#include "pr/alloc.h"
 #include "pr/draw_list.h"
 #include "pr/draw_lower.h"
 #include "pr/float.h"
@@ -132,19 +133,6 @@ void countEntry(LayoutCompounds* compounds, LayoutEffectKind kind, const LayoutE
     }
 }
 
-// Copies the gradient stops of `image` into `stops` from `next`, and points the image at the copy.
-void takeStops(PrLayoutBackgroundLayer& image, PrLayoutColorStop* PR_NULLABLE stops, uint32_t* next) {
-    if (image.kind != PrLayoutImageKind_Gradient || image.gradient.stopCount == 0)
-        return;
-    prMemCopy(stops + *next, image.gradient.stops, sizeof(PrLayoutColorStop) * image.gradient.stopCount);
-    image.gradient.stops = stops + *next;
-    *next += image.gradient.stopCount;
-}
-
-uint32_t stopsOf(const PrLayoutBackgroundLayer& image) {
-    return image.kind == PrLayoutImageKind_Gradient ? image.gradient.stopCount : 0;
-}
-
 // Fills `entry` with a copy of the value that its kind holds, which it owns.
 void copyInto(LayoutEffectEntry& entry, LayoutEffectKind kind, const PrLayoutShape* shape, const PrLayoutMask* mask,
         const PrLayoutFilter* filters, const PrLayoutShadow* shadows, uint32_t filterCount) {
@@ -166,69 +154,39 @@ void copyInto(LayoutEffectEntry& entry, LayoutEffectKind kind, const PrLayoutSha
         case LayoutEffectKind_Mask: {
             entry.mask = *mask;
             entry.mask.layers = nullptr;
-            uint32_t stopCount = stopsOf(mask->border.image);
-            uint32_t imageFilters = mask->border.image.filterCount;
-            for (uint32_t i = 0; i < mask->layerCount; ++i) {
-                stopCount += stopsOf(mask->layers[i].image);
-                imageFilters += mask->layers[i].image.filterCount;
-            }
-            if (stopCount != 0)
-                entry.stops = static_cast<PrLayoutColorStop*>(prMemoryAlloc(sizeof(PrLayoutColorStop) * stopCount));
-            else
-                entry.stops = nullptr;
-            if (imageFilters != 0)
-                entry.filters = static_cast<PrLayoutFilter*>(prMemoryAlloc(sizeof(PrLayoutFilter) * imageFilters));
-            else
-                entry.filters = nullptr;
-            uint32_t next = 0;
-            uint32_t nextFilter = 0;
             if (mask->layerCount != 0) {
-                PrLayoutMaskLayer* layers =
-                    static_cast<PrLayoutMaskLayer*>(prMemoryAlloc(sizeof(PrLayoutMaskLayer) * mask->layerCount));
+                PrLayoutMaskLayer* layers = allocArray<PrLayoutMaskLayer>(mask->layerCount);
                 prMemCopy(layers, mask->layers, sizeof(PrLayoutMaskLayer) * mask->layerCount);
-                for (uint32_t i = 0; i < mask->layerCount; ++i) {
-                    takeStops(layers[i].image, entry.stops, &next);
-                    layoutImageTakeFilters(layers[i].image, entry.filters, &nextFilter);
-                }
+                for (uint32_t i = 0; i < mask->layerCount; ++i)
+                    layoutImageCopy(layers[i].image);
                 entry.mask.layers = layers;
             }
-            takeStops(entry.mask.border.image, entry.stops, &next);
-            layoutImageTakeFilters(entry.mask.border.image, entry.filters, &nextFilter);
+            layoutImageCopy(entry.mask.border.image);
             break;
         }
         case LayoutEffectKind_Shadow:
-            entry.shadows = static_cast<PrLayoutShadow*>(prMemoryAlloc(sizeof(PrLayoutShadow) * filterCount));
+            entry.shadows = allocArray<PrLayoutShadow>(filterCount);
             prMemCopy(entry.shadows, shadows, sizeof(PrLayoutShadow) * filterCount);
             entry.shadowCount = filterCount;
             break;
         default:
-            entry.filters = static_cast<PrLayoutFilter*>(prMemoryAlloc(sizeof(PrLayoutFilter) * filterCount));
+            entry.filters = allocArray<PrLayoutFilter>(filterCount);
             prMemCopy(entry.filters, filters, sizeof(PrLayoutFilter) * filterCount);
             entry.filterCount = filterCount;
             break;
     }
 }
 
-// Releases the image, list or painter that an image holds, and the sources of its filter list, apart from its
-// compounds.
-void releaseImage(const PrLayoutBackgroundLayer& image) {
-    if (image.kind == PrLayoutImageKind_Image)
-        prTextureSourceRelease(image.image);
-    else if (image.kind == PrLayoutImageKind_List)
-        prDrawListRelease(image.list);
-    else if (image.kind == PrLayoutImageKind_Painter)
-        prLayoutPainterRelease(image.painter);
-    for (uint32_t i = 0; i < image.filterCount; ++i)
-        layoutSourceCount(image.filters[i].source, 0xffffffffu);
-}
-
 void freeEntry(LayoutEffectEntry& entry) {
     prMemoryFree(const_cast<PrLayoutLength*>(entry.shape.points));
     prPathDestroy(const_cast<PrPath*>(entry.shape.path));
-    prMemoryFree(const_cast<PrLayoutMaskLayer*>(entry.mask.layers));
+    PrLayoutMaskLayer* layers = const_cast<PrLayoutMaskLayer*>(entry.mask.layers);
+    for (uint32_t i = 0; layers != nullptr && i < entry.mask.layerCount; ++i)
+        layoutImageFree(layers[i].image);
+    prMemoryFree(layers);
+    layoutImageFree(entry.mask.border.image);
     prMemoryFree(entry.filters);
     prMemoryFree(entry.shadows);
-    prMemoryFree(entry.stops);
     entry.key.reset();
     entry = LayoutEffectEntry{};
 }
@@ -613,19 +571,25 @@ PrDrawComposite layerOperator(PrDrawComposite composite) {
     return composite;
 }
 
-// Returns the natural size of an image, or `fallback` in an axis in which it has none.
+// Returns the natural size of an image, in px, or `fallback` in an axis in which it has none.
 PrVec2 naturalOf(const PrLayoutBackgroundLayer& image, PrVec2 fallback) {
-    if (image.kind == PrLayoutImageKind_Image) {
-        const PrTextureDesc& desc = *prTextureSourceDesc(image.image);
-        PrUVec2 texels = image.upright ? prTextureDescDisplayedExtent(&desc) : desc.extent;
-        return PrVec2{float(texels.x), float(texels.y)};
-    }
     if (image.kind == PrLayoutImageKind_Gradient)
         return fallback;
     return PrVec2{
         image.natural.width.raw >= 0 ? prLayoutUnitToPx(image.natural.width) : fallback.x,
         image.natural.height.raw >= 0 ? prLayoutUnitToPx(image.natural.height) : fallback.y,
     };
+}
+
+// Returns the units of the source of an image (layoutImageSource) to the px of its natural size `natural` in each axis:
+// the pixels of an unfiltered raster image, as many to the px as its natural resolution says
+// (css-images-4/#the-image-resolution), or px for a filtered image or one of no pixels of its own.
+PrVec2 pixelsPerPxOf(const PrLayoutBackgroundLayer& image, PrVec2 natural) {
+    if (image.kind != PrLayoutImageKind_Image || image.filterCount != 0 || !(natural.x > 0) || !(natural.y > 0))
+        return PrVec2{1, 1};
+    const PrTextureDesc& desc = *prTextureSourceDesc(image.image);
+    PrUVec2 texels = image.upright ? prTextureDescDisplayedExtent(&desc) : desc.extent;
+    return PrVec2{float(texels.x) / natural.x, float(texels.y) / natural.y};
 }
 
 // Draws a mask border into a list of its own (css-masking-1/#masking-with-the-mask-border-image): the nine pieces of
@@ -655,15 +619,19 @@ bool drawBorder(LayoutTextures* textures, const LayoutCompounds* compounds, cons
     out->area = area;
     if (prRectIsEmpty(area))
         return false;
-    // An image without natural dimensions takes the border image area's (css-backgrounds-3/#border-image-source).
+    // An image without natural dimensions takes the border image area's (css-backgrounds-3/#border-image-source). The
+    // slices are in the units of the image's source, which a slice's number counts: the pixels of a raster image, and
+    // px otherwise (css-backgrounds-3/#border-image-slice). An auto width is a slice's natural size, in px.
     PrVec2 natural = naturalOf(b.image, extent);
+    PrVec2 perPx = pixelsPerPxOf(b.image, natural);
     PrDrawNineSlice slices{};
     for (uint32_t side = 0; side < PrRectSide_Count; ++side) {
-        float whole = side % 2 == 0 ? natural.y : natural.x;
+        float scale = side % 2 == 0 ? perPx.y : perPx.x;
+        float whole = (side % 2 == 0 ? natural.y : natural.x) * scale;
         slices.slices[side] = prF32Clamp(resolvePx(compounds, b.slice[side], whole), 0, whole);
         float base = side % 2 == 0 ? extent.y : extent.x;
         if (b.widthKind[side] == PrLayoutBorderImageKind_Auto)
-            slices.widths[side] = slices.slices[side];
+            slices.widths[side] = slices.slices[side] / scale;
         else
             slices.widths[side] = edgeOf(b.widthKind[side], b.width[side], b.widthNumber[side], base, side);
     }
@@ -682,7 +650,7 @@ bool drawBorder(LayoutTextures* textures, const LayoutCompounds* compounds, cons
     out->list = prDrawListCreate();
     // The nine slices scale each piece on its own, so they sample linearly whatever the whole would.
     PrDrawSampling whole = PrDrawSampling_Linear;
-    PrDrawSource source = layoutImageSource(textures, compounds, b.image, natural, out->list, &drawn, &whole);
+    PrDrawSource source = layoutImageSource(textures, compounds, b.image, natural, &drawn, &whole);
     if (!prDrawSourceIsValid(source)) {
         // A border whose image has nothing to draw masks nothing, as a border without an image does.
         prDrawListRelease(drawn);
@@ -952,7 +920,7 @@ PrRect borderOf(const LayoutTree* tree, LayoutNodeIndex node, const LayoutFragme
         return prLayoutRectToPx(layoutRectAt(kLayoutVecZero, fragment->extent));
     PrLayoutRect bounds{};
     bool any = false;
-    LayoutPieces pieces = layoutPiecesFrom(fragment, kLayoutVecZero, node, opening);
+    LayoutPieces pieces = layoutPiecesFrom(tree->cache, fragment, kLayoutVecZero, node, opening);
     LayoutPiece piece{};
     while (layoutPiecesNext(pieces, &piece)) {
         auto add = [&](PrLayoutRect rect) {
@@ -968,7 +936,6 @@ PrRect borderOf(const LayoutTree* tree, LayoutNodeIndex node, const LayoutFragme
             add(layoutRectAt(piece.offset + part.offset, part.fragment->extent));
         }
     }
-    (void)tree;
     return prLayoutRectToPx(bounds);
 }
 
@@ -1106,10 +1073,10 @@ void layoutEffectListsReset(LayoutEffectLists* lists) {
             // Compounds are freed with the styles, so only what the entry holds outside them is released.
             if (kind == LayoutEffectKind_Mask) {
                 for (uint32_t l = 0; l < e.mask.layerCount; ++l) {
-                    releaseImage(e.mask.layers[l].image);
+                    layoutImageCount(nullptr, e.mask.layers[l].image, 0xffffffffu);
                     layoutSourceCount(e.mask.layers[l].source, 0xffffffffu);
                 }
-                releaseImage(e.mask.border.image);
+                layoutImageCount(nullptr, e.mask.border.image, 0xffffffffu);
             } else if (kind == LayoutEffectKind_Filter) {
                 for (uint32_t f = 0; f < e.filterCount; ++f)
                     layoutSourceCount(e.filters[f].source, 0xffffffffu);
@@ -1218,7 +1185,7 @@ bool layoutClipCorners(const LayoutTree* tree, const LayoutFragment* fragment, P
     static_assert(PrRectSide_Top == 0 && PrRectSide_Right == 1 && PrRectSide_Bottom == 2 && PrRectSide_Left == 3,
         "insets are in PrRectSide order");
     PrCornerRect border = layoutBorderShape(styles, decoration, prLayoutRectToPx(layoutRectAt(at, fragment->extent)),
-        fragment->broken);
+        layoutFragmentSliced(styles, style, fragment));
     PrCornerRect shape = prCornerRectInset(border, insets);
     // A radius grows by an outset as an outer shadow's radius grows by its spread: by less if the radius is smaller
     // than the outset, so that a sharp corner stays sharp (css-backgrounds-3/#shadow-shape).
@@ -1376,9 +1343,9 @@ bool layoutEffectsResolve(const LayoutTree* tree, LayoutNodeIndex node, const La
     bool hidden = false;
     out->filter = filterOf(&styles->effectLists, c.filter, border, prRectUnion(border, ink), false, PrRect{},
         &out->filterSpaced, &hidden);
-    // The root is the outermost backdrop root, so nothing lies beneath it within one, and its backdrop filter reads
-    // nothing (filter-effects-2/#BackdropRoot).
-    bool root = layoutTreeNode(tree, node).parent == kPrLayoutNodeNone;
+    // A document's root is the outermost backdrop root, so nothing lies beneath it within one, and its backdrop filter
+    // reads nothing (filter-effects-2/#BackdropRoot). What a box of the top layer lies over is beneath it.
+    bool root = layoutIsDocumentRoot(tree, node);
     // A box without area filters nothing beneath it. The backdrop filter is part of the box's own painting, so an
     // invisible box draws none, even if its descendants show (CSS2/#visibility).
     bool visible = layoutColorStyle(styles, style).visibility == PrLayoutVisibility_Visible;

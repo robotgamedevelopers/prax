@@ -13,11 +13,15 @@ PR_ASSUME_NONNULL_BEGIN
 extern "C" {
 #endif
 
-// Starts a thread that calls `run` with `context`, and returns false if it cannot.
+// Starts a thread that calls `run` with `context`, then gives up its profiling (prPerfThreadEnded), and returns false
+// if it cannot.
 bool prCoreWindowsThreadStart(PrThread* thread, PrThreadRunFn run, void* PR_NULLABLE context);
 
 // Waits for the thread to return.
 void prCoreWindowsThreadJoin(PrThread* thread);
+
+// Lets the thread run on unjoined.
+void prCoreWindowsThreadDetach(PrThread* thread);
 
 // Returns the number of threads that the machine runs at once, across its processor groups, which is at least 1.
 uint32_t prCoreWindowsThreadHardwareCount(void);

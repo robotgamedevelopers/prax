@@ -34,10 +34,30 @@ enum {
 // zero and writes nothing.
 uint32_t prUtf8Decode(PrStringView text, size_t offset, uint32_t* outCodePoint);
 
+// Decodes as prWtf8Decode does, which leaves the less common sequences to this function.
+uint32_t prWtf8DecodeAny(PrStringView text, size_t offset, uint32_t* outCodePoint);
+
 // Decodes the code point at `offset` in `text`, which is WTF-8, as prUtf8Decode does, except that a lone surrogate
 // decodes as itself. A surrogate pair written as two three-byte surrogates, which WTF-8 does not allow, decodes as the
 // code point of the pair, which is what those UTF-16 code units hold.
-uint32_t prWtf8Decode(PrStringView text, size_t offset, uint32_t* outCodePoint);
+static inline uint32_t prWtf8Decode(PrStringView text, size_t offset, uint32_t* outCodePoint) {
+    const uint8_t* at = PR_POINTER_CAST(const uint8_t*, text.data) + offset;
+    size_t left = offset < text.size ? text.size - offset : 0;
+    if (left != 0 && at[0] < 0x80) {
+        *outCodePoint = at[0];
+        return 1;
+    }
+    if (left >= 2 && at[0] >= 0xc2 && at[0] < 0xe0 && (at[1] & 0xc0) == 0x80) {
+        *outCodePoint = (at[0] & 0x1fu) << 6 | (at[1] & 0x3fu);
+        return 2;
+    }
+    // The second byte after 0xe0 or 0xed has bounds of its own.
+    if (left >= 3 && at[0] > 0xe0 && at[0] < 0xf0 && at[0] != 0xed && (at[1] & 0xc0) == 0x80 && (at[2] & 0xc0) == 0x80) {
+        *outCodePoint = (at[0] & 0x0fu) << 12 | (at[1] & 0x3fu) << 6 | (at[2] & 0x3fu);
+        return 3;
+    }
+    return prWtf8DecodeAny(text, offset, outCodePoint);
+}
 
 // Decodes the code point at `offset` in `text`, which is WTF-8, as prWtf8Decode does, except that a lone surrogate
 // decodes as kPrUtf8Replacement. Every code point that it yields is a Unicode scalar value, as when a DOMString
@@ -48,6 +68,10 @@ uint32_t prWtf8DecodeScalar(PrStringView text, size_t offset, uint32_t* outCodeP
 // prWtf8Validate. The result is `text.size` if all of `text` is well formed.
 size_t prUtf8Validate(PrStringView text);
 size_t prWtf8Validate(PrStringView text);
+
+// Returns the number of code points of `text`, which is well-formed WTF-8, as UTF-8 is: one for each byte that starts a
+// code point.
+size_t prWtf8CodePointCount(PrStringView text);
 
 // Encodes `codePoint` into `out` as UTF-8, and returns its length in bytes. A surrogate, or a value above
 // kPrUtf8MaxCodePoint, is encoded as kPrUtf8Replacement.
@@ -60,7 +84,7 @@ uint32_t prWtf8Encode(uint32_t codePoint, char out[PR_NONNULL kPrUtf8MaxBytes]);
 
 // What prWtf8ToUtf16 returns for text that does not convert, and prWtf8FromUtf16 for units whose conversion is too long
 // to count.
-enum { kPrWtf8Invalid = 0xffffffff };
+#define kPrWtf8Invalid UINT32_MAX
 
 // Converts `count` UTF-16 code units to WTF-8: a surrogate pair as the code point that it encodes, and a lone surrogate
 // as itself. Any sequence of units converts, and prWtf8ToUtf16 restores it. Returns the number of bytes, and writes

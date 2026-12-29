@@ -10,6 +10,7 @@
 #include "pr/string.h"
 
 #include "font/backends/android/src/font_android.h"
+#include "tools/harness/harness_files.h"
 
 #include "tools/harness/test.h"
 
@@ -17,6 +18,7 @@ extern "C" int prTestFontAndroidCApi(void);
 
 namespace pr_impl {
 
+using namespace harness;
 using namespace pr;
 
 namespace {
@@ -53,7 +55,7 @@ void set32(Array<uint8_t>& bytes, uint32_t at, uint32_t value) {
 // Returns the bytes of the file at `path`, or empty if it cannot be read.
 Array<uint8_t> readFile(PrStringView path) {
     Array<uint8_t> bytes;
-    if (PrBlob* file = prFileOpen(path)) {
+    if (const PrBlob* file = prFileOpen(systemFiles(), path)) {
         bytes.append(prBlobBytes(file));
         prBlobRelease(file);
     }
@@ -145,17 +147,17 @@ struct Tree {
     String root;
 
     explicit Tree(PrStringView name) : root(concat(PR_FONT_ANDROID_TEST_DIR, "/", name)) {
-        REQUIRE(prFileCreateDirectory(concat(root.view(), "/etc")));
-        REQUIRE(prFileCreateDirectory(concat(root.view(), "/fonts")));
-        prFileRemove(concat(root.view(), "/etc/fonts.xml"));
+        REQUIRE(prFileDirectoryCreate(systemFiles(), concat(root.view(), "/etc"), PrFileDirectoryMode_Shared));
+        REQUIRE(prFileDirectoryCreate(systemFiles(), concat(root.view(), "/fonts"), PrFileDirectoryMode_Shared));
+        prFileRemove(systemFiles(), concat(root.view(), "/etc/fonts.xml"));
     }
 
     // Copies the fixture's fonts into the tree, and makes TestCJK.ttc.
     void addFonts() const {
         for (const char* font : kFixtureFonts) {
             String to = concat(root.view(), "/fonts/", font);
-            prFileRemove(to);
-            REQUIRE(prFileCopy(concat(PR_FONTS_DIR, "/", font), to) == PrStatus_Ok);
+            prFileRemove(systemFiles(), to);
+            REQUIRE(prFileCopy(systemFiles(), concat(PR_FONTS_DIR, "/", font), to) == PrStatus_Ok);
         }
         Array<uint8_t> korean = readFile(concat(PR_FONTS_DIR, "/NotoSansCJKkr-Regular-subset.otf"));
         REQUIRE(!korean.isEmpty());
@@ -164,18 +166,18 @@ struct Tree {
         faces.push(korean);
         faces.push(withName(korean, nameTable("Test Serif CJK KR")));
         Array<uint8_t> collection = collectionOf(faces);
-        REQUIRE(prFileWrite(concat(root.view(), "/fonts/TestCJK.ttc"),
+        REQUIRE(prFileWrite(systemFiles(), concat(root.view(), "/fonts/TestCJK.ttc"),
             PrByteView{collection.data(), collection.count()}));
     }
 
     // Copies a fonts.xml of the fixture data to etc/fonts.xml, or writes `text` there.
     void copyConfiguration(PrStringView fixture) const {
         String to = concat(root.view(), "/etc/fonts.xml");
-        prFileRemove(to);
-        REQUIRE(prFileCopy(concat(PR_FONT_ANDROID_DATA_DIR, "/", fixture), to) == PrStatus_Ok);
+        prFileRemove(systemFiles(), to);
+        REQUIRE(prFileCopy(systemFiles(), concat(PR_FONT_ANDROID_DATA_DIR, "/", fixture), to) == PrStatus_Ok);
     }
     void writeConfiguration(PrStringView text) const {
-        REQUIRE(prFileWrite(concat(root.view(), "/etc/fonts.xml"),
+        REQUIRE(prFileWrite(systemFiles(), concat(root.view(), "/etc/fonts.xml"),
             PrByteView{reinterpret_cast<const uint8_t*>(text.data), text.size}));
     }
 };
@@ -187,7 +189,7 @@ struct SystemSet {
 
     explicit SystemSet(const Tree& tree) {
         FontAndroidRefusal refusal{};
-        system = fontAndroidCreateAt(tree.root, &refusal);
+        system = fontAndroidCreateAt(systemFiles(), tree.root, &refusal);
         CAPTURE(refusal.message);
         REQUIRE(system != nullptr);
         prFontSetSetSystem(set, system);
@@ -399,7 +401,7 @@ TEST_CASE("android fonts: without fonts.xml, the families are those that the fil
     // A tree with neither fonts.xml nor fonts has no system.
     Tree empty("empty");
     FontAndroidRefusal refusal{};
-    CHECK(fontAndroidCreateAt(empty.root, &refusal) == nullptr);
+    CHECK(fontAndroidCreateAt(systemFiles(), empty.root, &refusal) == nullptr);
     CHECK(refusal.status == PrStatus_NotFound);
 }
 
@@ -437,7 +439,7 @@ TEST_CASE("android fonts: a fonts.xml that does not read is refused, with where,
         else
             tree.writeConfiguration(c.text);
         FontAndroidRefusal refusal{};
-        CHECK(fontAndroidCreateAt(tree.root, &refusal) == nullptr);
+        CHECK(fontAndroidCreateAt(systemFiles(), tree.root, &refusal) == nullptr);
         CHECK(refusal.status == PrStatus_Syntax);
         CHECK(refusal.message.size != 0);
         if (c.message.size != 0)

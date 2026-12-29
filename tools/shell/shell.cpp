@@ -10,7 +10,8 @@
 // disk in the directory, where it outlives the run, as a browser's does. Each implies --network. --virtual-time runs
 // the pages on a virtual clock that advances only when they wait (PageHost::useVirtualTime). --server-control <port>
 // asks the control of a server on the loopback at the port whether the pages' requests sleep on purpose, so that the
-// virtual clock moves for those sleeps alone (PageHost::setServerControl).
+// virtual clock moves for those sleeps alone (PageHost::setServerControl), and tells it where the network's clock
+// stands before each run answers (PageHost::settleNetwork).
 //
 // --screenshot writes the next page's rendering as a PNG once the run ends (PageHost::run), as WPT's reftests capture
 // it: in the viewport, on white, with lib/draw's cpu renderer, or the renderer that --renderer names, on the platform's
@@ -49,8 +50,14 @@
 // --pdf and --svg write the next page as a document of PDF or SVG (pr/draw_writer.h) once the run ends: the page
 // printed for print media, as the pages of the page boxes that its @page rules give. --snapshot, before the next page,
 // writes it instead as it renders in the viewport, as one page of the viewport's size. A PDF is tagged with the
-// document's structure (pr/html_semantics.h), and its streams are compressed. An SVG of several pages is a file for
-// each page (documentFiles in tools/shell/document_files.h).
+// document's structure (pr/html_semantics.h), and its streams are compressed. --archival, before the next page, writes
+// its documents for archiving (PrDrawWriterOptions::archival), a PDF as PDF/A-4. An SVG of several pages is a file for
+// each page (documentFiles in tools/shell/document_files.h). The writer reads the page's images in memory, so a page
+// that is written draws with a renderer in memory, as the cpu renderer is (prDrawRendererRendersInMemory).
+//
+// --content-language <tags>, before the next page, serves the page's file with that Content-Language, as a site's
+// configuration gives the language of what it serves. It is the language of a document that declares none
+// (html/#pragma-set-default-language), as Markdown without front matter does.
 //
 // --page-size WxH and --page-margin <px> set the page box that a printed document starts from before its @page rules
 // apply, as a printer's paper and margins give it, in CSS pixels: a US letter page with no margins
@@ -77,15 +84,16 @@
 // thread alone. It must come before any page.
 //
 // --timeout stops the pages once that many milliseconds of the system's time have passed since it, interrupting a
-// script that runs then, or, with --virtual-time, once they would wait on the virtual clock past a multiple of that
-// many milliseconds, as pages that wait on timers without end do (PageHost::setTimeout). The run then exits with status
-// 124, as a run stopped by its deadline does, and answers what is asked of the pages as they stand. What the pages
-// wrote is kept, which a run killed at its deadline may lose.
+// script that runs then, or, with --virtual-time, once they would wait on the virtual clock past that many milliseconds
+// and a margin, as pages that wait on timers without end do (PageHost::setTimeout). The run then exits with status 124,
+// as a run stopped by its deadline does, and answers what is asked of the pages as they stand. What the pages wrote is
+// kept, which a run killed at its deadline may lose.
 //
 // --serve serves runs read from stdin in one process, which saves a process start for each run (serve).
 //
 // --timings reports on stderr how long each phase of a run took: loading the pages until the run ends, and, for each
-// document written, its pagination, the paint of its pages, its structure, the writer, and the file's write.
+// document written, its pagination and the file's write, and in a build that profiles (pr/perf.h), the paint of its
+// pages, its structure and the writer.
 //
 // --draw-stats reports on stderr the work that a renderer on the device prepared for each page that it rendered
 // (PrDrawStats), and the device's time on the frame's command buffer: its passes, the splits of its list, its layers,
@@ -129,6 +137,7 @@
 #include "pr/media.h"
 #include "pr/media_select.h"
 #include "pr/mem.h"
+#include "pr/perf.h"
 #include "pr/semantic.h"
 #include "pr/string_ops.h"
 #include "pr/svg_glyph.h"
@@ -138,6 +147,8 @@
 
 #include "tools/harness/compare.h"
 #include "tools/harness/harness.h"
+#include "tools/harness/harness_clock.h"
+#include "tools/harness/harness_files.h"
 #include "tools/harness/harness_gpu.h"
 #include "tools/harness/harness_png.h"
 #include "tools/harness/harness_streams.h"
@@ -308,7 +319,7 @@ bool writeDrawList(PageHost& host, Page* page, PrVec2 viewport, float pixelRatio
     if (list == nullptr)
         return false;
     PrRawString text = prDrawListDump(list);
-    bool ok = prFileWrite(path, prStringBytes(prRawStringView(&text)));
+    bool ok = prFileWrite(systemFiles(), path, prStringBytes(prRawStringView(&text)));
     if (!ok)
         fprintf(stderr, "%s: cannot write the draw list %s\n", PageHost::pageName(page).c_str(), path.c_str());
     prRawStringReset(&text);
@@ -427,6 +438,7 @@ struct Request {
     std::string pdf;                // empty for none
     std::string svg;                // empty for none
     Media media;
+    bool archival;                  // true if the documents are written for archiving (--archival)
     bool timings;                   // true if the run reports how long each phase of the document's writing took
     bool wait;                      // true if the page must be ready, as a captured page is, by the run's end (--wait)
     bool drawStats;                 // true if the run reports what the renderer prepared for the page (--draw-stats)
@@ -444,14 +456,18 @@ struct Request {
 // document starts from the page box `pageBox`. Reports how long each phase took if asked. Returns false, saying why on
 // stderr, if it cannot.
 bool writeDocument(PageHost& host, Page* page, PrVec2 viewport, const PrLayoutPageBox& pageBox, Media media,
-        PrDrawWriterBackend backend, const std::string& path, bool timings) {
+        PrDrawWriterBackend backend, bool archival, const std::string& path, bool timings) {
     PageHost::DocumentTimings phases{};
-    if (!host.writeDocument(page, media, pageBox, viewport, backend, path, &phases))
+    if (!host.writeDocument(page, media, pageBox, viewport, backend, archival, path, &phases))
         return false;
-    if (timings) {
+    if (timings && prPerfEnabled()) {
         fprintf(stderr, "%s: %u pages, %zu bytes. layout %.0f ms, paint %.0f ms, semantics %.0f ms, write %.0f ms, "
             "file %.0f ms\n", prBackendName(prDrawWriterSelectInterface(), backend).data, phases.pages,
             phases.bytes, phases.layout, phases.paint, phases.semantics, phases.write, phases.file);
+    } else if (timings) {
+        fprintf(stderr, "%s: %u pages, %zu bytes. layout %.0f ms, file %.0f ms\n",
+            prBackendName(prDrawWriterSelectInterface(), backend).data, phases.pages, phases.bytes, phases.layout,
+            phases.file);
     }
     return true;
 }
@@ -565,12 +581,12 @@ void printDrawStats(const std::string& name, const PrDrawStats& stats, uint64_t 
 bool answer(PageHost& host, const Request& request, PrVec2 viewport, const PrLayoutPageBox& pageBox, float pixelRatio,
         PrDrawRendererBackend backend, Renderers& renderers) {
     if (!request.pdf.empty() &&
-            !writeDocument(host, request.page, viewport, pageBox, request.media, PrDrawWriterBackend_Pdf, request.pdf,
-                request.timings))
+            !writeDocument(host, request.page, viewport, pageBox, request.media, PrDrawWriterBackend_Pdf,
+                request.archival, request.pdf, request.timings))
         return false;
     if (!request.svg.empty() &&
-            !writeDocument(host, request.page, viewport, pageBox, request.media, PrDrawWriterBackend_Svg, request.svg,
-                request.timings))
+            !writeDocument(host, request.page, viewport, pageBox, request.media, PrDrawWriterBackend_Svg,
+                request.archival, request.svg, request.timings))
         return false;
     if (!request.drawList.empty() && !writeDrawList(host, request.page, viewport, pixelRatio, request.drawList))
         return false;
@@ -651,6 +667,8 @@ struct Run {
     std::string svg;
     Media media = page_host::Media_Print;
     bool print = false;             // true if the next page is rendered printed (--print)
+    bool archival = false;          // true if the next page's documents are written for archiving (--archival)
+    std::string contentLanguage;    // the Content-Language that the next page is served with (--content-language)
     bool wait = false;              // true if the next page waits until it is ready, as a captured page does (--wait)
 
     // The pages that --pages selects of the next document named, and of each reference named since the last page, or no
@@ -662,7 +680,7 @@ struct Run {
     bool drawStats = false;         // true if the run reports what the renderer prepared for each page (--draw-stats)
     bool renderAgain = false;       // true if the run renders each page a second time and compares (--render-again)
     bool repaint = false;           // true if that second time records every box again (--repaint)
-    PrTimePerf started{};           // when the run began
+    PrClockTime started{};          // when the run began, on the system's clock
     std::vector<Request> requests;
 };
 
@@ -705,7 +723,7 @@ bool writeAudio(const PrAudioOutput* output, const std::string& path) {
     word(dataSize, 4);
     if (dataSize != 0)
         file.append(reinterpret_cast<const char*>(prAudioMemorySamples(output)), dataSize);
-    return prFileWrite(path, prStringBytes(file));
+    return prFileWrite(systemFiles(), path, prStringBytes(file));
 }
 
 // Applies the arguments of a run to the host, loading its pages and running its scripts in order. Each page realizes
@@ -720,7 +738,8 @@ void parse(PageHost& host, const std::vector<std::string>& args, Run& run, Rende
             option == "--timeout" || option == "--restyle-threads" || option == "--shaper" || option == "--media" ||
             option == "--audio" || option == "--audio-write" || option == "--hinting" || option == "--ca" ||
             option == "--capture-wait" || option == "--cache" || option == "--pdf" || option == "--svg" ||
-            option == "--server-control" || option == "--pages" || option == "--page-size" || option == "--page-margin";
+            option == "--server-control" || option == "--pages" || option == "--page-size" || option == "--page-margin" ||
+            option == "--content-language";
         if ((takesOne && i + 1 >= args.size()) || (takesTwo && i + 2 >= args.size())) {
             fprintf(stderr, "%s needs %s\n", option.c_str(), takesTwo ? "two arguments" : "an argument");
             run.ok = false;
@@ -757,6 +776,8 @@ void parse(PageHost& host, const std::vector<std::string>& args, Run& run, Rende
             run.repaint = true;
         } else if (option == "--print") {
             run.print = true;
+        } else if (option == "--archival") {
+            run.archival = true;
         } else if (option == "--wait") {
             run.wait = true;
         } else if (!takesOne) {
@@ -780,6 +801,8 @@ void parse(PageHost& host, const std::vector<std::string>& args, Run& run, Rende
                 run.drawList = value;
             } else if (option == "--write") {
                 run.write = value;
+            } else if (option == "--content-language") {
+                run.contentLanguage = value;
             } else if (option == "--pdf") {
                 run.pdf = value;
             } else if (option == "--svg") {
@@ -866,21 +889,28 @@ void parse(PageHost& host, const std::vector<std::string>& args, Run& run, Rende
                     run.ok = host.addCapture(value, &page);
                 // The page and its references draw with the run's renderer, so their images realize on its device, and
                 // their canvases are bitmaps there.
+                PrDrawRenderer* renderer = rendererOf(renderers, run.renderer);
                 host.setTextures(texturesOf(renderers, run.renderer));
-                host.setRenderer(rendererOf(renderers, run.renderer));
+                host.setRenderer(renderer);
+                if ((!run.pdf.empty() || !run.svg.empty()) && renderer != nullptr &&
+                        !prDrawRendererRendersInMemory(renderer)) {
+                    fprintf(stderr, "--pdf and --svg write a page that a renderer in memory draws, as cpu does\n");
+                    run.ok = false;
+                }
                 // A page that is captured, or compared with references, waits until it is ready, as a reftest does.
                 page_host::Capture capture = page_host::Capture_None;
                 if (!run.screenshot.empty() || !run.drawList.empty() || !run.references.empty() || !run.write.empty() ||
                         !run.pdf.empty() || !run.svg.empty() || run.print || run.wait)
                     capture = page_host::Capture_Wait;
                 Request request{
-                    .page = run.ok ? host.load(page, capture) : nullptr,
+                    .page = run.ok ? host.load(page, capture, run.contentLanguage) : nullptr,
                     .screenshot = run.screenshot,
                     .drawList = run.drawList,
                     .write = run.write,
                     .pdf = run.pdf,
                     .svg = run.svg,
                     .media = run.media,
+                    .archival = run.archival,
                     .timings = run.timings,
                     .wait = run.wait,
                     .drawStats = run.drawStats,
@@ -907,6 +937,8 @@ void parse(PageHost& host, const std::vector<std::string>& args, Run& run, Rende
                 run.wait = false;
                 run.media = page_host::Media_Print;
                 run.print = false;
+                run.archival = false;
+                run.contentLanguage.clear();
                 run.pages.clear();
                 run.referencePages.clear();
             }
@@ -937,7 +969,7 @@ int finish(PageHost& host, Run& run, Renderers& renderers) {
         }
         run.ok = end == page_host::RunEnd_Done;
         if (run.timings)
-            fprintf(stderr, "load: %.0f ms\n", prTimePerfMilliseconds(run.started, prTimePerfNow()));
+            fprintf(stderr, "load: %.0f ms\n", prClockElapsed(systemClock(), run.started));
         // A page's load fails once its failure arrives.
         for (const Request& request : run.requests) {
             run.ok = run.ok && PageHost::pageOk(request.page);
@@ -998,6 +1030,7 @@ int serve(PageHost& host, const Run& settings, Renderers& renderers) {
         host.setViewport(run.viewport);
         parse(host, args, run, renderers);
         int status = run.ok ? finish(host, run, renderers) : 1;
+        host.settleNetwork();
         trimTextures(renderers);
         std::string written;
         std::string failed;
@@ -1020,7 +1053,7 @@ int main(int argc, char** argv) {
             "[--viewport WxH] [--pixel-ratio <target pixels per px>] [--renderer <name>] [--page-size WxH] "
             "[--page-margin <px>] [--timeout <ms>] [--restyle-threads <n>] [--shaper <name>] [--hinting none|light|full] "
             "[--media <name>] [--serve] [--timings] [--draw-stats] [--render-again] [--repaint] <script | [--print] [--wait] [--screenshot <png>] [--draw-list <txt>] [[--pages <ranges>] "
-            "--reference <page>]... [--write <stem>] [--pdf <pdf>] [--svg <svg>] [--pages <ranges>] "
+            "--reference <page>]... [--write <stem>] [--archival] [--pdf <pdf>] [--svg <svg>] [--pages <ranges>] [--content-language <tags>] "
             "--html <url | page.html | capture.json>>...\n");
         return 2;
     }
@@ -1064,16 +1097,6 @@ int main(int argc, char** argv) {
         prTextShaperDestroy);
     std::unique_ptr<PrMediaCodec, decltype(&prMediaCodecDestroy)> mediaCodec(prMediaCodecCreate(media),
         prMediaCodecDestroy);
-    PrAudioOutput* audioOutput = nullptr;
-    PrAudioFormat audioFormat{kAudioSampleRate, kAudioChannels};
-    bool pacedAudio = virtualTime && audio == PrAudioOutputBackend_Memory;
-    if (pacedAudio)
-        audioOutput = prAudioMemoryCreate(audioFormat, PrAudioMemoryPace_Host);
-    else if (audio != PrAudioOutputBackend_Count)
-        audioOutput = prAudioOutputCreate(audio, audioFormat);
-    std::unique_ptr<PrAudioOutput, decltype(&prAudioOutputDestroy)> audioOutputOwner(audioOutput, prAudioOutputDestroy);
-    PrAudioMixer* mixer = audioOutput != nullptr ? prAudioMixerCreate(audioOutput) : nullptr;
-    std::unique_ptr<PrAudioMixer, decltype(&prAudioMixerDestroy)> mixerOwner(mixer, prAudioMixerDestroy);
     // The pages' canvases are textures on the device that the cpu renderer draws on, which outlives the pages.
     PrGpuDevice* memory = nullptr;
     gpuDeviceCreate(PrGpuBackend_Memory, nullptr, &memory);
@@ -1100,16 +1123,30 @@ int main(int argc, char** argv) {
     cpuOptions.glyphDecoder = renderers.cpuGlyphs;
     renderers.cpu = prDrawCpuCreate(memory, &cpuOptions);
     renderers.cpuTextures = textures;
-    PageHost host(shaper.get(), mediaCodec.get(), mixer);
+    PageHost host(shaper.get(), mediaCodec.get());
     host.setRenderer(renderers.cpu);
+    // A memory output in a run on the virtual clock renders in step with it, on the pages' clock, which the host keeps.
+    // The output and the mixer go before the host, and its pages, which play on them, before they do (host.reset).
+    PrAudioOutput* audioOutput = nullptr;
+    PrAudioFormat audioFormat{kAudioSampleRate, kAudioChannels};
+    bool pacedAudio = virtualTime && audio == PrAudioOutputBackend_Memory;
+    if (pacedAudio)
+        audioOutput = prAudioMemoryCreate(audioFormat, PrAudioMemoryPace_Host, host.clock());
+    else if (audio != PrAudioOutputBackend_Count)
+        audioOutput = prAudioOutputCreate(audio, audioFormat, systemClock());
+    std::unique_ptr<PrAudioOutput, decltype(&prAudioOutputDestroy)> audioOutputOwner(audioOutput, prAudioOutputDestroy);
+    PrAudioMixer* mixer = audioOutput != nullptr ? prAudioMixerCreate(audioOutput) : nullptr;
+    std::unique_ptr<PrAudioMixer, decltype(&prAudioMixerDestroy)> mixerOwner(mixer, prAudioMixerDestroy);
+    host.setMixer(mixer);
     if (pacedAudio)
         host.paceAudio(audioOutput);
     // The hinter lives as long as the process, because the fonts that name it are kept.
     host.setHinting(hinting, hinting != PrFontHinting_None ? prFontHinterCreate(PrFontHinterBackend_Default) : nullptr);
     Run run;
-    run.started = prTimePerfNow();
+    run.started = prClockNow(systemClock());
     parse(host, args, run, renderers);
     int status = !run.ok ? 1 : run.serve ? serve(host, run, renderers) : finish(host, run, renderers);
+    host.settleNetwork();
     if (!audioPath.empty() && audio == PrAudioOutputBackend_Memory && audioOutput != nullptr) {
         // The output stops here because the pages that play on it live until the host goes.
         prAudioOutputStop(audioOutput);
@@ -1118,5 +1155,6 @@ int main(int argc, char** argv) {
             status = status != 0 ? status : 1;
         }
     }
+    host.reset();
     return status;
 }

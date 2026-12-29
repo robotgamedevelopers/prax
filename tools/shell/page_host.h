@@ -78,10 +78,9 @@ typedef uint8_t Media;
 // A host of pages, as this header describes.
 class PageHost {
 public:
-    // Creates a host whose pages' text is shaped by `shaper`, whose media resources `media` reads, or none plays if it
-    // is null, and whose media elements' audio `mixer` plays, or they play without sound if it is null. Each must
-    // outlive the host.
-    PageHost(PrTextShaper* shaper, PrMediaCodec* PR_NULLABLE media, PrAudioMixer* PR_NULLABLE mixer);
+    // Creates a host whose pages' text is shaped by `shaper`, and whose media resources `media` reads, or none plays if
+    // it is null. Each must outlive the host.
+    PageHost(PrTextShaper* shaper, PrMediaCodec* PR_NULLABLE media);
     ~PageHost();
     PageHost(const PageHost&) = delete;
     PageHost& operator=(const PageHost&) = delete;
@@ -159,12 +158,28 @@ public:
     // (setServerControl).
     void useVirtualTime();
 
+    // Returns the pages' clock, which the host's agent, fetchers and compositors read too: the virtual clock
+    // (useVirtualTime), which is a clock of its own in each run, or else the system's. An audio output that the host
+    // paces (paceAudio) runs on it.
+    const PrClock* clock() const;
+
+    // Plays the audio of the pages' media elements on `mixer`, which must outlive the host, or without sound if it is
+    // null. Call it before any page loads.
+    void setMixer(PrAudioMixer* PR_NULLABLE mixer);
+
     // Asks the control of a server on the loopback, at `port`, what the requests of the pages' connections to it do, so
     // that the virtual clock (useVirtualTime) moves while each request that the pages wait for sleeps on purpose, by as
     // long as the sleep asks, and wakes a sleep once the clock reaches its end. What the pages do then depends on the
-    // server's sleeps and not on how long the server takes (tools/suite/wpt/wpt_serve.py, Control). Returns false if
-    // the platform cannot find the pages' connections.
+    // server's sleeps and not on how long the server takes (tools/suite/wpt/wpt_serve.py, Control). On a virtual clock,
+    // the network tells the control where its clock stands as it moves. Returns false if the platform cannot find the
+    // pages' connections.
     bool setServerControl(uint16_t port);
+
+    // Says to the server's control (setServerControl) where the clock of the network stands, which on a virtual clock
+    // is the virtual time that the runs have moved through, and returns once the control has judged the server's
+    // connections by it: whether the network left one idle for longer than it keeps one (wpt_serve.py, Control). A run
+    // calls it before it answers, so that what the control finds is found with the run that it follows.
+    void settleNetwork();
 
     // Renders `output`, a memory output that its host paces (PrAudioMemoryPace_Host), in step with the virtual clock:
     // each time the clock moves, the output renders the frames up to it, on the host's thread. So what the pages play
@@ -177,14 +192,6 @@ public:
     // Runs every animation frame that an animation wants (PrHtmlAnimationFrames_All), on a virtual clock too, for a
     // host that shows the pages' animations. The pages loaded afterward run this way.
     void runAllAnimationFrames();
-
-    // Returns the time of the pages' clock, in milliseconds.
-    double time() const;
-
-    // Runs the pages on the virtual clock until `until`, in milliseconds: every job, task, timer and animation frame
-    // that is due by then runs, each at its own time, and the clock then stands at `until`. A time before the clock's
-    // runs only what is due now. Does nothing on the system's clock.
-    void advance(double until);
 
     // Checks each page's presentation after every rendering update, and once more when verify() is called, against a
     // full recomputation (prCssPresentationVerify). Writes each page's first failure to stderr as "<page>: presentation
@@ -241,9 +248,12 @@ public:
     void collectAlways();
 
     // Starts loading the page at `location`, an absolute URL or a path, which loads at its file: URL. The page loads as
-    // the host runs its tasks (run, advance). Returns null, saying why on stderr, if a path names no file. A page that
-    // fails to load is returned, and pageOk reports the failure once it arrives.
-    Page* PR_NULLABLE load(const std::string& location, Capture capture = Capture_None);
+    // the host runs its tasks (run, advance). A page from a path is served with `contentLanguage` as its
+    // Content-Language, unless it is empty, as a site's configuration gives the language of what it serves. Returns
+    // null, saying why on stderr, if a path names no file, or if a page at a URL is given a Content-Language. A page
+    // that fails to load is returned, and pageOk reports the failure once it arrives.
+    Page* PR_NULLABLE load(const std::string& location, Capture capture = Capture_None,
+        const std::string& contentLanguage = {});
 
     // Returns true if the page has loaded and run without an error so far.
     static bool pageOk(const Page* page);
@@ -264,19 +274,15 @@ public:
 
     // Starts the deadline of the run, `timeout` milliseconds from now, or ends it if `timeout` is negative. Past the
     // deadline the pages stop: once that many milliseconds of the system's time have passed, interrupting a script that
-    // is running then, even as the pages load, or once they would wait on a virtual clock (useVirtualTime) past a
-    // multiple of that many milliseconds from where it stands now, as pages that wait on timers without end do. A run
-    // that ends there ends RunEnd_TimedOut. The deadline ends with the run (reset).
+    // is running then, even as the pages load, or once they would wait on a virtual clock (useVirtualTime) past that
+    // many milliseconds from where it stands now and a margin, as pages that wait on timers without end do. A run that
+    // ends there ends RunEnd_TimedOut. The deadline ends with the run (reset).
     void setTimeout(double timeout);
 
     // Sends the page a host's input through the view that presents it, at once, and runs the jobs that it queues. The
     // page's layout is brought up to date first, as a browser does before it hit tests an event. A position is in the
     // page's viewport, in CSS pixels.
     void input(Page* page, const PrAppEvent& event);
-
-    // Returns what the view that presents the page reports to the window, in the page's px, at `time` of the window's
-    // clock, which its caret blinks by.
-    PrAppOutput output(Page* page, double time);
 
     // Readies the view that presents the page for a person to edit in: it shows its caret, which a host that compares
     // renders keeps out of them, and it uses the clipboard of `window`.
@@ -324,6 +330,8 @@ public:
         uint32_t pages;
         size_t bytes;
         double layout;          // style and layout, into pages for print, with the fetches that they start
+
+        // The view's phases, by its profiling's scopes (pr/perf.h), which a build that does not profile lacks.
         double paint;           // the paint of every page
         double semantics;       // the document's semantic tree
         double write;           // the writer
@@ -334,12 +342,16 @@ public:
     // box is `pageBox`, as a printer's paper and margins give it, until the document's @page rules change it. The
     // screen is laid out in a viewport of `viewport` CSS pixels. Either renders on the default display for the host's
     // user preferences. The document is tagged with the document's structure (pr/html_semantics.h) if its format tags
-    // content, its streams are compressed, and the writer shares the host's workers. A format without pages writes a
-    // file for each page, named as documentFiles names them (tools/shell/document_files.h), and removes the files of an
-    // earlier write that this one does not replace. Returns false, saying why on stderr, if the page has no rendering
-    // or a file cannot be written. With `timings`, the call reports what it made and how long each phase took.
+    // content, its streams are compressed, and the writer shares the host's workers. The host's renderer, if it has
+    // one, renders in memory (prDrawRendererRendersInMemory), since the writer rasterizes with it and reads the page's
+    // textures on its device. A format without pages writes a file for each page, named as documentFiles names them
+    // (tools/shell/document_files.h), and removes the files of an earlier write that this one does not replace. Returns
+    // false, saying why on stderr, if the page has no rendering or a file cannot be written. With `timings`, the call
+    // reports what it made and how long each phase took. An archival document is its format's archival standard
+    // (PrDrawWriterOptions::archival).
     bool writeDocument(Page* page, Media media, const PrLayoutPageBox& pageBox, PrVec2 viewport,
-        PrDrawWriterBackend backend, const std::filesystem::path& path, DocumentTimings* PR_NULLABLE timings = nullptr);
+        PrDrawWriterBackend backend, bool archival, const std::filesystem::path& path,
+        DocumentTimings* PR_NULLABLE timings = nullptr);
 
     // The threads that share the work of the host's pages with the thread that runs them, or null for none. Work that
     // the host runs between the pages' tasks, such as writing a document, may share them too.

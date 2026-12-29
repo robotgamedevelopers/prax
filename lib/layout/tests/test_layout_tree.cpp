@@ -7,19 +7,20 @@
 #include "pr/layout_scene.h"
 #include "pr/layout_style.h"
 #include "pr/layout_tree.h"
-#include "pr/layout_worker.h"
 #include "pr/mem.h"
 #include "pr/memory.h"
 #include "pr/path_data.h"
 #include "pr/string_ops.h"
-#include "pr/text_harfbuzz.h"
+#include "pr/text_builtin.h"
 #include "pr/texture.h"
 #include "pr/thread.h"
 
 #include "layout/src/layout_paint.h"
 #include "layout/src/layout_tree.h"
 #include "layout/tests/layout_fixture.h"
+#include "tools/harness/harness_clock.h"
 #include "tools/harness/harness_textures.h"
+#include "tools/harness/test_files.h"
 
 #include "tools/harness/test.h"
 
@@ -87,14 +88,11 @@ uint32_t projectedGroups(PrLayoutTree* tree) {
 // A clock that the test steps, and the frames that a compositor presented to it, rendered.
 struct Host {
     double now = 0;
+    VariableClock clock{&now};
     uint32_t presented = 0;
     uint32_t wanted = 0;            // the times the compositor came to want a frame
     Array<uint8_t> pixels;
 };
-
-double hostNow(void* PR_NULLABLE context) {
-    return static_cast<Host*>(context)->now;
-}
 
 void hostWantFrame(void* PR_NULLABLE context) {
     ++static_cast<Host*>(context)->wanted;
@@ -116,21 +114,34 @@ void hostPresent(void* PR_NULLABLE context, PrDrawList* list, PrColor16) {
     prDrawRendererDestroy(renderer);
 }
 
-// Commits the tree's scene for `embed`, with `tracks` and the tree's offsets, which include the compositor's offsets up
-// to `applied`.
+// Adds a compositor's scroll to the offset of the tree that `context` is (PrLayoutScrollFn).
+void addScroll(void* PR_NULLABLE context, const PrLayoutScroll* scroll) {
+    PrLayoutTree* tree = static_cast<PrLayoutTree*>(context);
+    prLayoutNodeSetScroll(tree, scroll->node, prLayoutNodeScroll(tree, scroll->node) + scroll->delta);
+}
+
+// Commits the tree's scene for `embed`, with `tracks` on a timeline from `origin` and the tree's offsets, which include
+// the compositor's scrolls up to `applied`.
 void commitTree(PrLayoutCompositor* compositor, const PrLayoutTree* tree, const PrLayoutScene* scene, uint64_t embed,
-        uint32_t applied, const PrLayoutTrack* PR_NULLABLE tracks = nullptr, uint32_t trackCount = 0) {
+        uint32_t applied, const PrLayoutTrack* PR_NULLABLE tracks = nullptr, uint32_t trackCount = 0, PrClockTime origin = {}) {
     Array<PrLayoutSceneScroll> scrolls = treeScrolls(tree, scene);
-    PrLayoutCommit commit{
+    PrLayoutCommitScene committed{
         .embed = embed,
         .scene = scene,
         .transform = prAffine2Identity(),
         .tracks = tracks,
         .trackCount = trackCount,
+        .timelineOrigin = origin,
         .scrolls = scrolls.data(),
         .scrollCount = scrolls.count(),
-        .scrollsApplied = applied,
     };
+    PrLayoutCommit commit{.scenes = &committed, .sceneCount = 1, .scrollsApplied = applied};
+    prLayoutCompositorCommit(compositor, &commit);
+}
+
+// Commits that the client no longer shows the content of `embed`.
+void removeContent(PrLayoutCompositor* compositor, uint64_t embed) {
+    PrLayoutCommit commit{.removed = &embed, .removedCount = 1};
     prLayoutCompositorCommit(compositor, &commit);
 }
 
@@ -363,9 +374,10 @@ struct CountedPainter {
             ++c->calls;
             PrColor color = c->revision % 2 == 0 ? PrColor{0, 1, 0, 1} : PrColor{0, 0, 1, 1};
             prDrawListRect(list, PrRect{0, 0, extent.x, extent.y}, {.color = color});
-            PrTextureRegion region{};
+            const PrTexture* texture = nullptr;
             if (c->image != nullptr)
-                prDrawListRealize(list, c->cache, c->image, prTextureCacheAskEncoded(0), &region);
+                prDrawListRealize(list, c->cache, c->image, prTextureCacheAskEncoded(0), &texture);
+            prTextureRelease(texture);
         };
         if (shares) {
             p.retain = [](void* PR_NULLABLE context) { ++static_cast<CountedPainter*>(context)->references; };
@@ -529,6 +541,16 @@ void checkTextClipped(PrByteView clipped, PrByteView plain, uint32_t width, uint
     CHECK((blue > 0) == (split < height));
 }
 
+// Returns a box out of flow at `left`, `top`, `size` pixels square, positioned as `position`.
+PrLayoutBoxStyle placedSquare(PrLayoutPosition position, float left, float top, float size) {
+    PrLayoutBoxStyle box = block(size);
+    box.width = prLayoutLengthPx(size);
+    box.position = position;
+    box.inset[PrRectSide_Left] = prLayoutLengthPx(left);
+    box.inset[PrRectSide_Top] = prLayoutLengthPx(top);
+    return box;
+}
+
 } // namespace
 
 } // namespace pr_impl
@@ -551,6 +573,21 @@ TEST_CASE("a node erased is named by nothing, even once another takes its place"
     CHECK_FALSE(prLayoutNodeIsValid(f.tree, kPrLayoutNodeNone));
     f.layout(px(100, 100));
     CHECK(prLayoutNodeBoxes(f.tree, erased, PrLayoutCoordinates_Layout, nullptr, 0) == 0);
+}
+
+TEST_CASE("nodes compare in preorder, an ancestor first, and nodes of separate trees compare equal") {
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    PrLayoutNode first = f.element(root, block());
+    PrLayoutNode inner = f.text(first, "inner");
+    PrLayoutNode second = f.text(root, "second");
+    PrLayoutNode other = f.element(kPrLayoutNodeNone, block());
+    CHECK(prLayoutNodeCompareOrder(f.tree, inner, second) < 0);
+    CHECK(prLayoutNodeCompareOrder(f.tree, second, inner) > 0);
+    CHECK(prLayoutNodeCompareOrder(f.tree, first, inner) < 0);
+    CHECK(prLayoutNodeCompareOrder(f.tree, inner, root) > 0);
+    CHECK(prLayoutNodeCompareOrder(f.tree, second, second) == 0);
+    CHECK(prLayoutNodeCompareOrder(f.tree, other, second) == 0);
 }
 
 TEST_CASE("a node is found by its key, until the key moves or the node is erased") {
@@ -593,8 +630,8 @@ TEST_CASE("a tree with no font and no shaper lays out boxes, and atomic inlines 
     PrLayoutNode atomic = prLayoutNodeCreateElement(tree, line, styled(PrLayoutDisplay_InlineBlock, 30, 20));
     PrLayoutNode image = prLayoutNodeCreateReplaced(tree, line, styled(PrLayoutDisplay_Inline, -1, -1));
     prLayoutNodeSetNaturalSize(tree, image, PrLayoutNaturalSize{prLayoutUnitFromPx(40), prLayoutUnitFromPx(15), 0});
-    PrLayoutRoot viewport{root, px(200, 100)};
-    prLayoutTreeLayout(tree, &viewport, 1);
+    PrLayoutViewport viewport{.root = root, .extent = px(200, 100)};
+    prLayoutTreeLayout(tree, &viewport, nullptr, 0);
     auto bounds = [&](PrLayoutNode node) { return prLayoutNodeBounds(tree, node, PrLayoutCoordinates_Layout); };
     // The line is as tall as its tallest atomic inline, on a baseline with no strut, at their bottom margin edges.
     CHECK(prLayoutUnitToPx(bounds(line).top) == 10.0f);
@@ -619,8 +656,8 @@ TEST_CASE("a scene's canvas is the root's background over the tree's canvas colo
     style.groups[PrLayoutGroup_Decoration] = prLayoutDecorationStyleIntern(tree, &decoration);
     PrLayoutNode root = prLayoutNodeCreateElement(tree, kPrLayoutNodeNone, prLayoutStyleIntern(tree, &style));
     prLayoutTreeSetCanvasColor(tree, prColor16FromColor(PrColor{0, 0, 1, 1}));
-    PrLayoutRoot viewport{root, px(20, 20)};
-    prLayoutTreeLayout(tree, &viewport, 1);
+    PrLayoutViewport viewport{.root = root, .extent = px(20, 20)};
+    prLayoutTreeLayout(tree, &viewport, nullptr, 0);
     const PrLayoutScene* scene = prLayoutTreeScene(tree);
     // Half red over opaque blue, blended on encoded values.
     PrColor canvas = prColorFromColor16(prLayoutSceneCanvasColor(scene));
@@ -861,7 +898,7 @@ TEST_CASE("a box that only clips scrolls by no offset, the tree's or a player's,
     f.layout(px(20, 40));
 
     // Scrolled while it is a scroll container, its content moves.
-    prLayoutNodeSetScroll(f.tree, box, px(0, 20));
+    prLayoutNodeSetScroll(f.tree, box, scrollPx(0, 20));
     CHECK(pixel(render(f.tree, 20, 40), 20, 10, 10) == "255 0 0 255");
     CHECK(f.hit(PrVec2{10, 10}) == below);
 
@@ -880,7 +917,7 @@ TEST_CASE("a box that only clips scrolls by no offset, the tree's or a player's,
     CHECK(verified(f.tree));
 
     // A new offset moves nothing either, and the scene names no scroll container for it.
-    prLayoutNodeSetScroll(f.tree, box, px(0, 20));
+    prLayoutNodeSetScroll(f.tree, box, scrollPx(0, 20));
     CHECK(pixel(render(f.tree, 20, 40), 20, 10, 10) == "0 255 0 255");
     PrLayoutScrollInfo info{};
     REQUIRE(prLayoutNodeScrollInfo(f.tree, box, &info));
@@ -889,7 +926,7 @@ TEST_CASE("a box that only clips scrolls by no offset, the tree's or a player's,
     CHECK(!prLayoutSceneHasScroll(scene, box));
 
     // A player's offset for it moves nothing.
-    PrLayoutSceneScroll offset{box, px(0, 20)};
+    PrLayoutSceneScroll offset{box, scrollPx(0, 20)};
     PrDrawList* list = prDrawListCreate();
     PrLayoutScenePlayOptions options = prLayoutScenePlayOptionsDefault();
     options.scrolls = &offset;
@@ -944,8 +981,8 @@ TEST_CASE("text in a tree with no fonts is set in no face, and takes no room") {
     record.groups[PrLayoutGroup_Box] = prLayoutBoxStyleIntern(tree, &box);
     PrLayoutNode root = prLayoutNodeCreateElement(tree, kPrLayoutNodeNone, prLayoutStyleIntern(tree, &record));
     PrLayoutNode text = prLayoutNodeCreateText(tree, root, "no face sets this");
-    PrLayoutRoot viewport{root, px(200, 100)};
-    prLayoutTreeLayout(tree, &viewport, 1);
+    PrLayoutViewport viewport{.root = root, .extent = px(200, 100)};
+    prLayoutTreeLayout(tree, &viewport, nullptr, 0);
     CHECK(verified(tree));
     PrLayoutRect bounds = prLayoutNodeBounds(tree, text, PrLayoutCoordinates_Layout);
     CHECK(bounds.right.raw - bounds.left.raw == 0);
@@ -975,7 +1012,7 @@ TEST_CASE("a box shows where the boxes that clip it and the viewport leave it, a
     CHECK(shown(rows[1]).bottom == 40.0f);
     CHECK(shown(rows[3]).bottom == 0.0f);
     CHECK(shown(below).bottom == 0.0f);
-    prLayoutNodeSetScroll(f.tree, view, PrLayoutVec{prLayoutUnitFromPx(0), prLayoutUnitFromPx(80)});
+    prLayoutNodeSetScroll(f.tree, view, scrollPx(0, 80));
     f.layout(px(60, 60));
     CHECK(shown(rows[0]).bottom == 0.0f);
     CHECK(shown(rows[3]).top == 10.0f);
@@ -1918,8 +1955,8 @@ TEST_CASE("a scroll container's background that text clips stays with the box, a
 
     // Scrolled after a paint, so that the recording made before the scroll plays: the band stays at the box's top, over
     // the text that scrolled there.
-    PrLayoutVec offsets[] = {px(0, 20), px(0, 7)};
-    for (PrLayoutVec offset : offsets) {
+    PrLayoutScrollVec offsets[] = {scrollPx(0, 20), scrollPx(0, 7)};
+    for (PrLayoutScrollVec offset : offsets) {
         prLayoutNodeSetScroll(f.tree, box, offset);
         Array<uint8_t> clipped = render(f.tree, 100, 40);
         CHECK(verified(f.tree));
@@ -1947,7 +1984,7 @@ TEST_CASE("a scroll inside a box whose background text clips moves the text that
     f.layout(px(100, 100));
     renderPaint(f.tree, 100, 100);
 
-    prLayoutNodeSetScroll(f.tree, inner, px(0, 13));
+    prLayoutNodeSetScroll(f.tree, inner, scrollPx(0, 13));
     Array<uint8_t> clipped = render(f.tree, 100, 40);
     CHECK(verified(f.tree));
     prLayoutNodeSetStyle(f.tree, box, f.style(block()));
@@ -2144,12 +2181,14 @@ TEST_CASE("a painter whose drawing awaits a texture is painted again once the te
     content.painter.paint = [](void* PR_NULLABLE context, PrVec2 extent, PrDrawList* list) {
         Painter& p = *static_cast<Painter*>(context);
         ++p.calls;
-        PrTextureRegion region{};
-        PrTextureCacheState state = prDrawListRealize(list, p.cache, p.image, prTextureCacheAskEncoded(0), &region);
+        const PrTexture* texture = nullptr;
+        PrTextureCacheState state = prDrawListRealize(list, p.cache, p.image, prTextureCacheAskEncoded(0), &texture);
+        // The cache holds the texture until the list does.
+        prTextureRelease(texture);
         if (state != PrTextureCacheState_Ready && state != PrTextureCacheState_Partial)
             return;
         PrRect rect{0, 0, extent.x, extent.y};
-        PrDrawBrush brush = prDrawBrushImage(prDrawSourceRegion(&region, PrRect{0, 0, 4, 4}, 0), rect,
+        PrDrawBrush brush = prDrawBrushImage(prDrawSourceTexture(texture, PrRect{0, 0, 4, 4}, 0), rect,
             PrDrawSampling_Nearest);
         prDrawListRect(list, rect, {.brush = &brush});
     };
@@ -2260,12 +2299,13 @@ TEST_CASE("a paint holds the source of each image that it draws, and so keeps th
     CHECK(pixel(pixels, 8, 1, 1) == "255 0 0 255");
     CHECK(pixel(pixels, 8, 1, 5) == "0 0 255 255");
 
-    // Freeing the kept paint lets go of both images. Only the cache then holds the content's image.
+    // Freeing the kept paint lets go of both images' textures, which the cache forgets at its next trim. Only the cache
+    // then holds the content's image.
     uint32_t held = prTextureSourceReferences(backdrop);
     prDrawListRelease(kept);
+    prTextureCacheTrim(cache);
+    prTextureCacheTrim(cache);
     CHECK(prTextureSourceReferences(backdrop) < held);
-    prTextureCacheTrim(cache);
-    prTextureCacheTrim(cache);
     CHECK(prTextureCacheInfo(cache).textures == 1);
     prTextureSourceRelease(backdrop);
     prLayoutTreeSetTextures(f.tree, nullptr);
@@ -2458,7 +2498,7 @@ TEST_CASE("a background layer fixed to the viewport stays with it as its box scr
     CHECK(pixel(pixels, 20, 10, 10) == "255 0 0 255");
     CHECK(pixel(pixels, 20, 10, 30) == "0 0 255 255");
     // Scrolled, the box moves and the layer does not.
-    prLayoutNodeSetScroll(f.tree, box, px(0, 30));
+    prLayoutNodeSetScroll(f.tree, box, scrollPx(0, 30));
     pixels = render(f.tree, 20, 40);
     CHECK(pixel(pixels, 20, 10, 10) == "255 0 0 255");
     CHECK(pixel(pixels, 20, 10, 30) == "0 0 255 255");
@@ -2488,7 +2528,7 @@ TEST_CASE("a background layer fixed to the viewport scrolls with its box under a
     backgroundBox(f, box, 20, 100, &layer, 1);
     f.layout(px(20, 40));
     // Placed as a scrolling layer is, in its box 100 tall, whose top half is red.
-    prLayoutNodeSetScroll(f.tree, box, px(0, 40));
+    prLayoutNodeSetScroll(f.tree, box, scrollPx(0, 40));
     Array<uint8_t> pixels = render(f.tree, 20, 40);
     CHECK(pixel(pixels, 20, 10, 5) == "255 0 0 255");
     CHECK(pixel(pixels, 20, 10, 15) == "0 0 255 255");
@@ -3075,6 +3115,33 @@ TEST_CASE("text decoration lines cross the text of a box and its inline content,
     CHECK(verified(f.tree));
 }
 
+TEST_CASE("size containment gives a painter that measures its contained block size, and it still fills its line") {
+    // Under contain: size, the box fills its 100px containing block as under inline-size containment, and takes 30px,
+    // its contained height, in place of the 20px that its content would measure.
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    PrLayoutContent content{};
+    content.kind = PrLayoutContentKind_Painter;
+    content.painter.paint = [](void* PR_NULLABLE, PrVec2, PrDrawList*) {};
+    content.painter.measure = [](void* PR_NULLABLE, float inlineSize) { return 2000 / inlineSize; };
+    PrLayoutNode nodes[2];
+    for (int i = 0; i < 2; ++i) {
+        PrLayoutBoxStyle box = block();
+        box.display = PrLayoutDisplay_Block;
+        box.containInline = 1;
+        box.containBlock = i == 1;
+        box.containIntrinsicHeight = prLayoutLengthPx(30);
+        nodes[i] = replaced(f, root, box, prLayoutNaturalSizeNone());
+        prLayoutNodeSetContent(f.tree, nodes[i], &content);
+    }
+    f.layout(px(100, 200));
+    CHECK(verified(f.tree));
+    CHECK(prRectWidth(f.bounds(nodes[0])) == 100);
+    CHECK(prRectHeight(f.bounds(nodes[0])) == 20);
+    CHECK(prRectWidth(f.bounds(nodes[1])) == 100);
+    CHECK(prRectHeight(f.bounds(nodes[1])) == 30);
+}
+
 TEST_CASE("a painter that measures fills the inline size and takes the block size that it measures there") {
     Fixture f;
     PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
@@ -3143,8 +3210,9 @@ TEST_CASE("a root other than the viewport's is laid out in a containing block of
     corner.inset[PrRectSide_Right] = prLayoutLengthPx(0);
     corner.inset[PrRectSide_Bottom] = prLayoutLengthPx(0);
     PrLayoutNode placed = f.element(other, corner);
-    PrLayoutRoot roots[2] = {{root, px(100, 100)}, {other, px(60, 40)}};
-    prLayoutTreeLayout(f.tree, roots, 2);
+    PrLayoutViewport viewport{.root = root, .extent = px(100, 100)};
+    PrLayoutRoot others[1] = {{.node = other, .extent = px(60, 40)}};
+    prLayoutTreeLayout(f.tree, &viewport, others, 1);
     auto bounds = [&](PrLayoutNode node) {
         return prLayoutRectToPx(prLayoutNodeBounds(f.tree, node, PrLayoutCoordinates_Layout));
     };
@@ -3159,15 +3227,268 @@ TEST_CASE("a root other than the viewport's is laid out in a containing block of
     CHECK(f.hit(PrVec2{50, 35}) == kPrLayoutNodeNone);
 
     // A change in the other root lays out that root again, and a new extent lays it out at that extent.
-    roots[1].extent = px(80, 40);
-    prLayoutTreeLayout(f.tree, roots, 2);
+    others[0].extent = px(80, 40);
+    prLayoutTreeLayout(f.tree, &viewport, others, 1);
     CHECK(bounds(child).right == 80.0f);
     CHECK(bounds(placed).left == 60.0f);
     CHECK(verified(f.tree));
 
     // A root that a layout is not given is laid out no more.
-    prLayoutTreeLayout(f.tree, roots, 1);
+    prLayoutTreeLayout(f.tree, &viewport, nullptr, 0);
     CHECK(bounds(child).right == 0.0f);
+    CHECK(verified(f.tree));
+}
+
+TEST_CASE("the top layer shows over the viewport's root in its order, and none of the root's effects applies to it") {
+    Fixture f;
+    // The root fades and moves what it holds, which the boxes of its list do not escape.
+    PrLayoutEffectStyle effects = prLayoutEffectStyleDefault();
+    effects.opacity = 0.5f;
+    effects.transform = prLayoutTransformFromAffine2(prAffine2Translate(PrVec2{0, 20}));
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block(), nullptr, &effects);
+    PrLayoutDecorationStyle red = background(PrColor{1, 0, 0, 1});
+    PrLayoutDecorationStyle green = background(PrColor{0, 1, 0, 1});
+    PrLayoutDecorationStyle blue = background(PrColor{0, 0, 1, 1});
+    PrLayoutNode content = f.element(root, block(10), &red);
+    PrLayoutBoxStyle topmost = placedSquare(PrLayoutPosition_Absolute, 0, 0, 20);
+    topmost.zIndexed = 1;
+    PrLayoutEffectStyle raised = prLayoutEffectStyleDefault();
+    raised.zIndex = INT32_MAX;
+    f.element(root, topmost, &red, &raised);
+    PrLayoutNode a = f.element(kPrLayoutNodeNone, placedSquare(PrLayoutPosition_Absolute, 0, 0, 10), &green);
+    PrLayoutNode b = f.element(kPrLayoutNodeNone, placedSquare(PrLayoutPosition_Fixed, 5, 0, 10), &blue);
+    f.root = root;
+    PrLayoutNode top[2] = {a, b};
+    PrLayoutViewport viewport{.root = root, .extent = px(20, 40), .topLayer = top, .topLayerCount = 2};
+    prLayoutTreeLayout(f.tree, &viewport, nullptr, 0);
+    CHECK(verified(f.tree));
+    // Each is laid out as a box out of flow in the initial containing block, and shows where it is laid out.
+    checkRect(f.bounds(a), 0, 0, 10, 10);
+    checkRect(f.bounds(b), 5, 0, 15, 10);
+    checkRect(f.bounds(content), 0, 20, 20, 30);
+    CHECK(prLayoutTreeRoot(f.tree) == root);
+    Array<uint8_t> pixels = render(f.tree, 20, 40);
+    CHECK(pixel(pixels, 20, 2, 2) == "0 255 0 255");
+    CHECK(pixel(pixels, 20, 7, 2) == "0 0 255 255");
+    CHECK(pixel(pixels, 20, 17, 2) == "0 0 0 0");
+    // The root's own content is faded and moved, under the top layer, whatever its z-index.
+    CHECK(pixel(pixels, 20, 17, 25) == pixel(pixels, 20, 17, 35));
+    CHECK(pixel(pixels, 20, 17, 25) != "255 0 0 255");
+    // Hit testing finds the last box of the top layer first, then the one before it. The moved root is not there.
+    PrLayoutNode found[4]{};
+    REQUIRE(prLayoutTreeHitTest(f.tree, px(7, 2), found, 4) == 2);
+    CHECK(found[0] == b);
+    CHECK(found[1] == a);
+    CHECK(f.hit(PrVec2{2, 2}) == a);
+    CHECK(f.hit(PrVec2{17, 25}) != a);
+    const PrLayoutScene* scene = prLayoutTreeScene(f.tree);
+    CHECK(prLayoutSceneHasLayer(scene, a));
+    CHECK(prLayoutSceneHasLayer(scene, b));
+    prLayoutSceneRelease(scene);
+
+    // Its order is the order of the list, which a layout that changes nothing else shows.
+    top[0] = b;
+    top[1] = a;
+    prLayoutTreeLayout(f.tree, &viewport, nullptr, 0);
+    CHECK(verified(f.tree));
+    CHECK(pixel(render(f.tree, 20, 40), 20, 7, 2) == "0 255 0 255");
+    CHECK(f.hit(PrVec2{7, 2}) == a);
+
+    // A box that a layout's top layer does not hold shows no more, and a box that becomes an embedded root shows only
+    // where it is drawn.
+    viewport.topLayerCount = 1;
+    prLayoutTreeLayout(f.tree, &viewport, nullptr, 0);
+    CHECK(verified(f.tree));
+    CHECK(pixel(render(f.tree, 20, 40), 20, 2, 2) == "0 0 0 0");
+    CHECK(f.hit(PrVec2{2, 2}) != a);
+    viewport.topLayerCount = 0;
+    PrLayoutRoot embedded{.node = b, .extent = px(20, 40)};
+    prLayoutTreeLayout(f.tree, &viewport, &embedded, 1);
+    CHECK(verified(f.tree));
+    CHECK(pixel(render(f.tree, 20, 40), 20, 7, 2) == "0 0 0 0");
+    CHECK(f.hit(PrVec2{7, 2}) != b);
+}
+
+TEST_CASE("a fixed box of the top layer stays in the viewport as it scrolls, and another scrolls with its content") {
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    PrLayoutNode tall = f.element(root, block(100));
+    PrLayoutDecorationStyle green = background(PrColor{0, 1, 0, 1});
+    PrLayoutDecorationStyle blue = background(PrColor{0, 0, 1, 1});
+    PrLayoutNode a = f.element(kPrLayoutNodeNone, placedSquare(PrLayoutPosition_Absolute, 0, 0, 10), &green);
+    // A fixed box that the absolute box does not hold is fixed to the viewport too.
+    PrLayoutNode pinned = f.element(a, placedSquare(PrLayoutPosition_Fixed, 0, 30, 5), &blue);
+    PrLayoutNode fixed = f.element(kPrLayoutNodeNone, placedSquare(PrLayoutPosition_Fixed, 10, 0, 10), &blue);
+    f.root = root;
+    PrLayoutNode top[2] = {a, fixed};
+    PrLayoutViewport viewport{.root = root, .extent = px(20, 40), .topLayer = top, .topLayerCount = 2};
+    prLayoutTreeLayout(f.tree, &viewport, nullptr, 0);
+    render(f.tree, 20, 40);
+    prLayoutNodeSetScroll(f.tree, kPrLayoutNodeNone, scrollPx(0, 20));
+    Array<uint8_t> pixels = render(f.tree, 20, 40);
+    CHECK(prLayoutTreeStats(f.tree).layersRecorded == 0);
+    CHECK(verified(f.tree));
+    // The absolute box scrolled out of view; the fixed box of the top layer and the fixed box in the other stay.
+    CHECK(pixel(pixels, 20, 2, 2) == "0 0 0 0");
+    CHECK(pixel(pixels, 20, 12, 2) == "0 0 255 255");
+    CHECK(pixel(pixels, 20, 2, 32) == "0 0 255 255");
+    checkRect(f.bounds(a), 0, -20, 10, -10);
+    checkRect(f.bounds(fixed), 10, 0, 20, 10);
+    checkRect(f.bounds(pinned), 0, 30, 5, 35);
+    checkRect(prLayoutRectToPx(prLayoutNodeBounds(f.tree, a, PrLayoutCoordinates_Layout)), 0, 0, 10, 10);
+    CHECK(prLayoutNodeFixedToViewport(f.tree, fixed));
+    CHECK(prLayoutNodeFixedToViewport(f.tree, pinned));
+    CHECK_FALSE(prLayoutNodeFixedToViewport(f.tree, a));
+    CHECK(f.hit(PrVec2{12, 2}) == fixed);
+    CHECK(f.hit(PrVec2{2, 2}) == tall);
+    CHECK(f.hit(PrVec2{2, 32}) == pinned);
+    prLayoutNodeSetScroll(f.tree, kPrLayoutNodeNone, scrollPx(0, 0));
+    CHECK(f.hit(PrVec2{2, 2}) == a);
+}
+
+TEST_CASE("the viewport scrolls through a box of the top layer that is not fixed, which may give it scrollbars") {
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    f.element(root, block(10));
+    PrLayoutNode a = f.element(kPrLayoutNodeNone, placedSquare(PrLayoutPosition_Absolute, 0, 50, 10));
+    PrLayoutNode fixed = f.element(kPrLayoutNodeNone, placedSquare(PrLayoutPosition_Fixed, 0, 90, 10));
+    f.root = root;
+    PrLayoutNode top[2] = {a, fixed};
+    PrLayoutViewport viewport{.root = root, .extent = px(20, 40), .topLayer = top, .topLayerCount = 2};
+    prLayoutTreeLayout(f.tree, &viewport, nullptr, 0);
+    CHECK(verified(f.tree));
+    PrLayoutScrollInfo info{};
+    REQUIRE(prLayoutNodeScrollInfo(f.tree, kPrLayoutNodeNone, &info));
+    // The absolute box reaches 60px down, and the fixed box past it adds nothing.
+    CHECK(float(prLayoutScrollRangeToPx(info.range).bottom) == 20.0f);
+    CHECK(info.scrollbars == PrLayoutScrollFlag_Y);
+    checkRect(f.bounds(a), 0, 50, 10, 60);
+    // Without the box, nothing overflows the viewport.
+    viewport.topLayer = &fixed;
+    viewport.topLayerCount = 1;
+    prLayoutTreeLayout(f.tree, &viewport, nullptr, 0);
+    CHECK(verified(f.tree));
+    REQUIRE(prLayoutNodeScrollInfo(f.tree, kPrLayoutNodeNone, &info));
+    CHECK(float(prLayoutScrollRangeToPx(info.range).bottom) == 0.0f);
+    CHECK(info.scrollbars == 0);
+}
+
+TEST_CASE("a box of the top layer's overflow is its own, and a compositor scrolls it as it scrolls any container") {
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    f.element(root, block(100));
+    PrLayoutBoxStyle dialog = placedSquare(PrLayoutPosition_Fixed, 0, 0, 10);
+    dialog.overflowY = PrLayoutOverflow_Scroll;
+    PrLayoutNode layered = f.element(kPrLayoutNodeNone, dialog);
+    PrLayoutDecorationStyle red = background(PrColor{1, 0, 0, 1});
+    PrLayoutDecorationStyle green = background(PrColor{0, 1, 0, 1});
+    f.element(layered, block(10), &red);
+    f.element(layered, block(10), &green);
+    f.root = root;
+    PrLayoutViewport viewport{.root = root, .extent = px(20, 20), .topLayer = &layered, .topLayerCount = 1};
+    prLayoutTreeLayout(f.tree, &viewport, nullptr, 0);
+    CHECK(verified(f.tree));
+    PrLayoutScrollInfo info{};
+    REQUIRE(prLayoutNodeScrollInfo(f.tree, layered, &info));
+    CHECK(info.scrollContainer);
+    CHECK(float(prLayoutScrollRangeToPx(info.range).bottom) == 10.0f);
+    // What overflows it is clipped.
+    CHECK(pixel(render(f.tree, 20, 20), 20, 5, 15) == "0 0 0 0");
+    CHECK(prLayoutNodeScrollContainer(f.tree, prLayoutNodeFirstChild(f.tree, layered)) == layered);
+
+    Host host;
+    PrLayoutCompositorDesc desc{
+        .context = &host,
+        .clock = &host.clock,
+        .present = hostPresent,
+        .target = hostTarget,
+        .wantFrame = hostWantFrame,
+    };
+    PrLayoutCompositor* compositor = prLayoutCompositorCreate(&desc);
+    const PrLayoutScene* scene = prLayoutTreeScene(f.tree);
+    CHECK(prLayoutSceneHasScroll(scene, layered));
+    CHECK(prLayoutSceneScrollerAt(scene, px(5, 5), nullptr, 0) == layered);
+    CHECK(prLayoutSceneScrollerAt(scene, px(15, 5), nullptr, 0) == kPrLayoutNodeNone);
+    commitTree(compositor, f.tree, scene, 0, 0);
+    prLayoutSceneRelease(scene);
+    prLayoutCompositorFrame(compositor);
+    CHECK(pixel(host.pixels, 20, 5, 5) == "255 0 0 255");
+    // The wheel over the box scrolls it, and past its range the viewport, beneath which it stays.
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 15), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock)));
+    prLayoutCompositorFrame(compositor);
+    CHECK(pixel(host.pixels, 20, 5, 5) == "0 255 0 255");
+    prLayoutCompositorTakeScrolls(compositor, &kPresented, 1, addScroll, f.tree);
+    CHECK(float(prLayoutScrollVecToPx(prLayoutNodeScroll(f.tree, layered)).y) == 10.0f);
+    CHECK(float(prLayoutScrollVecToPx(prLayoutNodeScroll(f.tree, kPrLayoutNodeNone)).y) == 5.0f);
+    checkRect(f.bounds(layered), 0, 0, 10, 10);
+    prLayoutCompositorDestroy(compositor);
+}
+
+TEST_CASE("a box of the top layer takes its static position at the start corner of the root's initial containing block") {
+    Fixture f;
+    PrLayoutBoxStyle rtl = block();
+    PrLayoutFontStyle font = prLayoutFontStyleDefault();
+    font.direction = PrTextDirection_Rtl;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, rtl, nullptr, nullptr, &font);
+    f.element(root, block(10));
+    // Its own direction does not move its static position, which the root's writing mode decides.
+    PrLayoutBoxStyle box = block(10);
+    box.width = prLayoutLengthPx(10);
+    box.position = PrLayoutPosition_Absolute;
+    PrLayoutNode placed = f.element(kPrLayoutNodeNone, box);
+    f.root = root;
+    PrLayoutViewport viewport{.root = root, .extent = px(30, 20), .topLayer = &placed, .topLayerCount = 1};
+    prLayoutTreeLayout(f.tree, &viewport, nullptr, 0);
+    CHECK(verified(f.tree));
+    checkRect(f.bounds(placed), 20, 0, 30, 10);
+    // Percentages are of the initial containing block.
+    box.width = prLayoutLengthPercent(50);
+    box.height = prLayoutLengthPercent(50);
+    prLayoutNodeSetStyle(f.tree, placed, f.style(box));
+    prLayoutTreeLayout(f.tree, &viewport, nullptr, 0);
+    CHECK(verified(f.tree));
+    checkRect(f.bounds(placed), 15, 0, 30, 10);
+}
+
+TEST_CASE("a box of the top layer that is inserted or erased leaves the top layer, and the next scene shows it so") {
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    PrLayoutDecorationStyle green = background(PrColor{0, 1, 0, 1});
+    PrLayoutBoxStyle square = placedSquare(PrLayoutPosition_Absolute, 10, 0, 10);
+    PrLayoutNode a = f.element(kPrLayoutNodeNone, square, &green);
+    PrLayoutNode b = f.element(kPrLayoutNodeNone, placedSquare(PrLayoutPosition_Absolute, 0, 0, 10), &green);
+    f.root = root;
+    PrLayoutNode top[2] = {a, b};
+    PrLayoutViewport viewport{.root = root, .extent = px(20, 20), .topLayer = top, .topLayerCount = 2};
+    prLayoutTreeLayout(f.tree, &viewport, nullptr, 0);
+    CHECK(verified(f.tree));
+    CHECK(f.hit(PrVec2{12, 2}) == a);
+    render(f.tree, 20, 20);
+
+    // Inserted in the root, it is a box of the root, held by the root's containing block.
+    PrLayoutBoxStyle inFlow = block(10);
+    inFlow.width = prLayoutLengthPx(10);
+    prLayoutNodeSetStyle(f.tree, a, f.style(inFlow, &green));
+    prLayoutTreeInsert(f.tree, root, a, kPrLayoutNodeNone);
+    viewport.topLayer = &b;
+    viewport.topLayerCount = 1;
+    prLayoutTreeLayout(f.tree, &viewport, nullptr, 0);
+    CHECK(verified(f.tree));
+    checkRect(f.bounds(a), 0, 0, 10, 10);
+    CHECK(prLayoutNodeParent(f.tree, a) == root);
+    CHECK(f.hit(PrVec2{2, 2}) == b);
+    CHECK(pixel(render(f.tree, 20, 20), 20, 12, 2) == "0 0 0 0");
+    // The paint recorded again because the top layer changed.
+    CHECK(verified(f.tree));
+
+    // Erased, it shows no more.
+    prLayoutTreeErase(f.tree, b);
+    viewport.topLayerCount = 0;
+    prLayoutTreeLayout(f.tree, &viewport, nullptr, 0);
+    CHECK(verified(f.tree));
+    CHECK(f.hit(PrVec2{2, 2}) == a);
+    CHECK(pixel(render(f.tree, 20, 20), 20, 2, 2) == "0 255 0 255");
     CHECK(verified(f.tree));
 }
 
@@ -3199,8 +3520,9 @@ TEST_CASE("a painter draws another root in a replaced box's content, and draws a
     };
     content.painter.context = &host;
     prLayoutNodeSetContent(f.tree, node, &content);
-    PrLayoutRoot roots[2] = {{root, px(40, 40)}, {hosted, px(20, 10)}};
-    prLayoutTreeLayout(f.tree, roots, 2);
+    PrLayoutViewport viewport{.root = root, .extent = px(40, 40)};
+    PrLayoutRoot others[1] = {{.node = hosted, .extent = px(20, 10)}};
+    prLayoutTreeLayout(f.tree, &viewport, others, 1);
     CHECK(prLayoutNodeDrawingRevision(f.tree, hosted) == 0);
     Array<uint8_t> pixels = render(f.tree, 40, 40);
     CHECK(host.calls == 1);
@@ -3216,7 +3538,7 @@ TEST_CASE("a painter draws another root in a replaced box's content, and draws a
     CHECK(host.calls == 1);
     CHECK(prLayoutNodeDrawingRevision(f.tree, hosted) == first);
     prLayoutNodeSetStyle(f.tree, fill, f.style(block(10), &red));
-    prLayoutTreeLayout(f.tree, roots, 2);
+    prLayoutTreeLayout(f.tree, &viewport, others, 1);
     pixels = render(f.tree, 40, 40);
     CHECK(host.calls == 2);
     CHECK(prLayoutNodeDrawingRevision(f.tree, hosted) != first);
@@ -3236,15 +3558,16 @@ TEST_CASE("every root that a frame creates is committed, and a root that it does
     CHECK(prLayoutTreeFrameRoots(f.tree, roots, 2) == 2);
     CHECK(roots[0] == first);
     CHECK(roots[1] == second);
-    PrLayoutRoot laid[2] = {{first, px(40, 40)}, {second, px(20, 10)}};
-    prLayoutTreeLayout(f.tree, laid, 2);
+    PrLayoutViewport viewport{.root = first, .extent = px(40, 40)};
+    PrLayoutRoot others[1] = {{.node = second, .extent = px(20, 10)}};
+    prLayoutTreeLayout(f.tree, &viewport, others, 1);
     CHECK(prLayoutTreeFrameRoots(f.tree, nullptr, 0) == 2);
     CHECK(verified(f.tree));
 
     prLayoutTreeBeginFrame(f.tree);
     PrLayoutNode again = prLayoutTreeFrameElement(f.tree, kPrLayoutNodeNone, 0, box);
     CHECK(again == first);
-    prLayoutTreeLayout(f.tree, laid, 1);
+    prLayoutTreeLayout(f.tree, &viewport, nullptr, 0);
     CHECK_FALSE(prLayoutNodeIsValid(f.tree, second));
     CHECK(prLayoutTreeFrameRoots(f.tree, nullptr, 0) == 1);
     CHECK(verified(f.tree));
@@ -3285,7 +3608,7 @@ TEST_CASE("a scroll container clips and scrolls its content") {
     Array<uint8_t> before = render(f.tree, 20, 40);
     CHECK(pixel(before, 20, 10, 10) == "0 0 0 0");
     CHECK(pixel(before, 20, 10, 30) == "0 0 0 0");
-    prLayoutNodeSetScroll(f.tree, s, px(0, 100));
+    prLayoutNodeSetScroll(f.tree, s, scrollPx(0, 100));
     Array<uint8_t> after = render(f.tree, 20, 40);
     CHECK(pixel(after, 20, 10, 10) == "0 255 0 255");
     CHECK(pixel(after, 20, 10, 30) == "0 0 0 0");
@@ -3312,12 +3635,12 @@ TEST_CASE("a scene scrolls a container's content as it plays, and a scroll recor
     PrLayoutScrollInfo info{};
     REQUIRE(prLayoutNodeScrollInfo(f.tree, s, &info));
     CHECK(info.scrollContainer);
-    CHECK(prLayoutUnitToPx(info.range.bottom) == 30.0f);
+    CHECK(prLayoutScrollRangeToPx(info.range).bottom == 30.0f);
     CHECK(info.userAxes == PrLayoutScrollFlag_Y);
 
     // The offset is clamped to the range, and the scene, which holds no offset, is the same one.
     const PrLayoutScene* last = prLayoutTreeScene(f.tree);
-    prLayoutNodeSetScroll(f.tree, s, px(0, 100));
+    prLayoutNodeSetScroll(f.tree, s, scrollPx(0, 100));
     const PrLayoutScene* scrolled = prLayoutTreeScene(f.tree);
     CHECK(scrolled == last);
     prLayoutSceneRelease(scrolled);
@@ -3329,7 +3652,7 @@ TEST_CASE("a scene scrolls a container's content as it plays, and a scroll recor
     CHECK(pixel(after, 20, 10, 30) == "0 0 0 0");
     CHECK(verified(f.tree));
     REQUIRE(prLayoutNodeScrollInfo(f.tree, s, &info));
-    CHECK(prLayoutUnitToPx(info.offset.y) == 30.0f);
+    CHECK(prLayoutScrollVecToPxFloat(info.offset).y == 30.0f);
 
     // A scene holds no offsets: a player plays it at the player's offsets, and the tree's offsets are the tree's own.
     const PrLayoutScene* scene = prLayoutTreeScene(f.tree);
@@ -3338,8 +3661,8 @@ TEST_CASE("a scene scrolls a container's content as it plays, and a scroll recor
     REQUIRE(scrolls.count() == 2);
     CHECK(scrolls[0].node == kPrLayoutNodeNone);
     CHECK(scrolls[1].node == s);
-    CHECK(scrolls[1].offset == px(0, 30));
-    PrLayoutSceneScroll offset{s, PrLayoutVec{}};
+    CHECK(scrolls[1].offset == scrollPx(0, 30));
+    PrLayoutSceneScroll offset{s, PrLayoutScrollVec{}};
     PrDrawList* list = prDrawListCreate();
     PrLayoutScenePlayOptions options = prLayoutScenePlayOptionsDefault();
     options.scrolls = &offset;
@@ -3364,14 +3687,14 @@ TEST_CASE("the viewport scrolls the document, as the root's overflow lets it") {
     f.layout(px(20, 40));
     PrLayoutScrollInfo info{};
     REQUIRE(prLayoutNodeScrollInfo(f.tree, kPrLayoutNodeNone, &info));
-    CHECK(prLayoutUnitToPx(info.range.bottom) == 60.0f);
+    CHECK(prLayoutScrollRangeToPx(info.range).bottom == 60.0f);
     CHECK(info.userAxes == (PrLayoutScrollFlag_X | PrLayoutScrollFlag_Y));
     // The root itself is no scroll container: its overflow is the viewport's.
     REQUIRE(prLayoutNodeScrollInfo(f.tree, root, &info));
     CHECK_FALSE(info.scrollContainer);
 
     render(f.tree, 20, 40);
-    prLayoutNodeSetScroll(f.tree, kPrLayoutNodeNone, px(0, 60));
+    prLayoutNodeSetScroll(f.tree, kPrLayoutNodeNone, scrollPx(0, 60));
     Array<uint8_t> pixels = render(f.tree, 20, 40);
     CHECK(pixel(pixels, 10, 10, 10) == "0 255 0 255");
     CHECK(prLayoutTreeStats(f.tree).layersRecorded == 0);
@@ -3387,7 +3710,7 @@ TEST_CASE("the viewport scrolls the document, as the root's overflow lets it") {
     f.layout(px(20, 40));
     REQUIRE(prLayoutNodeScrollInfo(f.tree, kPrLayoutNodeNone, &info));
     CHECK(info.userAxes == PrLayoutScrollFlag_X);
-    CHECK(prLayoutUnitToPx(info.offset.y) == 60.0f);
+    CHECK(prLayoutScrollVecToPxFloat(info.offset).y == 60.0f);
 }
 
 TEST_CASE("geometry follows the boxes as they move, whether a query looks for one node or reads every box placed") {
@@ -3434,7 +3757,7 @@ TEST_CASE("geometry follows the boxes as they move, whether a query looks for on
         f.bounds(node);
 
     // A scroll moves boxes in the viewport, and not as laid out.
-    prLayoutNodeSetScroll(f.tree, kPrLayoutNodeNone, px(0, 50));
+    prLayoutNodeSetScroll(f.tree, kPrLayoutNodeNone, scrollPx(0, 50));
     checkRect(f.bounds(last), 5, 360, 105, 370);
     checkRect(prLayoutRectToPx(prLayoutNodeBounds(f.tree, last, PrLayoutCoordinates_Layout)), 0, 410, 100, 420);
     CHECK(verified(f.tree));
@@ -3535,6 +3858,167 @@ TEST_CASE("a box with inline-size containment shrink-wraps to its contained size
     float size = prTextFontStyle(font).size;
     CHECK(width(twenty) - width(one) == doctest::Approx(19 * metrics.averageAdvance * size).epsilon(0.01));
     CHECK(width(authored) == doctest::Approx(70));
+}
+
+TEST_CASE("a box with size containment takes its contained block size, which its limits clamp, not its content's") {
+    // Each box has 5px of padding above and below, and three lines of content that the containment ignores.
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    auto contained = [&](float intrinsic, float minimum) {
+        PrLayoutBoxStyle box = block();
+        box.containInline = 1;
+        box.containBlock = 1;
+        box.containIntrinsicHeight = intrinsic >= 0 ? prLayoutLengthPx(intrinsic) : prLayoutLengthNone();
+        if (minimum >= 0)
+            box.minHeight = prLayoutLengthPx(minimum);
+        box.padding[PrRectSide_Top] = prLayoutLengthPx(5);
+        box.padding[PrRectSide_Bottom] = prLayoutLengthPx(5);
+        PrLayoutNode node = f.element(root, box);
+        f.text(node, "one");
+        f.element(node, block(0));
+        f.text(node, "two");
+        f.element(node, block(0));
+        f.text(node, "three");
+        return node;
+    };
+    PrLayoutNode none = contained(-1, -1);
+    PrLayoutNode sized = contained(30, -1);
+    PrLayoutNode limited = contained(30, 50);
+    f.layout(px(400, 400));
+    CHECK(verified(f.tree));
+    CHECK(prRectHeight(f.bounds(none)) == 10);
+    CHECK(prRectHeight(f.bounds(sized)) == 40);
+    CHECK(prRectHeight(f.bounds(limited)) == 60);
+}
+
+TEST_CASE("margins collapse through the block-end edge of a box with size containment, whose block size is automatic") {
+    // A box contained to 40px holds a 10px block with a 20px bottom margin, which collapses through the box's bottom
+    // edge, as through a box that a minimum enlarges. An empty contained box collapses through between two blocks.
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    PrLayoutBoxStyle containing = block();
+    containing.containInline = 1;
+    containing.containBlock = 1;
+    containing.containIntrinsicHeight = prLayoutLengthPx(40);
+    PrLayoutNode box = f.element(root, containing);
+    PrLayoutBoxStyle child = block(10);
+    child.margin[PrRectSide_Bottom] = prLayoutLengthPx(20);
+    f.element(box, child);
+    PrLayoutBoxStyle spaced = block(10);
+    spaced.margin[PrRectSide_Bottom] = prLayoutLengthPx(30);
+    PrLayoutNode before = f.element(root, spaced);
+    PrLayoutBoxStyle empty = block();
+    empty.containInline = 1;
+    empty.containBlock = 1;
+    empty.margin[PrRectSide_Top] = prLayoutLengthPx(20);
+    empty.margin[PrRectSide_Bottom] = prLayoutLengthPx(20);
+    f.element(root, empty);
+    PrLayoutBoxStyle after = block(10);
+    after.margin[PrRectSide_Top] = prLayoutLengthPx(10);
+    PrLayoutNode last = f.element(root, after);
+    f.layout(px(400, 400));
+    CHECK(verified(f.tree));
+    CHECK(prRectHeight(f.bounds(box)) == 40);
+    CHECK(f.bounds(before).top == 60);
+    CHECK(f.bounds(last).top == 100);
+}
+
+TEST_CASE("a box with size containment in an orthogonal flow contributes its contained size to its container") {
+    // A vertical-lr float in a horizontal container shrink-wraps to the width that its block axis has.
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    PrLayoutFontStyle vertical = prLayoutFontStyleDefault();
+    vertical.writingMode = PrLayoutWritingMode_VerticalLr;
+    PrLayoutBoxStyle box = block();
+    box.floating = PrLayoutFloat_Left;
+    box.height = prLayoutLengthPx(100);
+    box.containInline = 1;
+    box.containBlock = 1;
+    box.containIntrinsicWidth = prLayoutLengthPx(25);
+    PrLayoutNode floated = f.element(root, box, nullptr, nullptr, &vertical);
+    f.text(floated, "a long run of content that the containment ignores");
+    f.layout(px(400, 400));
+    CHECK(verified(f.tree));
+    CHECK(prRectWidth(f.bounds(floated)) == 25);
+}
+
+TEST_CASE("a replaced box with size containment has its contained natural size and no natural ratio") {
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    auto image = [&](float width, float intrinsicWidth, float intrinsicHeight) {
+        PrLayoutBoxStyle box = prLayoutBoxStyleDefault();
+        box.display = PrLayoutDisplay_Block;
+        box.containInline = 1;
+        box.containBlock = 1;
+        if (width >= 0)
+            box.width = prLayoutLengthPx(width);
+        if (intrinsicWidth >= 0)
+            box.containIntrinsicWidth = prLayoutLengthPx(intrinsicWidth);
+        if (intrinsicHeight >= 0)
+            box.containIntrinsicHeight = prLayoutLengthPx(intrinsicHeight);
+        return replaced(f, root, box, natural(100, 50));
+    };
+    PrLayoutNode empty = image(-1, -1, -1);
+    PrLayoutNode sized = image(-1, 40, 20);
+    PrLayoutNode wide = image(60, -1, -1);
+    f.layout(px(400, 400));
+    CHECK(verified(f.tree));
+    CHECK(prRectWidth(f.bounds(empty)) == 0);
+    CHECK(prRectHeight(f.bounds(empty)) == 0);
+    CHECK(prRectWidth(f.bounds(sized)) == 40);
+    CHECK(prRectHeight(f.bounds(sized)) == 20);
+    CHECK(prRectWidth(f.bounds(wide)) == 60);
+    CHECK(prRectHeight(f.bounds(wide)) == 0);
+}
+
+TEST_CASE("the block size that size containment gives a box is still automatic for the percentages of its content") {
+    // A box contained to 200px holds a block 50% tall, which is as tall as its content, as in an automatic block size.
+    // Another, contained to 30px, has a minimum of max-content, which is its contained size, and a third, 100px wide
+    // with an aspect ratio of 2, grows from 50px to its contained 80px.
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    auto contained = [&](float intrinsic) {
+        PrLayoutBoxStyle box = block();
+        box.containInline = 1;
+        box.containBlock = 1;
+        box.containIntrinsicHeight = prLayoutLengthPx(intrinsic);
+        return box;
+    };
+    PrLayoutNode outer = f.element(root, contained(200));
+    PrLayoutBoxStyle half = block();
+    half.height = prLayoutLengthPercent(50);
+    PrLayoutNode inner = f.element(outer, half);
+    PrLayoutBoxStyle keyword = contained(30);
+    keyword.minHeight = prLayoutLengthMaxContent();
+    PrLayoutNode limited = f.element(root, keyword);
+    f.text(limited, "one");
+    f.element(limited, block(0));
+    f.text(limited, "two");
+    f.element(limited, block(0));
+    f.text(limited, "three");
+    PrLayoutBoxStyle ratio = contained(80);
+    ratio.width = prLayoutLengthPx(100);
+    ratio.aspectRatio = 2;
+    PrLayoutNode grown = f.element(root, ratio);
+    f.layout(px(400, 600));
+    CHECK(verified(f.tree));
+    CHECK(prRectHeight(f.bounds(outer)) == 200);
+    CHECK(prRectHeight(f.bounds(inner)) == 0);
+    CHECK(prRectHeight(f.bounds(limited)) == 30);
+    CHECK(prRectHeight(f.bounds(grown)) == 80);
+}
+
+TEST_CASE("a replaced box with inline-size containment has its contained natural width, its own height and no ratio") {
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    PrLayoutBoxStyle box = prLayoutBoxStyleDefault();
+    box.display = PrLayoutDisplay_Block;
+    box.containInline = 1;
+    PrLayoutNode image = replaced(f, root, box, natural(60, 60));
+    f.layout(px(400, 400));
+    CHECK(verified(f.tree));
+    CHECK(prRectWidth(f.bounds(image)) == 0);
+    CHECK(prRectHeight(f.bounds(image)) == 60);
 }
 
 TEST_CASE("text runs on either side of an inline box meet it") {
@@ -3990,67 +4474,6 @@ TEST_CASE("what paints and hit tests keep of the fragments a layout replaces is 
     CHECK(verified(f.tree));
 }
 
-TEST_CASE("a worker lays out a tree and records its scene while the caller's thread goes on") {
-    Fixture f;
-    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
-    PrLayoutDecorationStyle green = background(PrColor{0, 1, 0, 1});
-    PrLayoutNode box = f.element(root, block(10), &green);
-    f.text(root, "words to set");
-    PrLayoutWorker* worker = prLayoutWorkerCreate();
-    PrDrawList* list = prDrawListCreate();
-    for (uint32_t frame = 0; frame < 20; ++frame) {
-        // The caller changes the tree between jobs, and the worker lays it out and records it during a job. The scene
-        // of the last job plays while the next one runs.
-        prLayoutNodeSetStyle(f.tree, box, f.style(block(float(10 + frame)), &green));
-        const PrLayoutScene* scene = prLayoutWorkerTakeScene(worker, f.tree);
-        CHECK((scene != nullptr) == (frame != 0));
-        PrLayoutRoot viewport{f.root, px(100, 100)};
-        prLayoutWorkerPost(worker, f.tree, &viewport, 1);
-        if (scene != nullptr) {
-            prDrawListClear(list);
-            prLayoutScenePlay(scene, list, nullptr);
-            prLayoutSceneRelease(scene);
-        }
-        prLayoutWorkerWait(worker);
-        CHECK_FALSE(prLayoutWorkerIsBusy(worker));
-        CHECK(f.bounds(box).bottom == float(10 + frame));
-        CHECK(verified(f.tree));
-    }
-    CHECK(prDrawListBounds(list).right > 0.0f);
-    prDrawListRelease(list);
-    prLayoutWorkerDestroy(worker);
-}
-
-TEST_CASE("one worker lays out the trees posted to it in turn, and keeps each tree's scene") {
-    Fixture f;
-    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
-    f.element(root, block(10));
-    Fixture g;
-    PrLayoutTree* other = g.tree;
-    PrLayoutNode otherRoot = prLayoutNodeCreateElement(other, kPrLayoutNodeNone, g.style(block(30)));
-    PrLayoutWorker* worker = prLayoutWorkerCreate();
-    PrLayoutRoot viewport{root, px(100, 100)};
-    PrLayoutRoot otherViewport{otherRoot, px(50, 50)};
-    prLayoutWorkerPost(worker, f.tree, &viewport, 1);
-    prLayoutWorkerPost(worker, other, &otherViewport, 1);
-    prLayoutWorkerWait(worker);
-    CHECK_FALSE(prLayoutWorkerIsBusy(worker));
-    CHECK(f.bounds(root).bottom == 10.0f);
-    CHECK(prLayoutNodeBounds(other, otherRoot, PrLayoutCoordinates_Layout).bottom.raw == 30 * kPrLayoutUnitsPerPx);
-    const PrLayoutScene* scene = prLayoutWorkerTakeScene(worker, f.tree);
-    const PrLayoutScene* otherScene = prLayoutWorkerTakeScene(worker, other);
-    CHECK(scene != nullptr);
-    CHECK(otherScene != nullptr);
-    CHECK(scene != otherScene);
-    CHECK(prLayoutWorkerTakeScene(worker, f.tree) == nullptr);
-    prLayoutSceneRelease(scene);
-    prLayoutSceneRelease(otherScene);
-    // What the worker keeps for a tree that it is told to forget is dropped with it.
-    prLayoutWorkerPost(worker, other, &otherViewport, 1);
-    prLayoutWorkerForget(worker, other);
-    prLayoutWorkerDestroy(worker);
-}
-
 TEST_CASE("a compositor plays a scene with its tracks' effects, and no paint") {
     Fixture f;
     PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
@@ -4082,12 +4505,12 @@ TEST_CASE("a compositor plays a scene with its tracks' effects, and no paint") {
     track.keyframeCount = 2;
 
     Host host;
-    PrLayoutCompositorDesc desc{.context = &host, .now = hostNow, .present = hostPresent, .target = hostTarget};
+    PrLayoutCompositorDesc desc{.context = &host, .clock = &host.clock, .present = hostPresent, .target = hostTarget};
     PrLayoutCompositor* compositor = prLayoutCompositorCreate(&desc);
     prLayoutCompositorFrame(compositor);
     CHECK(host.presented == 0);
     CHECK_FALSE(prLayoutCompositorWantsFrame(compositor));
-    commitTree(compositor, f.tree, scene, 0, 0, &track, 1);
+    commitTree(compositor, f.tree, scene, 0, 0, &track, 1, host.clock.at(0));
     prLayoutSceneRelease(scene);
     // A commit wants a frame, and so does a track that moves as the clock advances.
     CHECK(prLayoutCompositorWantsFrame(compositor));
@@ -4104,6 +4527,43 @@ TEST_CASE("a compositor plays a scene with its tracks' effects, and no paint") {
     CHECK(pixel(host.pixels, 20, 5, 5) == "255 0 0 255");
     CHECK(prLayoutCompositorStats(compositor).frames == 3);
     CHECK_FALSE(prLayoutCompositorWantsFrame(compositor));
+
+    // At four frames a second, the track wants no frame between its ticks, and names the next.
+    track.frameRate = 4;
+    track.playback.startTime = 2000;
+    scene = prLayoutTreeScene(f.tree);
+    commitTree(compositor, f.tree, scene, 0, 0, &track, 1, host.clock.at(0));
+    prLayoutSceneRelease(scene);
+    host.now = 2010;
+    prLayoutCompositorFrame(compositor);
+    CHECK(pixel(host.pixels, 20, 5, 5) == "255 0 0 255");
+    CHECK_FALSE(prLayoutCompositorWantsFrame(compositor));
+    CHECK(prLayoutCompositorFrameTime(compositor) == host.clock.at(2250));
+    host.now = 2249;
+    CHECK_FALSE(prLayoutCompositorWantsFrame(compositor));
+    host.now = 2260;
+    CHECK(prLayoutCompositorWantsFrame(compositor));
+    prLayoutCompositorFrame(compositor);
+    CHECK(pixel(host.pixels, 20, 5, 5) == "191 0 0 191");
+    CHECK(prLayoutCompositorFrameTime(compositor) == host.clock.at(2500));
+
+    // A scrolled track moves as its container scrolls, not as the clock advances, whose times are not its timeline's.
+    track.frameRate = 0;
+    track.scrolled = true;
+    track.scroll = PrLayoutTrackScroll{
+        .container = kPrLayoutNodeNone,
+        .vertical = true,
+        .flipped = false,
+        .start = 0,
+        .end = 100,
+        .limit = 100,
+    };
+    track.timing.duration = 100;
+    scene = prLayoutTreeScene(f.tree);
+    commitTree(compositor, f.tree, scene, 0, 0, &track, 1, host.clock.at(0));
+    prLayoutSceneRelease(scene);
+    prLayoutCompositorFrame(compositor);
+    CHECK_FALSE(prLayoutCompositorWantsFrame(compositor));
     prLayoutCompositorDestroy(compositor);
 }
 
@@ -4116,15 +4576,13 @@ TEST_CASE("a compositor with a thread presents frames while the caller's thread 
     Host host;
     PrLayoutCompositorDesc desc{
         .context = &host,
-        .now = hostNow,
+        .clock = &host.clock,
         .present = [](void* PR_NULLABLE, PrDrawList*, PrColor16) {},
         .target = hostTarget,
         .interval = 1,
     };
     PrLayoutCompositor* compositor = prLayoutCompositorCreate(&desc);
-    PrLayoutScrollFn apply = [](void* PR_NULLABLE context, const PrLayoutScroll* scroll) {
-        prLayoutNodeSetScroll(static_cast<PrLayoutTree*>(context), scroll->node, scroll->offset);
-    };
+    PrLayoutScrollFn apply = addScroll;
     uint32_t applied = 0;
     for (uint32_t i = 0; i < 20; ++i) {
         // The page is taller than the viewport, and the caller's thread scrolls it as a user would.
@@ -4133,17 +4591,74 @@ TEST_CASE("a compositor with a thread presents frames while the caller's thread 
         const PrLayoutScene* scene = prLayoutTreeScene(f.tree);
         commitTree(compositor, f.tree, scene, 0, applied);
         prLayoutSceneRelease(scene);
-        prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 1), PrLayoutWheelPhase_Unknown, false, host.now);
+        prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 1), PrLayoutWheelPhase_Unknown, false,
+            prClockNow(&host.clock));
         applied = prLayoutCompositorTakeScrolls(compositor, &kPresented, 1, apply, f.tree);
     }
-    CHECK(prLayoutUnitToPx(prLayoutNodeScroll(f.tree, kPrLayoutNodeNone).y) > 0.0f);
+    CHECK(scrollOf(f.tree, kPrLayoutNodeNone).y > 0.0f);
     while (prLayoutCompositorStats(compositor).frames < 3) {
     }
     CHECK(prLayoutCompositorStats(compositor).commits == 20);
     prLayoutCompositorDestroy(compositor);
 }
 
-TEST_CASE("a compositor's own scroll moves with the scene that scroll anchoring adjusted, so the user's scroll stays") {
+TEST_CASE("a client's scroll that no commit has carried yet and the compositor's scroll meanwhile both stay") {
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    for (uint32_t i = 0; i < 10; ++i)
+        f.element(root, block(10));
+    f.layout(px(20, 20));
+    Host host;
+    PrLayoutCompositorDesc desc{.context = &host, .clock = &host.clock, .present = hostPresent, .target = hostTarget};
+    PrLayoutCompositor* compositor = prLayoutCompositorCreate(&desc);
+    const PrLayoutScene* scene = prLayoutTreeScene(f.tree);
+    commitTree(compositor, f.tree, scene, 0, 0);
+    // The client scrolls itself to 30, and the user scrolls by 10 in the compositor before a commit carries the 30.
+    prLayoutNodeSetScroll(f.tree, kPrLayoutNodeNone, scrollPx(0, 30));
+    prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 10), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock));
+    // The client takes the compositor's scroll on top of its own.
+    uint32_t applied = prLayoutCompositorTakeScrolls(compositor, &kPresented, 1, addScroll, f.tree);
+    CHECK(float(prLayoutScrollVecToPx(prLayoutNodeScroll(f.tree, kPrLayoutNodeNone)).y) == 40);
+    commitTree(compositor, f.tree, scene, 0, applied);
+    // The compositor shows the client's 40, so a scroll back to the top moves it all the way.
+    CHECK(prLayoutUnitToPx(prLayoutCompositorScroll(compositor, 0, kPrLayoutNodeNone, px(0, -100)).y) == -40);
+    prLayoutSceneRelease(scene);
+    prLayoutCompositorDestroy(compositor);
+}
+
+TEST_CASE("a compositor's scroll that a commit's smaller range cuts short moves back from where the range stops it") {
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    PrLayoutNode children[10];
+    for (PrLayoutNode& child : children)
+        child = f.element(root, block(10));
+    f.layout(px(20, 20));
+    Host host;
+    PrLayoutCompositorDesc desc{.context = &host, .clock = &host.clock, .present = hostPresent, .target = hostTarget};
+    PrLayoutCompositor* compositor = prLayoutCompositorCreate(&desc);
+    auto commit = [&](uint32_t applied) {
+        const PrLayoutScene* scene = prLayoutTreeScene(f.tree);
+        commitTree(compositor, f.tree, scene, 0, applied);
+        prLayoutSceneRelease(scene);
+    };
+    commit(0);
+    // The user scrolls by 70 of the range of 80, and the content shrinks to a range of 10 before the client takes it.
+    prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 70), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock));
+    for (PrLayoutNode child : children)
+        prLayoutNodeSetStyle(f.tree, child, f.style(block(3)));
+    f.layout(px(20, 20));
+    commit(0);
+    CHECK(prLayoutUnitToPx(prLayoutCompositorScroll(compositor, 0, kPrLayoutNodeNone, px(0, 0)).y) == 0);
+    // A scroll back by 5 moves the 10 that the frame shows to 5, which the client then takes.
+    CHECK(prLayoutUnitToPx(prLayoutCompositorScroll(compositor, 0, kPrLayoutNodeNone, px(0, -5)).y) == -5);
+    prLayoutCompositorTakeScrolls(compositor, &kPresented, 1, addScroll, f.tree);
+    CHECK(float(prLayoutScrollVecToPx(prLayoutNodeScroll(f.tree, kPrLayoutNodeNone)).y) == 5);
+    prLayoutCompositorDestroy(compositor);
+}
+
+TEST_CASE("a compositor's own scroll stays on top of the client's offset that scroll anchoring adjusted") {
     Fixture f;
     PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
     PrLayoutNode first = f.element(root, block(10));
@@ -4153,15 +4668,13 @@ TEST_CASE("a compositor's own scroll moves with the scene that scroll anchoring 
     Host host;
     PrLayoutCompositorDesc desc{
         .context = &host,
-        .now = hostNow,
+        .clock = &host.clock,
         .present = hostPresent,
         .target = hostTarget,
         .wantFrame = hostWantFrame,
     };
     PrLayoutCompositor* compositor = prLayoutCompositorCreate(&desc);
-    PrLayoutScrollFn apply = [](void* PR_NULLABLE context, const PrLayoutScroll* scroll) {
-        prLayoutNodeSetScroll(static_cast<PrLayoutTree*>(context), scroll->node, scroll->offset);
-    };
+    PrLayoutScrollFn apply = addScroll;
     auto commit = [&](uint32_t applied) {
         const PrLayoutScene* scene = prLayoutTreeScene(f.tree);
         commitTree(compositor, f.tree, scene, 0, applied);
@@ -4169,19 +4682,22 @@ TEST_CASE("a compositor's own scroll moves with the scene that scroll anchoring 
     };
     commit(0);
     // The client applies the user's first scroll, and the user scrolls on before the client takes it.
-    prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 30), PrLayoutWheelPhase_Unknown, false, host.now);
+    prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 30), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock));
     uint32_t applied = prLayoutCompositorTakeScrolls(compositor, &kPresented, 1, apply, f.tree);
     f.layout(px(20, 20));
     commit(applied);
-    prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 10), PrLayoutWheelPhase_Unknown, false, host.now);
+    prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 10), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock));
     // The block above grows, and anchoring moves the client's offset with what it shows.
     prLayoutNodeSetStyle(f.tree, first, f.style(block(15)));
     f.layout(px(20, 20));
-    CHECK(prLayoutUnitToPx(prLayoutNodeScroll(f.tree, kPrLayoutNodeNone).y) == 35);
+    CHECK(scrollOf(f.tree, kPrLayoutNodeNone).y == 35);
     commit(applied);
-    // The compositor's own offset, which the client's gives way to, moves by as much.
+    // The compositor's scroll that the client has yet to take moves the anchored offset on, and taking it moves the
+    // client's offset by as much.
     prLayoutCompositorTakeScrolls(compositor, &kPresented, 1, apply, f.tree);
-    CHECK(prLayoutUnitToPx(prLayoutNodeScroll(f.tree, kPrLayoutNodeNone).y) == 45);
+    CHECK(scrollOf(f.tree, kPrLayoutNodeNone).y == 45);
     prLayoutCompositorDestroy(compositor);
 }
 
@@ -4200,7 +4716,7 @@ TEST_CASE("the wheel waits over a box whose wheel blocks and what its descendant
     f.element(root, block(20));
     f.layout(px(20, 20));
     Host host;
-    PrLayoutCompositorDesc desc{.context = &host, .now = hostNow, .present = hostPresent, .target = hostTarget};
+    PrLayoutCompositorDesc desc{.context = &host, .clock = &host.clock, .present = hostPresent, .target = hostTarget};
     PrLayoutCompositor* compositor = prLayoutCompositorCreate(&desc);
     auto commit = [&] {
         const PrLayoutScene* scene = prLayoutTreeScene(f.tree);
@@ -4210,27 +4726,31 @@ TEST_CASE("the wheel waits over a box whose wheel blocks and what its descendant
     commit();
 
     // A sequence keeps what its first wheel decided until the client releases it, and a pause starts a new one.
-    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 5), PrLayoutWheelPhase_Unknown, host.now));
+    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 5), PrLayoutWheelPhase_Unknown, prClockNow(&host.clock)));
     host.now = 100;
-    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 5), PrLayoutWheelPhase_Unknown, host.now));
+    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 5), PrLayoutWheelPhase_Unknown, prClockNow(&host.clock)));
     prLayoutCompositorReleaseWheel(compositor);
     host.now = 200;
-    CHECK_FALSE(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 5), PrLayoutWheelPhase_Unknown, host.now));
+    CHECK_FALSE(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 5), PrLayoutWheelPhase_Unknown,
+        prClockNow(&host.clock)));
     host.now = 200 + kPrLayoutWheelSequenceGap + 1;
-    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 5), PrLayoutWheelPhase_Unknown, host.now));
+    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 5), PrLayoutWheelPhase_Unknown, prClockNow(&host.clock)));
     // A wheel at another point starts a new sequence. The child's overflow is in the region, and past it is not.
-    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 12), PrLayoutWheelPhase_Unknown, host.now));
-    CHECK_FALSE(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 17), PrLayoutWheelPhase_Unknown, host.now));
+    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 12), PrLayoutWheelPhase_Unknown, prClockNow(&host.clock)));
+    CHECK_FALSE(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 17), PrLayoutWheelPhase_Unknown,
+        prClockNow(&host.clock)));
 
     // The region scrolls with its container.
-    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 10), PrLayoutWheelPhase_Unknown, false, host.now));
-    CHECK_FALSE(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 12), PrLayoutWheelPhase_Unknown, host.now));
-    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 2), PrLayoutWheelPhase_Unknown, host.now));
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 10), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock)));
+    CHECK_FALSE(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 12), PrLayoutWheelPhase_Unknown,
+        prClockNow(&host.clock)));
+    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 2), PrLayoutWheelPhase_Unknown, prClockNow(&host.clock)));
 
     // A tree whose wheel blocks over the whole viewport blocks everywhere in it.
     prLayoutTreeSetViewportWheelEvents(f.tree, PrLayoutWheelEvents_Blocking);
     commit();
-    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 18), PrLayoutWheelPhase_Unknown, host.now));
+    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 18), PrLayoutWheelPhase_Unknown, prClockNow(&host.clock)));
     prLayoutCompositorDestroy(compositor);
 }
 
@@ -4251,20 +4771,196 @@ TEST_CASE("over a positioned box that lies over a scroll container, the wheel wa
     f.element(root, block(1000));
     f.layout(px(300, 300));
     Host host;
-    PrLayoutCompositorDesc desc{.context = &host, .now = hostNow, .present = hostPresent, .target = hostTarget};
+    PrLayoutCompositorDesc desc{.context = &host, .clock = &host.clock, .present = hostPresent, .target = hostTarget};
     PrLayoutCompositor* compositor = prLayoutCompositorCreate(&desc);
     const PrLayoutScene* scene = prLayoutTreeScene(f.tree);
     commitTree(compositor, f.tree, scene, 0, 0);
     prLayoutSceneRelease(scene);
     // The client's release does not let the rest of a covered sequence scroll in the compositor. Beside the box, the
     // wheel scrolls the container without waiting.
-    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(50, 50), PrLayoutWheelPhase_Unknown, host.now));
+    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(50, 50), PrLayoutWheelPhase_Unknown,
+        prClockNow(&host.clock)));
     prLayoutCompositorReleaseWheel(compositor);
     host.now = 100;
-    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(50, 50), PrLayoutWheelPhase_Unknown, host.now));
-    CHECK_FALSE(prLayoutCompositorWheelBlocks(compositor, 0, px(150, 50), PrLayoutWheelPhase_Unknown, host.now));
+    CHECK(prLayoutCompositorWheelBlocks(compositor, 0, px(50, 50), PrLayoutWheelPhase_Unknown,
+        prClockNow(&host.clock)));
+    CHECK_FALSE(prLayoutCompositorWheelBlocks(compositor, 0, px(150, 50), PrLayoutWheelPhase_Unknown,
+        prClockNow(&host.clock)));
     CHECK(prLayoutCompositorScrollAt(compositor, 0, px(150, 50), px(0, 10), PrLayoutWheelPhase_Unknown, false,
-        host.now));
+        prClockNow(&host.clock)));
+    prLayoutCompositorDestroy(compositor);
+}
+
+TEST_CASE("a compositor hands the client the scrolls of a container whose offset drives what it cannot compute") {
+    // A container that shows red at its top and green below, with 20px of range, over 40px of the viewport's range.
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    PrLayoutBoxStyle scroller = block(20);
+    scroller.overflowY = PrLayoutOverflow_Auto;
+    PrLayoutNode container = f.element(root, scroller);
+    PrLayoutDecorationStyle red = background(PrColor{1, 0, 0, 1});
+    PrLayoutDecorationStyle green = background(PrColor{0, 1, 0, 1});
+    f.element(container, block(10), &red);
+    f.element(container, block(30), &green);
+    f.element(root, block(40));
+    f.layout(px(20, 20));
+    Host host;
+    PrLayoutCompositorDesc desc{
+        .context = &host,
+        .clock = &host.clock,
+        .present = hostPresent,
+        .target = hostTarget,
+        .wantFrame = hostWantFrame,
+    };
+    PrLayoutCompositor* compositor = prLayoutCompositorCreate(&desc);
+    Array<PrLayoutScroll> handed;
+    PrLayoutScrollFn apply = [](void* PR_NULLABLE context, const PrLayoutScroll* scroll) {
+        static_cast<Array<PrLayoutScroll>*>(context)->push(*scroll);
+    };
+    uint32_t applied = 0;
+    // The client takes the compositor's scrolls, adds them to its offsets, and commits.
+    auto update = [&] {
+        handed.clear();
+        applied = prLayoutCompositorTakeScrolls(compositor, &kPresented, 1, apply, &handed);
+        for (const PrLayoutScroll& scroll : handed)
+            addScroll(f.tree, &scroll);
+        f.layout(px(20, 20));
+        const PrLayoutScene* scene = prLayoutTreeScene(f.tree);
+        commitTree(compositor, f.tree, scene, 0, applied);
+        prLayoutSceneRelease(scene);
+    };
+    // What the client took for `node`, which is all of the container's if it is dependent.
+    auto handedTo = [&](PrLayoutNode node) {
+        for (const PrLayoutScroll& scroll : handed) {
+            if (scroll.node == node)
+                return scroll;
+        }
+        return PrLayoutScroll{.node = node};
+    };
+    auto shown = [&] {
+        prLayoutCompositorFrame(compositor);
+        return pixel(host.pixels, 20, 5, 5);
+    };
+    update();
+
+    // The compositor scrolls the container, and the client comes to depend on its offset before it takes the scroll.
+    // Frames show the client's offset, which the rest of its scene is drawn at, until the client takes the scroll and
+    // commits it.
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 10), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock)));
+    CHECK(shown() == "0 255 0 255");
+    prLayoutTreeSetDependentScrolls(f.tree, &container, 1);
+    f.layout(px(20, 20));
+    const PrLayoutScene* scene = prLayoutTreeScene(f.tree);
+    commitTree(compositor, f.tree, scene, 0, applied);
+    prLayoutSceneRelease(scene);
+    CHECK(shown() == "255 0 0 255");
+    update();
+    CHECK(float(prLayoutScrollVecToPx(prLayoutNodeScroll(f.tree, container)).y) == 10);
+    CHECK(shown() == "0 255 0 255");
+
+    // A wheel over the container does not wait. The container takes what it can of the scroll for the client, which no
+    // frame shows until the client commits it, and the rest passes on to the viewport, which the compositor moves.
+    host.now = 1000;
+    CHECK_FALSE(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 5), PrLayoutWheelPhase_Unknown,
+        prClockNow(&host.clock)));
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 15), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock)));
+    CHECK(prLayoutCompositorHasScrolls(compositor, &kPresented, 1));
+    CHECK(shown() == "0 255 0 255");
+    update();
+    CHECK(handedTo(container).delta == scrollPx(0, 10));
+    CHECK_FALSE(handedTo(container).smooth);
+    CHECK(handedTo(kPrLayoutNodeNone).delta == scrollPx(0, 5));
+    CHECK(float(prLayoutScrollVecToPx(prLayoutNodeScroll(f.tree, container)).y) == 20);
+    host.now = 2000;
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 15), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock)));
+    update();
+    CHECK(handedTo(container).delta == scrollPx(0, 0));
+    CHECK(handedTo(kPrLayoutNodeNone).delta == scrollPx(0, 15));
+    CHECK(prLayoutCompositorScroll(compositor, 0, container, px(0, -5)) == px(0, -5));
+    CHECK(prLayoutCompositorScroll(compositor, 0, kPrLayoutNodeNone, px(0, -20)) == px(0, -20));
+    update();
+    CHECK(float(prLayoutScrollVecToPx(prLayoutNodeScroll(f.tree, container)).y) == 15);
+
+    // A smooth scroll of the container that runs as it becomes dependent hands the client the rest of it, which the
+    // client goes on with smoothly.
+    prLayoutTreeSetDependentScrolls(f.tree, nullptr, 0);
+    update();
+    host.now = 3000;
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, -15), PrLayoutWheelPhase_Unknown, true,
+        prClockNow(&host.clock)));
+    host.now = 3020;
+    prLayoutCompositorFrame(compositor);
+    update();
+    PrLayoutScrollVec glided = handedTo(container).delta;
+    CHECK(glided.y < 0);
+    CHECK(glided.y > scrollPx(0, -15).y);
+    prLayoutTreeSetDependentScrolls(f.tree, &container, 1);
+    update();
+    // The frame that hands the rest over asks the host for another, whose update takes it.
+    host.now = 3040;
+    uint32_t wanted = host.wanted;
+    prLayoutCompositorFrame(compositor);
+    CHECK(prLayoutCompositorHasScrolls(compositor, &kPresented, 1));
+    CHECK(host.wanted > wanted);
+    update();
+    CHECK(handedTo(container).smooth);
+    CHECK(glided + handedTo(container).delta == scrollPx(0, -15));
+    host.now = 4000;
+    prLayoutCompositorFrame(compositor);
+    CHECK_FALSE(prLayoutCompositorHasScrolls(compositor, &kPresented, 1));
+
+    // A smooth scroll handed over to a container that the client no longer depends on by its next commit shows in the
+    // compositor's frames at once, so the client applies it at once.
+    host.now = 5000;
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 10), PrLayoutWheelPhase_Unknown, true,
+        prClockNow(&host.clock)));
+    prLayoutTreeSetDependentScrolls(f.tree, nullptr, 0);
+    f.layout(px(20, 20));
+    scene = prLayoutTreeScene(f.tree);
+    commitTree(compositor, f.tree, scene, 0, applied);
+    prLayoutSceneRelease(scene);
+    CHECK(shown() == "0 255 0 255");
+    update();
+    CHECK(handedTo(container).delta == scrollPx(0, 10));
+    CHECK_FALSE(handedTo(container).smooth);
+
+    // Movement that waits for the client keeps within a range that shrinks before the client takes it, and a later
+    // scroll goes on from the container's end, chaining all of itself past it.
+    prLayoutTreeSetDependentScrolls(f.tree, &container, 1);
+    update();
+    CHECK(float(prLayoutScrollVecToPx(prLayoutNodeScroll(f.tree, container)).y) == 10);
+    CHECK(prLayoutCompositorScroll(compositor, 0, container, px(0, 10)) == px(0, 10));
+    PrLayoutBoxStyle shorter = block(15);
+    prLayoutNodeSetStyle(f.tree, prLayoutNodeLastChild(f.tree, container), f.style(shorter));
+    f.layout(px(20, 20));
+    scene = prLayoutTreeScene(f.tree);
+    commitTree(compositor, f.tree, scene, 0, applied);
+    prLayoutSceneRelease(scene);
+    host.now = 6000;
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 4), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock)));
+    update();
+    CHECK(handedTo(container).delta == scrollPx(0, 0));
+    CHECK(handedTo(kPrLayoutNodeNone).delta == scrollPx(0, 4));
+    PrLayoutScrollInfo info{};
+    REQUIRE(prLayoutNodeScrollInfo(f.tree, container, &info));
+    CHECK(float(prLayoutScrollVecToPx(info.offset).y) == 5);
+
+    // A dependent viewport takes what its containers pass on for the client, and the compositor moves the containers.
+    PrLayoutNode viewport = kPrLayoutNodeNone;
+    prLayoutTreeSetDependentScrolls(f.tree, &viewport, 1);
+    update();
+    host.now = 7000;
+    CHECK_FALSE(prLayoutCompositorWheelBlocks(compositor, 0, px(5, 5), PrLayoutWheelPhase_Unknown,
+        prClockNow(&host.clock)));
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, -10), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock)));
+    update();
+    CHECK(handedTo(container).delta == scrollPx(0, -5));
+    CHECK(handedTo(kPrLayoutNodeNone).delta == scrollPx(0, -4));
     prLayoutCompositorDestroy(compositor);
 }
 
@@ -4282,13 +4978,14 @@ TEST_CASE("a scroll container whose overscroll behavior contains a scroll keeps 
     REQUIRE(prLayoutNodeScrollInfo(f.tree, s, &info));
     CHECK(info.chainAxes == PrLayoutScrollFlag_X);
     Host host;
-    PrLayoutCompositorDesc desc{.context = &host, .now = hostNow, .present = hostPresent, .target = hostTarget};
+    PrLayoutCompositorDesc desc{.context = &host, .clock = &host.clock, .present = hostPresent, .target = hostTarget};
     PrLayoutCompositor* compositor = prLayoutCompositorCreate(&desc);
     const PrLayoutScene* scene = prLayoutTreeScene(f.tree);
     commitTree(compositor, f.tree, scene, 0, 0);
     prLayoutSceneRelease(scene);
     // The container takes 10 of the 30 and keeps the rest from the viewport. Past the container, the viewport scrolls.
-    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 30), PrLayoutWheelPhase_Unknown, false, host.now));
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 30), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock)));
     Array<PrLayoutScroll> taken;
     PrLayoutScrollFn record = [](void* PR_NULLABLE context, const PrLayoutScroll* scroll) {
         static_cast<Array<PrLayoutScroll>*>(context)->push(*scroll);
@@ -4296,13 +4993,196 @@ TEST_CASE("a scroll container whose overscroll behavior contains a scroll keeps 
     prLayoutCompositorTakeScrolls(compositor, &kPresented, 1, record, &taken);
     REQUIRE(taken.count() == 1);
     CHECK(taken[0].node == s);
-    CHECK(prLayoutUnitToPx(taken[0].offset.y) == 10);
-    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 15), px(0, 30), PrLayoutWheelPhase_Unknown, false, host.now));
+    CHECK(float(prLayoutScrollVecToPx(taken[0].delta).y) == 10);
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 15), px(0, 30), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock)));
     taken.clear();
     prLayoutCompositorTakeScrolls(compositor, &kPresented, 1, record, &taken);
     REQUIRE(taken.count() == 1);
     CHECK(taken[0].node == kPrLayoutNodeNone);
     prLayoutCompositorDestroy(compositor);
+}
+
+// A window of a longer content (prLayoutNodeSetVirtualScroll): a container 40px tall, whose four blocks of 20px, red,
+// green, blue and white, stand for a content 100M px long, which no unit reaches across, laid out from 50M px in.
+struct Window {
+    static constexpr double kLong = 100'000'000;
+    static constexpr double kBase = 50'000'000;
+    Fixture f;
+    PrLayoutNode s = kPrLayoutNodeNone;
+    PrLayoutNode blocks[4] = {};
+
+    Window(float width = 20, float height = 40) {
+        PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+        PrLayoutBoxStyle scroller = block(height);
+        scroller.width = prLayoutLengthPx(width);
+        scroller.overflowY = PrLayoutOverflow_Scroll;
+        s = f.element(root, scroller);
+        const PrColor colors[] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {1, 1, 1, 1}};
+        for (uint32_t i = 0; i < 4; ++i) {
+            PrLayoutDecorationStyle fill = background(colors[i]);
+            blocks[i] = f.element(s, block(20), &fill);
+        }
+        place(kBase);
+        f.layout(px(width, height));
+    }
+
+    // Lays out the blocks from `base` px into the longer content.
+    void place(double base) {
+        prLayoutNodeSetVirtualScroll(f.tree, s, PrLayoutVirtualScroll{
+            .axes = PrLayoutScrollFlag_Y,
+            .end = at(kLong),
+            .base = at(base),
+        });
+    }
+
+    static PrLayoutScrollVec at(double y) {
+        return prLayoutScrollVecFromPx(PrDVec2{0, y});
+    }
+
+    PrLayoutScrollInfo info() {
+        PrLayoutScrollInfo out{};
+        REQUIRE(prLayoutNodeScrollInfo(f.tree, s, &out));
+        return out;
+    }
+};
+
+TEST_CASE("a window of a longer content scrolls over all of it, and what it lays out moves by the offset less its base") {
+    Window w;
+    PrLayoutScrollInfo info = w.info();
+    CHECK(info.range.top == 0);
+    CHECK(info.range.bottom == Window::at(Window::kLong - 40).y);
+    CHECK(info.offset == PrLayoutScrollVec{});
+
+    // An offset in the window shows what is laid out there.
+    prLayoutNodeSetScroll(w.f.tree, w.s, Window::at(Window::kBase + 20));
+    CHECK(prLayoutNodeScroll(w.f.tree, w.s) == Window::at(Window::kBase + 20));
+    CHECK(w.info().offset == Window::at(Window::kBase + 20));
+    CHECK(w.f.bounds(w.blocks[1]).top == 0);
+    CHECK(pixel(render(w.f.tree, 20, 40), 20, 10, 10) == "0 255 0 255");
+
+    // A new base leaves the offset as it is, and moves what is laid out under it.
+    w.place(Window::kBase + 20);
+    w.f.layout(px(20, 40));
+    CHECK(prLayoutNodeScroll(w.f.tree, w.s) == Window::at(Window::kBase + 20));
+    CHECK(w.f.bounds(w.blocks[0]).top == 0);
+    CHECK(pixel(render(w.f.tree, 20, 40), 20, 10, 10) == "255 0 0 255");
+
+    // Past what is laid out, the offset holds, and the container shows the end of what it lays out.
+    prLayoutNodeSetScroll(w.f.tree, w.s, Window::at(Window::kBase + 1000));
+    CHECK(w.info().offset == Window::at(Window::kBase + 1000));
+    CHECK(w.f.bounds(w.blocks[2]).top == 0);
+    Array<uint8_t> past = render(w.f.tree, 20, 40);
+    CHECK(pixel(past, 20, 10, 10) == "0 0 255 255");
+    CHECK(pixel(past, 20, 10, 30) == "255 255 255 255");
+
+    // The tree gives a scene the offset in the longer content, and a scene played at an offset shows the window there.
+    const PrLayoutScene* scene = prLayoutTreeScene(w.f.tree);
+    Array<PrLayoutSceneScroll> scrolls = treeScrolls(w.f.tree, scene);
+    REQUIRE(scrolls.count() == 2);
+    CHECK(scrolls[1].offset == Window::at(Window::kBase + 1000));
+    PrLayoutSceneScroll offset{w.s, Window::at(Window::kBase + 30)};
+    PrLayoutScenePlayOptions options = prLayoutScenePlayOptionsDefault();
+    options.scrolls = &offset;
+    options.scrollCount = 1;
+    PrDrawList* list = prDrawListCreate();
+    prLayoutScenePlay(scene, list, &options);
+    Array<uint8_t> played(20 * 40 * 4);
+    PrDrawRenderer* renderer = prDrawCpuCreate(harnessMemoryDevice(), nullptr);
+    PrPixels into{played.data(), size_t(20) * 4, {20, 40}};
+    REQUIRE(prDrawRendererRenderPixels(renderer, list, into, PrPixelFormat_Rgba8) == PrStatus_Ok);
+    prDrawRendererDestroy(renderer);
+    prDrawListRelease(list);
+    prLayoutSceneRelease(scene);
+    CHECK(pixel(played, 20, 10, 5) == "255 0 0 255");
+    CHECK(pixel(played, 20, 10, 15) == "0 255 0 255");
+    CHECK(verified(w.f.tree));
+
+    // As the whole content again, the container scrolls over what it lays out.
+    prLayoutNodeSetVirtualScroll(w.f.tree, w.s, PrLayoutVirtualScroll{});
+    info = w.info();
+    CHECK(info.range.bottom == Window::at(40).y);
+    CHECK(info.offset == Window::at(40));
+    CHECK(verified(w.f.tree));
+}
+
+TEST_CASE("a change to the longer content makes a new scene, and records nothing") {
+    Window w;
+    const PrLayoutScene* before = prLayoutTreeScene(w.f.tree);
+    w.place(Window::kBase);
+    const PrLayoutScene* same = prLayoutTreeScene(w.f.tree);
+    CHECK(same == before);
+    prLayoutSceneRelease(same);
+    w.place(Window::kBase + 20);
+    const PrLayoutScene* after = prLayoutTreeScene(w.f.tree);
+    CHECK(after != before);
+    CHECK(prLayoutTreeStats(w.f.tree).layersRecorded == 0);
+    prLayoutSceneRelease(after);
+    prLayoutSceneRelease(before);
+    CHECK(verified(w.f.tree));
+}
+
+TEST_CASE("a window's scrollbar places its thumb over the longer content") {
+    Window w(100, 100);
+    prLayoutNodeSetScroll(w.f.tree, w.s, Window::at((Window::kLong - 100) / 2));
+    render(w.f.tree, 100, 100);
+    // The overlay's thumb is as short as a thumb gets, and halfway along its track.
+    PrLayoutScrollbarHit hit{};
+    REQUIRE(prLayoutNodeScrollbarHit(w.f.tree, w.s, px(96, 50), &hit));
+    CHECK(hit.part == PrLayoutScrollbarPart_Thumb);
+    CHECK(hit.thumbCenter == doctest::Approx(50).epsilon(0.02));
+    CHECK(hit.perPx > 1'000'000);
+}
+
+TEST_CASE("the compositor scrolls a window past what it lays out, and gives its client the movement in the longer content") {
+    Window w;
+    prLayoutNodeSetScroll(w.f.tree, w.s, Window::at(Window::kBase));
+    Host host;
+    PrLayoutCompositorDesc desc{.context = &host, .clock = &host.clock, .present = hostPresent, .target = hostTarget};
+    PrLayoutCompositor* compositor = prLayoutCompositorCreate(&desc);
+    const PrLayoutScene* scene = prLayoutTreeScene(w.f.tree);
+    commitTree(compositor, w.f.tree, scene, 0, 0);
+    prLayoutSceneRelease(scene);
+    // What is laid out reaches 40px past the base. The compositor goes on past it, over the longer content.
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 30), PrLayoutWheelPhase_Unknown, false,
+            prClockNow(&host.clock)));
+    }
+    Array<PrLayoutScroll> taken;
+    PrLayoutScrollFn record = [](void* PR_NULLABLE context, const PrLayoutScroll* scroll) {
+        static_cast<Array<PrLayoutScroll>*>(context)->push(*scroll);
+    };
+    prLayoutCompositorTakeScrolls(compositor, &kPresented, 1, record, &taken);
+    REQUIRE(taken.count() == 1);
+    CHECK(taken[0].node == w.s);
+    CHECK(taken[0].delta == Window::at(90));
+    prLayoutCompositorDestroy(compositor);
+}
+
+TEST_CASE("scroll anchoring passes over a window, and an erased window leaves nothing behind") {
+    // The window is at the start of the longer content, where anchoring could move it.
+    Window w;
+    w.place(0);
+    prLayoutNodeSetScroll(w.f.tree, w.s, Window::at(20));
+    w.f.layout(px(20, 40));
+    prLayoutNodeSetStyle(w.f.tree, w.blocks[0], w.f.style(block(30)));
+    w.f.layout(px(20, 40));
+    CHECK(prLayoutNodeScroll(w.f.tree, w.s) == Window::at(20));
+    CHECK(w.f.bounds(w.blocks[1]).top == 10);
+    PrLayoutScrollAdjustment adjustment{};
+    CHECK(prLayoutTreeTakeScrollAdjustments(w.f.tree, &adjustment, 1) == 0);
+
+    prLayoutTreeErase(w.f.tree, w.s);
+    PrLayoutBoxStyle scroller = block(40);
+    scroller.overflowY = PrLayoutOverflow_Scroll;
+    PrLayoutNode again = w.f.element(prLayoutTreeRoot(w.f.tree), scroller);
+    w.f.element(again, block(60));
+    w.f.layout(px(20, 40));
+    PrLayoutScrollInfo info{};
+    REQUIRE(prLayoutNodeScrollInfo(w.f.tree, again, &info));
+    CHECK(info.range.bottom == Window::at(20).y);
+    CHECK(prLayoutNodeScroll(w.f.tree, again) == PrLayoutScrollVec{});
+    CHECK(verified(w.f.tree));
 }
 
 TEST_CASE("overscroll behavior applies along each scrollable axis of a scroll container, whether or not a user scrolls it") {
@@ -4331,8 +5211,8 @@ TEST_CASE("overscroll behavior applies along each scrollable axis of a scroll co
     REQUIRE(prLayoutNodeScrollInfo(f.tree, s, &info));
     CHECK(info.chainAxes == PrLayoutScrollFlag_Y);
     CHECK(prLayoutUnitToPx(info.content.bottom) == 30);
-    CHECK(info.range.top.raw == 0);
-    CHECK(info.range.bottom.raw == 0);
+    CHECK(info.range.top == 0);
+    CHECK(info.range.bottom == 0);
 }
 
 TEST_CASE("a scroll container keeps room for its scrollbars between its borders and its padding, as wide as set") {
@@ -4480,7 +5360,7 @@ TEST_CASE("the viewport keeps room for the scrollbars of the root's overflow, an
     CHECK(prLayoutVecToPx(info.extent) == PrVec2{200, 100});
     CHECK(prLayoutVecToPx(info.portExtent) == PrVec2{185, 100});
     CHECK(info.scrollbars == PrLayoutScrollFlag_Y);
-    CHECK(prLayoutUnitToPx(info.range.bottom) == 900);
+    CHECK(prLayoutScrollRangeToPx(info.range).bottom == 900);
     CHECK(width(prLayoutNodeBounds(f.tree, root, PrLayoutCoordinates_Layout)) == 185);
     CHECK(verified(f.tree));
     // A viewport that shows no scrollbars lays the root out in all of it.
@@ -4495,6 +5375,45 @@ TEST_CASE("the viewport keeps room for the scrollbars of the root's overflow, an
     f.layout(px(200, 100));
     CHECK(prLayoutVecToPx(scrollInfo(f, kPrLayoutNodeNone).portExtent) == PrVec2{200, 100});
     CHECK(verified(f.tree));
+}
+
+TEST_CASE("a compositor wants a frame when a scrolled container's scrollbar fades, and none once it has faded") {
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    PrLayoutBoxStyle scroller = block(10);
+    scroller.overflowY = PrLayoutOverflow_Scroll;
+    PrLayoutNode s = f.element(root, scroller);
+    f.element(s, block(10));
+    f.element(s, block(10));
+    prLayoutTreeSetScrollbarKind(f.tree, PrLayoutScrollbarKind_Overlay);
+    prLayoutTreeSetScrollbarsWhileActive(f.tree, true);
+    f.layout(px(20, 20));
+    Host host;
+    PrLayoutCompositorDesc desc{.context = &host, .clock = &host.clock, .present = hostPresent, .target = hostTarget};
+    PrLayoutCompositor* compositor = prLayoutCompositorCreate(&desc);
+    const PrLayoutScene* scene = prLayoutTreeScene(f.tree);
+    commitTree(compositor, f.tree, scene, 0, 0);
+    prLayoutSceneRelease(scene);
+    prLayoutCompositorFrame(compositor);
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 5), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock)));
+    prLayoutCompositorFrame(compositor);
+    CHECK_FALSE(prLayoutCompositorWantsFrame(compositor));
+    // The scroll shows the scrollbar, which fades at the time that the compositor names, and from then a frame is
+    // wanted until it has faded.
+    CHECK(prLayoutCompositorScrollbarShows(compositor, 0, s));
+    PrClockTime fade = prLayoutCompositorFrameTime(compositor);
+    REQUIRE_FALSE(prClockTimeIsNone(fade));
+    host.now = fade - host.clock.at(0);
+    CHECK(prLayoutCompositorWantsFrame(compositor));
+    for (uint32_t i = 0; i < 100 && !prClockTimeIsNone(prLayoutCompositorFrameTime(compositor)); ++i) {
+        double at = prLayoutCompositorFrameTime(compositor) - host.clock.at(0);
+        host.now = at > host.now + 16 ? at : host.now + 16;
+        prLayoutCompositorFrame(compositor);
+    }
+    CHECK(prClockTimeIsNone(prLayoutCompositorFrameTime(compositor)));
+    CHECK_FALSE(prLayoutCompositorWantsFrame(compositor));
+    prLayoutCompositorDestroy(compositor);
 }
 
 TEST_CASE("a compositor scrolls what a user scrolls, and hands the offsets back") {
@@ -4512,7 +5431,7 @@ TEST_CASE("a compositor scrolls what a user scrolls, and hands the offsets back"
     Host host;
     PrLayoutCompositorDesc desc{
         .context = &host,
-        .now = hostNow,
+        .clock = &host.clock,
         .present = hostPresent,
         .target = hostTarget,
         .wantFrame = hostWantFrame,
@@ -4532,14 +5451,28 @@ TEST_CASE("a compositor scrolls what a user scrolls, and hands the offsets back"
     CHECK(pixel(host.pixels, 20, 5, 5) == "255 0 0 255");
     CHECK_FALSE(prLayoutCompositorWantsFrame(compositor));
 
+    // A pointer that stays off the scrollbars wants no frame, and one that reaches or leaves them does.
+    prLayoutCompositorNoteScrollbarPointer(compositor, 0, kPrLayoutNodeNone, 0, 0, 0);
+    CHECK_FALSE(prLayoutCompositorWantsFrame(compositor));
+    prLayoutCompositorNoteScrollbarPointer(compositor, 0, s, PrLayoutScrollFlag_Y, 0, 0);
+    CHECK(prLayoutCompositorWantsFrame(compositor));
+    prLayoutCompositorFrame(compositor);
+    prLayoutCompositorNoteScrollbarPointer(compositor, 0, s, PrLayoutScrollFlag_Y, 0, 0);
+    CHECK_FALSE(prLayoutCompositorWantsFrame(compositor));
+    prLayoutCompositorNoteScrollbarPointer(compositor, 0, kPrLayoutNodeNone, 0, 0, 0);
+    CHECK(prLayoutCompositorWantsFrame(compositor));
+    prLayoutCompositorFrame(compositor);
+    CHECK(host.wanted == 3);
+
     // The wheel over the container scrolls it, and past its range, scrolls the viewport around it. The scroll wants a
     // frame to show it, and a scroll that moves nothing does not.
     CHECK_FALSE(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, -15), PrLayoutWheelPhase_Unknown, false,
-        host.now));
-    CHECK(host.wanted == 1);
-    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 15), PrLayoutWheelPhase_Unknown, false, host.now));
+        prClockNow(&host.clock)));
+    CHECK(host.wanted == 3);
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 15), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock)));
     CHECK(prLayoutCompositorWantsFrame(compositor));
-    CHECK(host.wanted == 2);
+    CHECK(host.wanted == 4);
     prLayoutCompositorFrame(compositor);
     CHECK_FALSE(prLayoutCompositorWantsFrame(compositor));
     CHECK(pixel(host.pixels, 20, 5, 5) == "0 0 0 0");
@@ -4557,13 +5490,13 @@ TEST_CASE("a compositor scrolls what a user scrolls, and hands the offsets back"
     } taken{f.tree, 0};
     PrLayoutScrollFn apply = [](void* PR_NULLABLE context, const PrLayoutScroll* scroll) {
         Taken* t = static_cast<Taken*>(context);
-        prLayoutNodeSetScroll(t->tree, scroll->node, scroll->offset);
+        addScroll(t->tree, scroll);
         ++t->count;
     };
     uint32_t applied = prLayoutCompositorTakeScrolls(compositor, &kPresented, 1, apply, &taken);
     CHECK(taken.count == 2);
-    CHECK(prLayoutUnitToPx(prLayoutNodeScroll(f.tree, s).y) == 10.0f);
-    CHECK(prLayoutUnitToPx(prLayoutNodeScroll(f.tree, kPrLayoutNodeNone).y) == 5.0f);
+    CHECK(scrollOf(f.tree, s).y == 10.0f);
+    CHECK(scrollOf(f.tree, kPrLayoutNodeNone).y == 5.0f);
 
     // A commit after the client applied them gives the client's offsets, which are the same.
     commit(applied);
@@ -4571,15 +5504,15 @@ TEST_CASE("a compositor scrolls what a user scrolls, and hands the offsets back"
     CHECK(prLayoutCompositorStats(compositor).scrolled == 0);
     CHECK(pixel(host.pixels, 20, 5, 0) == "0 255 0 255");
 
-    // The client's own scroll shows with no scene committed: the container is back at the top.
-    prLayoutNodeSetScroll(f.tree, s, px(0, 0));
-    PrLayoutSceneScroll back{s, px(0, 0)};
-    prLayoutCompositorSetScrolls(compositor, 0, &back, 1, applied);
+    // The client's own scroll shows with its next commit, of the same scene: the container is back at the top. It is a
+    // change of what the commit shows, and no scroll of the compositor's.
+    prLayoutNodeSetScroll(f.tree, s, scrollPx(0, 0));
     uint32_t commits = prLayoutCompositorStats(compositor).commits;
+    commit(applied);
     prLayoutCompositorFrame(compositor);
     CHECK(pixel(host.pixels, 20, 5, 0) == "255 0 0 255");
-    CHECK(prLayoutCompositorStats(compositor).commits == commits);
-    CHECK(prLayoutCompositorStats(compositor).scrolls == 2);
+    CHECK(prLayoutCompositorStats(compositor).commits == commits + 1);
+    CHECK(prLayoutCompositorStats(compositor).scrolls == 1);
     prLayoutCompositorDestroy(compositor);
 }
 
@@ -4599,7 +5532,7 @@ TEST_CASE("content far down a document paints, places and hits as it does at the
             f.text(content, "Ag");
             f.element(root, block(40));
             f.layout(px(40, 40));
-            prLayoutNodeSetScroll(f.tree, kPrLayoutNodeNone, px(0, spacer));
+            prLayoutNodeSetScroll(f.tree, kPrLayoutNodeNone, scrollPx(0, spacer));
         }
     };
     Page top(0);
@@ -4639,12 +5572,12 @@ TEST_CASE("a compositor shows an embedded scene in its slot, and scrolls into it
     PrLayoutDecorationStyle greenFill = background(PrColor{0, 1, 0, 1});
     prLayoutNodeCreateElement(inner, innerRoot, document.style(block(10), &redFill));
     prLayoutNodeCreateElement(inner, innerRoot, document.style(block(10), &greenFill));
-    PrLayoutRoot innerViewport{innerRoot, px(20, 10)};
-    prLayoutTreeLayout(inner, &innerViewport, 1);
+    PrLayoutViewport innerViewport{.root = innerRoot, .extent = px(20, 10)};
+    prLayoutTreeLayout(inner, &innerViewport, nullptr, 0);
     const PrLayoutScene* innerScene = prLayoutTreeScene(inner);
 
     Host host;
-    PrLayoutCompositorDesc desc{.context = &host, .now = hostNow, .present = hostPresent, .target = hostTarget};
+    PrLayoutCompositorDesc desc{.context = &host, .clock = &host.clock, .present = hostPresent, .target = hostTarget};
     PrLayoutCompositor* compositor = prLayoutCompositorCreate(&desc);
     commitTree(compositor, f.tree, outer, 0, 0);
     commitTree(compositor, inner, innerScene, 7, 0);
@@ -4653,36 +5586,131 @@ TEST_CASE("a compositor shows an embedded scene in its slot, and scrolls into it
     CHECK(pixel(host.pixels, 20, 5, 8) == "255 0 0 255");
 
     // A scroll over the slot scrolls the embedded document, and what it cannot take scrolls the document around it.
-    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 8), px(0, 10), PrLayoutWheelPhase_Unknown, false, host.now));
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 8), px(0, 10), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock)));
     prLayoutCompositorFrame(compositor);
     CHECK(pixel(host.pixels, 20, 5, 8) == "0 255 0 255");
     // A later gesture, after a pause, chains past the embedded document at its end.
     host.now += kPrLayoutWheelSequenceGap + 1;
-    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 8), px(0, 4), PrLayoutWheelPhase_Unknown, false, host.now));
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 8), px(0, 4), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock)));
     struct Taken {
-        PrLayoutVec outer;
-        PrLayoutVec inner;
+        PrLayoutScrollVec outer;
+        PrLayoutScrollVec inner;
     } taken{};
     // Each client takes the offsets of its own contents.
     const uint64_t both[] = {0, 7};
     prLayoutCompositorTakeScrolls(compositor, &both[1], 1, [](void* PR_NULLABLE context, const PrLayoutScroll* scroll) {
-        static_cast<Taken*>(context)->inner = scroll->offset;
+        static_cast<Taken*>(context)->inner = scroll->delta;
     }, &taken);
-    CHECK(taken.inner == px(0, 10));
-    CHECK(taken.outer == px(0, 0));
+    CHECK(taken.inner == scrollPx(0, 10));
+    CHECK(taken.outer == scrollPx(0, 0));
     prLayoutCompositorTakeScrolls(compositor, both, 2, [](void* PR_NULLABLE context, const PrLayoutScroll* scroll) {
         Taken* t = static_cast<Taken*>(context);
-        (scroll->embed == 7 ? t->inner : t->outer) = scroll->offset;
+        (scroll->embed == 7 ? t->inner : t->outer) = scroll->delta;
     }, &taken);
-    CHECK(taken.outer == px(0, 4));
+    CHECK(taken.outer == scrollPx(0, 4));
 
     // A slot whose content is dropped shows nothing.
-    prLayoutCompositorRemove(compositor, 7);
+    removeContent(compositor, 7);
     prLayoutCompositorFrame(compositor);
     CHECK(pixel(host.pixels, 20, 5, 5) == "0 0 0 0");
     prLayoutCompositorDestroy(compositor);
     prLayoutSceneRelease(outer);
     prLayoutSceneRelease(innerScene);
+}
+
+TEST_CASE("a commit is one frame of the client: its scenes and its removals show together") {
+    // A slot of the presented scene that embeds 7, red in its first scene and green in its second.
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    PrLayoutBoxStyle slotBox = block();
+    slotBox.width = prLayoutLengthPx(20);
+    slotBox.height = prLayoutLengthPx(10);
+    PrLayoutNode slot = replaced(f, root, slotBox, prLayoutNaturalSizeNone());
+    PrLayoutContent embedded{};
+    embedded.kind = PrLayoutContentKind_Embed;
+    embedded.embed = 7;
+    prLayoutNodeSetContent(f.tree, slot, &embedded);
+    f.layout(px(20, 10));
+    const PrLayoutScene* outer = prLayoutTreeScene(f.tree);
+    Fixture document;
+    PrLayoutTree* inner = document.tree;
+    PrLayoutNode innerRoot = prLayoutNodeCreateElement(inner, kPrLayoutNodeNone, document.style(block()));
+    PrLayoutDecorationStyle redFill = background(PrColor{1, 0, 0, 1});
+    PrLayoutNode box = prLayoutNodeCreateElement(inner, innerRoot, document.style(block(10), &redFill));
+    PrLayoutViewport innerViewport{.root = innerRoot, .extent = px(20, 10)};
+    prLayoutTreeLayout(inner, &innerViewport, nullptr, 0);
+    const PrLayoutScene* red = prLayoutTreeScene(inner);
+    PrLayoutDecorationStyle greenFill = background(PrColor{0, 1, 0, 1});
+    prLayoutNodeSetStyle(inner, box, document.style(block(10), &greenFill));
+    prLayoutTreeLayout(inner, &innerViewport, nullptr, 0);
+    const PrLayoutScene* green = prLayoutTreeScene(inner);
+
+    Host host;
+    PrLayoutCompositorDesc desc{
+        .context = &host,
+        .clock = &host.clock,
+        .present = hostPresent,
+        .target = hostTarget,
+        .wantFrame = hostWantFrame,
+    };
+    PrLayoutCompositor* compositor = prLayoutCompositorCreate(&desc);
+    PrLayoutCommitScene scenes[2] = {
+        {.embed = 0, .scene = outer, .transform = prAffine2Identity()},
+        {.embed = 7, .scene = red, .transform = prAffine2Identity()},
+    };
+    PrLayoutCommit commit{.scenes = scenes, .sceneCount = 2};
+    prLayoutCompositorCommit(compositor, &commit);
+    CHECK(host.wanted == 1);
+    prLayoutCompositorFrame(compositor);
+    CHECK(pixel(host.pixels, 20, 5, 5) == "255 0 0 255");
+    CHECK(prLayoutCompositorStats(compositor).commits == 2);
+
+    // A commit that changes only the embedded content changes one scene, and the presented scene, the same as the last
+    // commit's, is no change.
+    scenes[1].scene = green;
+    prLayoutCompositorCommit(compositor, &commit);
+    CHECK(prLayoutCompositorStats(compositor).commits == 3);
+    prLayoutCompositorFrame(compositor);
+    CHECK(pixel(host.pixels, 20, 5, 5) == "0 255 0 255");
+
+    // A commit that drops the content leaves its slot empty in the frame that shows the commit's presented scene.
+    uint64_t dropped = 7;
+    PrLayoutCommit drop{.scenes = scenes, .sceneCount = 1, .removed = &dropped, .removedCount = 1};
+    prLayoutCompositorCommit(compositor, &drop);
+    CHECK(prLayoutCompositorWantsFrame(compositor));
+    CHECK(prLayoutCompositorStats(compositor).removals == 1);
+    prLayoutCompositorFrame(compositor);
+    CHECK(pixel(host.pixels, 20, 5, 5) == "0 0 0 0");
+    prLayoutCompositorDestroy(compositor);
+    prLayoutSceneRelease(outer);
+    prLayoutSceneRelease(red);
+    prLayoutSceneRelease(green);
+}
+
+TEST_CASE("a compositor says whether it holds scrolls that a client has not taken") {
+    Fixture f;
+    PrLayoutNode root = f.element(kPrLayoutNodeNone, block());
+    f.element(root, block(40));
+    f.layout(px(20, 20));
+    Host host;
+    PrLayoutCompositorDesc desc{.context = &host, .clock = &host.clock, .present = hostPresent, .target = hostTarget};
+    PrLayoutCompositor* compositor = prLayoutCompositorCreate(&desc);
+    const PrLayoutScene* scene = prLayoutTreeScene(f.tree);
+    commitTree(compositor, f.tree, scene, 0, 0);
+    prLayoutSceneRelease(scene);
+    const uint64_t other = 3;
+    CHECK_FALSE(prLayoutCompositorHasScrolls(compositor, &kPresented, 1));
+    CHECK(prLayoutCompositorScrollAt(compositor, 0, px(5, 5), px(0, 5), PrLayoutWheelPhase_Unknown, false,
+        prClockNow(&host.clock)));
+    CHECK(prLayoutCompositorHasScrolls(compositor, &kPresented, 1));
+    // Another client's contents hold none.
+    CHECK_FALSE(prLayoutCompositorHasScrolls(compositor, &other, 1));
+    PrLayoutScrollFn ignore = [](void* PR_NULLABLE, const PrLayoutScroll*) {};
+    prLayoutCompositorTakeScrolls(compositor, &kPresented, 1, ignore, nullptr);
+    CHECK_FALSE(prLayoutCompositorHasScrolls(compositor, &kPresented, 1));
+    prLayoutCompositorDestroy(compositor);
 }
 
 TEST_CASE("a compositor wants frames for the contents that its presented scene shows, and for no others") {
@@ -4705,18 +5733,18 @@ TEST_CASE("a compositor wants frames for the contents that its presented scene s
     PrLayoutNode innerRoot = prLayoutNodeCreateElement(inner, kPrLayoutNodeNone, document.style(block()));
     PrLayoutDecorationStyle redFill = background(PrColor{1, 0, 0, 1});
     PrLayoutNode red = prLayoutNodeCreateElement(inner, innerRoot, document.style(block(10), &redFill));
-    PrLayoutRoot innerViewport{innerRoot, px(20, 10)};
-    prLayoutTreeLayout(inner, &innerViewport, 1);
+    PrLayoutViewport innerViewport{.root = innerRoot, .extent = px(20, 10)};
+    prLayoutTreeLayout(inner, &innerViewport, nullptr, 0);
     const PrLayoutScene* first = prLayoutTreeScene(inner);
     PrLayoutDecorationStyle greenFill = background(PrColor{0, 1, 0, 1});
     prLayoutNodeSetStyle(inner, red, document.style(block(10), &greenFill));
-    prLayoutTreeLayout(inner, &innerViewport, 1);
+    prLayoutTreeLayout(inner, &innerViewport, nullptr, 0);
     const PrLayoutScene* second = prLayoutTreeScene(inner);
 
     Host host;
     PrLayoutCompositorDesc desc{
         .context = &host,
-        .now = hostNow,
+        .clock = &host.clock,
         .present = hostPresent,
         .target = hostTarget,
         .wantFrame = hostWantFrame,
@@ -4748,9 +5776,9 @@ TEST_CASE("a compositor wants frames for the contents that its presented scene s
     CHECK_FALSE(prLayoutCompositorWantsFrame(compositor));
 
     // Dropping a content that no frame shows wants no frame either, and dropping the shown one does.
-    prLayoutCompositorRemove(compositor, 7);
+    removeContent(compositor, 7);
     CHECK_FALSE(prLayoutCompositorWantsFrame(compositor));
-    prLayoutCompositorRemove(compositor, 9);
+    removeContent(compositor, 9);
     CHECK(prLayoutCompositorWantsFrame(compositor));
     prLayoutCompositorDestroy(compositor);
     prLayoutSceneRelease(outer);
@@ -4834,7 +5862,7 @@ TEST_CASE("positioned boxes after the first that share a scroll container are hi
     PrLayoutNode inner = f.element(positioned, spanStyle);
     f.layout(px(400, 300));
     render(f.tree, 400, 300);
-    prLayoutNodeSetScroll(f.tree, view, PrLayoutVec{prLayoutUnitFromPx(0), prLayoutUnitFromPx(120)});
+    prLayoutNodeSetScroll(f.tree, view, scrollPx(0, 120));
     render(f.tree, 400, 300);
     CHECK(f.hit(PrVec2{100, 90}) == positioned);
     CHECK(f.hit(PrVec2{250, 90}) == inner);
@@ -4979,11 +6007,7 @@ TEST_CASE("text's baseline lands on a whole target pixel, and its glyphs keep th
     PrLayoutNode line = f.element(root, indented);
     f.text(line, "Ab");
     f.layout(px(100, 40));
-    PrDrawList* list = prDrawListCreate();
-    prLayoutTreePaint(f.tree, list);
-    Array<DrawnGlyph> drawn;
-    appendGlyphs(list, prDrawTransformFromDAffine2(PrDAffine2{1, 0, 0, 1, 0, 0}), drawn);
-    prDrawListRelease(list);
+    Array<DrawnGlyph> drawn = drawnGlyphs(f.tree);
     REQUIRE(drawn.count() == 2);
     CHECK(drawn[0].x == doctest::Approx(0.25));
     for (const DrawnGlyph& glyph : drawn)
@@ -5033,14 +6057,14 @@ TEST_CASE("a scroll offset plays rounded to whole target pixels, and records not
     f.layout(px(10, 20));
     render(f.tree, 10, 20);
     // 2.5 rounds to 3, so the red box covers the pixels above 7 whole.
-    prLayoutNodeSetScroll(f.tree, s, px(0, 2.5f));
+    prLayoutNodeSetScroll(f.tree, s, scrollPx(0, 2.5f));
     Array<uint8_t> pixels = render(f.tree, 10, 20);
     CHECK(prLayoutTreeStats(f.tree).layersRecorded == 0);
     CHECK(pixel(pixels, 10, 5, 6) == "255 0 0 255");
     CHECK(pixel(pixels, 10, 5, 7) == "0 255 0 255");
     PrLayoutScrollInfo info{};
     REQUIRE(prLayoutNodeScrollInfo(f.tree, s, &info));
-    CHECK(info.offset == px(0, 2.5f));
+    CHECK(info.offset == scrollPx(0, 2.5f));
 }
 
 TEST_CASE("replaced content fills its content box's snapped edges") {
@@ -5121,35 +6145,39 @@ TEST_CASE("scrollbars that show while active show as their container scrolls, li
     PrLayoutScrollbarActivity* activity = prLayoutScrollbarActivityCreate();
     prLayoutScrollbarActivitySetWhileActive(activity, true);
     PrLayoutNode node = 7;
-    PrLayoutSceneScroll scroll{node, px(0, 0)};
+    PrLayoutSceneScroll scroll{node, scrollPx(0, 0)};
     float rest = 0;
-    double next = 0;
+    PrClockTime next{};
     PrLayoutScrollbarState state{};
     // A container's first frame is not activity.
-    prLayoutScrollbarActivityNoteScrolls(activity, &scroll, 1, 0);
-    CHECK(prLayoutScrollbarActivityStates(activity, 0, &state, 1, &rest, &next) == 0);
+    prLayoutScrollbarActivityNoteScrolls(activity, &scroll, 1, manualTime(0));
+    CHECK(prLayoutScrollbarActivityStates(activity, manualTime(0), &state, 1, &rest, &next) == 0);
     CHECK(rest == 0);
-    CHECK_FALSE(prLayoutScrollbarActivityShows(activity, node, 0));
-    scroll.offset = px(0, 10);
-    prLayoutScrollbarActivityNoteScrolls(activity, &scroll, 1, 1);
-    REQUIRE(prLayoutScrollbarActivityStates(activity, 1, &state, 1, &rest, &next) == 1);
+    CHECK_FALSE(prLayoutScrollbarActivityShows(activity, node, manualTime(0)));
+    scroll.offset = scrollPx(0, 10);
+    prLayoutScrollbarActivityNoteScrolls(activity, &scroll, 1, manualTime(1000));
+    REQUIRE(prLayoutScrollbarActivityStates(activity, manualTime(1000), &state, 1, &rest, &next) == 1);
     CHECK(state.opacity == 1);
-    CHECK(next == doctest::Approx(1 + kPrLayoutScrollbarLinger));
+    CHECK(next == manualTime(1000) + kPrLayoutScrollbarLinger);
     // Halfway through the fade.
-    double half = 1 + kPrLayoutScrollbarLinger + kPrLayoutScrollbarFade / 2;
+    PrClockTime half = manualTime(1000) + kPrLayoutScrollbarLinger + kPrLayoutScrollbarFade / 2;
     REQUIRE(prLayoutScrollbarActivityStates(activity, half, &state, 1, &rest, &next) == 1);
     CHECK(state.opacity == doctest::Approx(0.5));
     CHECK(next == half);
-    CHECK(prLayoutScrollbarActivityStates(activity, 3, &state, 1, &rest, &next) == 0);
-    CHECK(next == 0);
-    // The pointer on a scrollbar shows it, and it lingers once the pointer leaves.
-    prLayoutScrollbarActivityNotePointer(activity, node, PrLayoutScrollFlag_Y, 0, 0, 5);
-    REQUIRE(prLayoutScrollbarActivityStates(activity, 9, &state, 1, &rest, &next) == 1);
+    CHECK(prLayoutScrollbarActivityStates(activity, manualTime(3000), &state, 1, &rest, &next) == 0);
+    CHECK(prClockTimeIsNone(next));
+    // The pointer on a scrollbar shows it, and it lingers once the pointer leaves. A note that moves the pointer
+    // nowhere new changes nothing.
+    CHECK_FALSE(prLayoutScrollbarActivityNotePointer(activity, kPrLayoutNodeNone, 0, 0, 0, manualTime(4000)));
+    CHECK(prLayoutScrollbarActivityNotePointer(activity, node, PrLayoutScrollFlag_Y, 0, 0, manualTime(5000)));
+    CHECK_FALSE(prLayoutScrollbarActivityNotePointer(activity, node, PrLayoutScrollFlag_Y, 0, 0, manualTime(5000)));
+    REQUIRE(prLayoutScrollbarActivityStates(activity, manualTime(9000), &state, 1, &rest, &next) == 1);
     CHECK(state.opacity == 1);
     CHECK(state.hovered == PrLayoutScrollFlag_Y);
-    prLayoutScrollbarActivityNotePointer(activity, kPrLayoutNodeNone, 0, 0, 0, 9);
-    CHECK(prLayoutScrollbarActivityShows(activity, node, 9 + kPrLayoutScrollbarLinger));
-    CHECK_FALSE(prLayoutScrollbarActivityShows(activity, node, 9 + kPrLayoutScrollbarLinger + kPrLayoutScrollbarFade));
+    CHECK(prLayoutScrollbarActivityNotePointer(activity, kPrLayoutNodeNone, 0, 0, 0, manualTime(9000)));
+    CHECK(prLayoutScrollbarActivityShows(activity, node, manualTime(9000) + kPrLayoutScrollbarLinger));
+    CHECK_FALSE(prLayoutScrollbarActivityShows(activity, node,
+        manualTime(9000) + kPrLayoutScrollbarLinger + kPrLayoutScrollbarFade));
     prLayoutScrollbarActivityDestroy(activity);
 }
 

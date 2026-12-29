@@ -19,16 +19,16 @@ namespace {
 
 // How long a frame waits for the compositor's callback before it runs anyway, as for a window that the compositor does
 // not show, and the period of the frames that nothing paces.
-constexpr double kCallbackTimeout = 0.1;
-constexpr double kFallbackPeriod = 1.0 / 60.0;
+constexpr double kCallbackTimeout = 100;
+constexpr double kFallbackPeriod = 1000.0 / 60.0;
 
 // The title bar of a custom title bar, in logical pixels, where the program draws the window's buttons.
 constexpr float kCustomTitleBarHeight = 32;
 
-// How soon after a press a popup opens for the press to grab the seat for it, in seconds. A popup that a press opens,
-// such as a menu, closes when the user presses outside the application, and one that opens on its own, such as a
+// How soon after a press a popup opens for the press to grab the seat for it, in milliseconds. A popup that a press
+// opens, such as a menu, closes when the user presses outside the application, and one that opens on its own, such as a
 // tooltip, takes no grab, which the compositor would refuse without a fresh press.
-constexpr double kPopupGrabSeconds = 0.5;
+constexpr double kPopupGrabMilliseconds = 500;
 
 // The fractional scale's denominator (fractional-scale-v1).
 constexpr float kFractionalDenominator = 120;
@@ -68,7 +68,7 @@ bool isFixed(const WaylandWindow* window) {
 }
 
 // The parameters of the window's frame now.
-PrAppFrame frameAt(WaylandWindow* window, double now) {
+PrAppFrame frameAt(WaylandWindow* window, PrClockTime now) {
     WaylandApp* app = appOf(window);
     PrAppFrame frame{};
     frame.time = now;
@@ -128,10 +128,10 @@ void runFrame(WaylandWindow* window) {
             wl_callback_destroy(window->callback);
         window->callback = wl_surface_frame(window->surface);
         wl_callback_add_listener(window->callback, &kCallbackListener, window);
-        window->callbackSince = appLinuxSecondsNow();
+        window->callbackSince = appLinuxNow();
     }
-    window->fallbackAt = 0;
-    appLinuxWindowRunFrame(window, frameAt(window, appLinuxSecondsNow()));
+    window->fallbackAt = prClockTimeNone();
+    appLinuxWindowRunFrame(window, frameAt(window, appLinuxNow()));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -227,7 +227,7 @@ void frameClose(libdecor_frame*, void* data) {
         return;
     PrAppEvent event{};
     event.kind = PrAppEventKind_CloseRequested;
-    event.time = appLinuxSecondsNow();
+    event.time = appLinuxNow();
     appLinuxDeliver(window, event);
 }
 
@@ -379,7 +379,7 @@ void popupDone(void* data, xdg_popup*) {
     WaylandWindow* window = static_cast<WaylandWindow*>(data);
     PrAppEvent event{};
     event.kind = PrAppEventKind_CloseRequested;
-    event.time = appLinuxSecondsNow();
+    event.time = appLinuxNow();
     appLinuxDeliver(window, event);
 }
 
@@ -413,16 +413,27 @@ xdg_positioner* positionerOf(WaylandWindow* window) {
     int32_t anchorHeight = int32_t(anchor.bottom - anchor.top);
     xdg_positioner_set_anchor_rect(positioner, int32_t(anchor.left), int32_t(anchor.top),
         anchorWidth > 0 ? anchorWidth : 1, anchorHeight > 0 ? anchorHeight : 1);
+    // The compositor's sides are left and right, so right-to-left content swaps After with Before, and Start with End
+    // along the anchor's width.
+    bool rightToLeft = placement.direction == PrAppLayoutDirection_RightToLeft;
+    bool beside = placement.side == PrAppPopupSide_After || placement.side == PrAppPopupSide_Before;
+    PrAppPopupAlign align = placement.align;
+    if (rightToLeft && !beside && align != PrAppPopupAlign_Center)
+        align = PrAppPopupAlign(align == PrAppPopupAlign_Start ? PrAppPopupAlign_End : PrAppPopupAlign_Start);
+    int32_t gap = int32_t(placement.gap);
+    int32_t offsetX = 0;
+    int32_t offsetY = 0;
     uint32_t edge = XDG_POSITIONER_ANCHOR_BOTTOM;
     uint32_t gravity = XDG_POSITIONER_GRAVITY_BOTTOM;
     switch (placement.side) {
         case PrAppPopupSide_Below:
         case PrAppPopupSide_Above: {
             bool below = placement.side == PrAppPopupSide_Below;
-            if (placement.align == PrAppPopupAlign_Start) {
+            offsetY = below ? gap : -gap;
+            if (align == PrAppPopupAlign_Start) {
                 edge = below ? XDG_POSITIONER_ANCHOR_BOTTOM_LEFT : XDG_POSITIONER_ANCHOR_TOP_LEFT;
                 gravity = below ? XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT : XDG_POSITIONER_GRAVITY_TOP_RIGHT;
-            } else if (placement.align == PrAppPopupAlign_End) {
+            } else if (align == PrAppPopupAlign_End) {
                 edge = below ? XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT : XDG_POSITIONER_ANCHOR_TOP_RIGHT;
                 gravity = below ? XDG_POSITIONER_GRAVITY_BOTTOM_LEFT : XDG_POSITIONER_GRAVITY_TOP_LEFT;
             } else {
@@ -432,11 +443,12 @@ xdg_positioner* positionerOf(WaylandWindow* window) {
             break;
         }
         default: {
-            bool after = placement.side == PrAppPopupSide_After;
-            if (placement.align == PrAppPopupAlign_Start) {
+            bool after = (placement.side == PrAppPopupSide_After) != rightToLeft;
+            offsetX = after ? gap : -gap;
+            if (align == PrAppPopupAlign_Start) {
                 edge = after ? XDG_POSITIONER_ANCHOR_TOP_RIGHT : XDG_POSITIONER_ANCHOR_TOP_LEFT;
                 gravity = after ? XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT : XDG_POSITIONER_GRAVITY_BOTTOM_LEFT;
-            } else if (placement.align == PrAppPopupAlign_End) {
+            } else if (align == PrAppPopupAlign_End) {
                 edge = after ? XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT : XDG_POSITIONER_ANCHOR_BOTTOM_LEFT;
                 gravity = after ? XDG_POSITIONER_GRAVITY_TOP_RIGHT : XDG_POSITIONER_GRAVITY_TOP_LEFT;
             } else {
@@ -456,7 +468,7 @@ xdg_positioner* positionerOf(WaylandWindow* window) {
     if ((placement.adjust & PrAppPopupAdjustFlag_Resize) != 0)
         adjust |= XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y;
     xdg_positioner_set_constraint_adjustment(positioner, adjust);
-    xdg_positioner_set_offset(positioner, int32_t(placement.offset.x), int32_t(placement.offset.y));
+    xdg_positioner_set_offset(positioner, offsetX, offsetY);
     return positioner;
 }
 
@@ -489,7 +501,7 @@ void makeRole(WaylandWindow* window) {
         if (layerParent != nullptr)
             zwlr_layer_surface_v1_get_popup(layerParent, window->popup);
         xdg_popup_add_listener(window->popup, &kPopupListener, window);
-        bool pressed = app->pressSerial != 0 && appLinuxSecondsNow() - app->pressTime <= kPopupGrabSeconds;
+        bool pressed = app->pressSerial != 0 && appLinuxNow() - app->pressTime <= kPopupGrabMilliseconds;
         if (pressed && app->seat != nullptr)
             xdg_popup_grab(window->popup, app->seat, app->pressSerial);
         window->width = window->floating.x;
@@ -697,7 +709,7 @@ void requestUnpacedFrame(PrAppWindow* base) {
     if (!appOf(window)->running)
         return;
     window->frameRequested = true;
-    window->fallbackAt = appLinuxSecondsNow();
+    window->fallbackAt = appLinuxNow();
 }
 
 } // namespace
@@ -800,7 +812,7 @@ void waylandWindowDestroy(PrAppWindow* base) {
 }
 
 PrAppFrame waylandFrameState(PrAppWindow* base) {
-    return frameAt(windowOf(base), appLinuxSecondsNow());
+    return frameAt(windowOf(base), appLinuxNow());
 }
 
 void waylandRequestFrame(PrAppWindow* base) {
@@ -886,13 +898,13 @@ float waylandScaleOf(const WaylandWindow* window) {
 }
 
 void waylandRunDueFrames(WaylandApp* app) {
-    double now = appLinuxSecondsNow();
+    PrClockTime now = appLinuxNow();
     RawArray<WaylandWindow*> due;
     RawArray<uint64_t> serials;
     for (uint32_t i = 0; i < app->windows.count; ++i) {
         WaylandWindow* window = static_cast<WaylandWindow*>(app->windows.data[i]);
         if (appLinuxWindowFrameAtDue(window, now)) {
-            window->frameAt = 0;
+            window->frameAt = prClockTimeNone();
             window->frameRequested = true;
         }
         if (!window->frameRequested || !window->shown || app->hidden)
@@ -903,14 +915,14 @@ void waylandRunDueFrames(WaylandApp* app) {
             // for its first configuration has none.
             if (!app->headless)
                 continue;
-            if (window->fallbackAt == 0) {
-                double next = window->lastFrame + kFallbackPeriod;
-                window->fallbackAt = next > now ? next : now;
+            if (prClockTimeIsNone(window->fallbackAt)) {
+                bool early = window->framed && window->lastFrame + kFallbackPeriod > now;
+                window->fallbackAt = early ? window->lastFrame + kFallbackPeriod : now;
             }
             ready = now >= window->fallbackAt;
         } else {
             ready = window->callback == nullptr || now >= window->callbackSince + kCallbackTimeout ||
-                (window->fallbackAt != 0 && now >= window->fallbackAt);
+                (!prClockTimeIsNone(window->fallbackAt) && now >= window->fallbackAt);
         }
         if (ready) {
             due.push(window);
@@ -925,24 +937,19 @@ void waylandRunDueFrames(WaylandApp* app) {
     serials.reset();
 }
 
-double waylandFrameDeadline(const WaylandApp* app) {
-    double deadline = -1;
-    auto earliest = [&](double time) {
-        if (time >= 0 && (deadline < 0 || time < deadline))
-            deadline = time;
-    };
+PrClockTime waylandFrameDeadline(const WaylandApp* app) {
+    PrClockTime deadline = prClockTimeNone();
+    auto earliest = [&](PrClockTime time) { deadline = prClockTimeEarliest(deadline, time); };
     for (uint32_t i = 0; i < app->windows.count; ++i) {
         const WaylandWindow* window = static_cast<const WaylandWindow*>(app->windows.data[i]);
-        if (window->frameAt != 0)
-            earliest(window->frameAt);
+        earliest(window->frameAt);
         if (!window->frameRequested || !window->shown || app->hidden)
             continue;
-        if (window->fallbackAt != 0)
-            earliest(window->fallbackAt);
+        earliest(window->fallbackAt);
         if (app->headless) {
-            earliest(window->lastFrame + kFallbackPeriod);
+            earliest(window->framed ? window->lastFrame + kFallbackPeriod : appLinuxNow());
         } else if (window->configured) {
-            earliest(window->callback == nullptr ? 0 : window->callbackSince + kCallbackTimeout);
+            earliest(window->callback == nullptr ? appLinuxNow() : window->callbackSince + kCallbackTimeout);
         }
     }
     return deadline;
@@ -968,7 +975,7 @@ void waylandClosePopups(WaylandApp* app, WaylandWindow* PR_NULLABLE except) {
             continue;
         PrAppEvent event{};
         event.kind = PrAppEventKind_CloseRequested;
-        event.time = appLinuxSecondsNow();
+        event.time = appLinuxNow();
         appLinuxDeliver(popups.data[i], event);
     }
     popups.reset();

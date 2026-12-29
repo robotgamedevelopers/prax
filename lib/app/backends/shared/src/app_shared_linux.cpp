@@ -4,10 +4,12 @@
 
 #include "pr/posix_string.h"
 #include "pr/string_ops.h"
+#include "pr/time.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/eventfd.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace pr_impl {
@@ -20,6 +22,14 @@ AppLinux* appOf(PrApp* app) {
 
 const AppLinux* appOf(const PrApp* app) {
     return static_cast<const AppLinux*>(app);
+}
+
+// The system time now, on the calendar.
+PrTimeSystem systemNow() {
+    timespec now{};
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0)
+        PR_FATAL("the system time is unavailable");
+    return prTimeSystemFromUnix(int64_t(now.tv_sec), uint32_t(now.tv_nsec));
 }
 
 // Calls the program with an event, as no other callback runs. A window that the program destroyed during the call is
@@ -60,7 +70,7 @@ void serviceWake(AppLinux* app) {
     if (app->running && app->wakePending.exchange(false)) {
         PrAppEvent event{};
         event.kind = PrAppEventKind_Wake;
-        event.time = appLinuxSecondsNow();
+        event.time = appLinuxNow();
         appLinuxDeliver(app, nullptr, event);
     }
 }
@@ -68,7 +78,7 @@ void serviceWake(AppLinux* app) {
 // Delivers the timers that are due. A timer that repeats is due again an interval later. The program may set or cancel
 // timers during each event, so the timers that are due are taken first, and each fires if it is still due.
 void serviceTimers(AppLinux* app) {
-    double now = appLinuxSecondsNow();
+    PrClockTime now = appLinuxNow();
     RawArray<uint64_t> due;
     for (uint32_t i = 0; i < app->timers.count; ++i) {
         if (app->timers.data[i].due <= now)
@@ -107,7 +117,7 @@ bool deliverChecked(AppLinuxWindow* window, const PrAppEvent& event) {
     return isOpen(app, window, serial);
 }
 
-PrAppEvent pointerEvent(AppLinuxWindow* window, PrAppEventKind kind, PrVec2 position, uint8_t button, double time) {
+PrAppEvent pointerEvent(AppLinuxWindow* window, PrAppEventKind kind, PrVec2 position, uint8_t button, PrClockTime time) {
     PrAppEvent event{};
     event.kind = kind;
     event.time = time;
@@ -215,8 +225,13 @@ constexpr CursorNames kCursorNames[PrAppCursor_Count] = {
 // ---------------------------------------------------------------------------------------------------------------------
 // The application
 
-double appLinuxSecondsNow() {
-    return prTimeMonotonicMilliseconds() / 1e3;
+PrClockTime appLinuxNow() {
+    // The clock's identity is one for the process.
+    static const PrClockId clock = prClockIdNew();
+    timespec now{};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        PR_FATAL("the monotonic clock is unavailable");
+    return PrClockTime{double(now.tv_sec) * 1e3 + double(now.tv_nsec) / 1e6, clock};
 }
 
 void appLinuxAppInit(AppLinux* app, const PrAppOptions* options, AppWindowFrameStateFn frameState) {
@@ -224,6 +239,13 @@ void appLinuxAppInit(AppLinux* app, const PrAppOptions* options, AppWindowFrameS
     app->wakeFn = appLinuxWake;
     app->cancelFn = appLinuxCancel;
     app->quitCancelFn = appLinuxQuitCancel;
+    app->requestQuitFn = appLinuxRequestQuit;
+    app->eventClock = PrClock{
+        .destroyFn = [](PrClock*) { PR_FATAL("an application frees its own clock"); },
+        .nowFn = [](const PrClock*) { return appLinuxNow(); },
+        .systemNowFn = [](const PrClock*) { return systemNow(); },
+    };
+    app->clock = &app->eventClock;
     app->setPresenceFn = appLinuxSetPresence;
     app->windowModelFn = appLinuxWindowModel;
     app->lifecycleFn = appLinuxLifecycle;
@@ -296,20 +318,18 @@ void appLinuxRunFinish(AppLinux* app) {
     prMutexUnlock(&app->soonLock);
 }
 
-void appLinuxPoll(AppLinux* app, struct pollfd* PR_NULLABLE fds, uint32_t count, double deadline) {
+void appLinuxPoll(AppLinux* app, struct pollfd* PR_NULLABLE fds, uint32_t count, PrClockTime deadline) {
     appLinuxService(app, appLinuxWait(app, fds, count, deadline));
 }
 
-bool appLinuxWait(AppLinux* app, struct pollfd* PR_NULLABLE fds, uint32_t count, double deadline) {
-    double now = appLinuxSecondsNow();
-    double until = deadline;
-    for (uint32_t i = 0; i < app->timers.count; ++i) {
-        if (until < 0 || app->timers.data[i].due < until)
-            until = app->timers.data[i].due;
-    }
+bool appLinuxWait(AppLinux* app, struct pollfd* PR_NULLABLE fds, uint32_t count, PrClockTime deadline) {
+    PrClockTime now = appLinuxNow();
+    PrClockTime until = deadline;
+    for (uint32_t i = 0; i < app->timers.count; ++i)
+        until = prClockTimeEarliest(until, app->timers.data[i].due);
     int timeout = -1;
-    if (until >= 0) {
-        double milliseconds = (until - now) * 1000.0;
+    if (!prClockTimeIsNone(until)) {
+        double milliseconds = until - now;
         // The wait rounds up, so that what it waits for has come when it returns.
         timeout = milliseconds <= 0 ? 0 : milliseconds > 1e9 ? 1000000000 : int(milliseconds) + 1;
     }
@@ -365,6 +385,11 @@ void appLinuxQuitCancel(PrApp* base) {
         app->quitCancelled = true;
 }
 
+// The event waits for a callback that runs, as every event does.
+void appLinuxRequestQuit(PrApp* base) {
+    appLinuxDeliverKind(appOf(base), PrAppEventKind_QuitRequested);
+}
+
 void appLinuxSetPresence(PrApp* base, PrAppPresence presence) {
     appOf(base)->presence = presence;
 }
@@ -386,7 +411,7 @@ void appLinuxTimerSet(PrApp* base, uint64_t tag, double delay, double interval) 
     if (!app->running)
         return;
     appLinuxTimerCancel(base, tag);
-    double due = appLinuxSecondsNow() + (delay > 0 ? delay : 0);
+    PrClockTime due = appLinuxNow() + (delay > 0 ? delay : 0);
     app->timers.push(AppLinuxTimer{.tag = tag, .due = due, .interval = interval > 0 ? interval : 0});
 }
 
@@ -428,7 +453,7 @@ void appLinuxDeliverKind(AppLinux* app, PrAppEventKind kind) {
         return;
     PrAppEvent event{};
     event.kind = kind;
-    event.time = appLinuxSecondsNow();
+    event.time = appLinuxNow();
     appLinuxDeliver(app, nullptr, event);
 }
 
@@ -618,7 +643,7 @@ void appLinuxWindowDragStart(PrAppWindow* base, const PrAppDragDesc*) {
     AppLinuxWindow* window = static_cast<AppLinuxWindow*>(base);
     PrAppEvent event{};
     event.kind = PrAppEventKind_DragEnd;
-    event.time = appLinuxSecondsNow();
+    event.time = appLinuxNow();
     event.drag.operation = PrAppDragOperation_None;
     appLinuxDeliver(window, event);
 }
@@ -671,11 +696,11 @@ bool appLinuxWindowRunFrame(AppLinuxWindow* window, const PrAppFrame& frame) {
     return open && appLinuxWindowIsOpen(app, window, serial);
 }
 
-bool appLinuxWindowFrameAtDue(const AppLinuxWindow* window, double now) {
-    return window->frameAt != 0 && window->frameAt <= now;
+bool appLinuxWindowFrameAtDue(const AppLinuxWindow* window, PrClockTime now) {
+    return !prClockTimeIsNone(window->frameAt) && window->frameAt <= now;
 }
 
-void appLinuxPointer(AppLinuxWindow* window, PrAppEventKind kind, PrVec2 position, uint8_t button, double time,
+void appLinuxPointer(AppLinuxWindow* window, PrAppEventKind kind, PrVec2 position, uint8_t button, PrClockTime time,
         PrVec2 movement) {
     AppLinux* app = window->app;
     uint64_t serial = window->serial;
@@ -687,7 +712,9 @@ void appLinuxPointer(AppLinuxWindow* window, PrAppEventKind kind, PrVec2 positio
     if (kind == PrAppEventKind_PointerDown) {
         PrVec2 offset = position - window->clickPoint;
         bool near = offset.x * offset.x + offset.y * offset.y <= kLinuxDoubleClickDistance * kLinuxDoubleClickDistance;
-        if (window->clicks != 0 && button == window->clickButton && time - window->clickTime <= kLinuxDoubleClickSeconds && near)
+        bool soon = window->clicks != 0 && !prClockTimeIsNone(window->clickTime) &&
+            time - window->clickTime <= kLinuxDoubleClickMilliseconds;
+        if (soon && button == window->clickButton && near)
             ++window->clicks;
         else
             window->clicks = 1;
@@ -716,7 +743,7 @@ void appLinuxPointer(AppLinuxWindow* window, PrAppEventKind kind, PrVec2 positio
 // ---------------------------------------------------------------------------------------------------------------------
 // Input
 
-void appLinuxPointerEnter(AppLinuxWindow* window, PrVec2 position, double time) {
+void appLinuxPointerEnter(AppLinuxWindow* window, PrVec2 position, PrClockTime time) {
     window->leavePending = false;
     if (window->pointerInside)
         return;
@@ -725,7 +752,7 @@ void appLinuxPointerEnter(AppLinuxWindow* window, PrVec2 position, double time) 
     appLinuxDeliver(window, pointerEvent(window, PrAppEventKind_PointerEnter, position, 0, time));
 }
 
-void appLinuxPointerLeave(AppLinuxWindow* window, double time) {
+void appLinuxPointerLeave(AppLinuxWindow* window, PrClockTime time) {
     if (!window->pointerInside)
         return;
     if (window->buttons != 0) {
@@ -737,7 +764,7 @@ void appLinuxPointerLeave(AppLinuxWindow* window, double time) {
     appLinuxDeliver(window, pointerEvent(window, PrAppEventKind_PointerLeave, window->pointer, 0, time));
 }
 
-void appLinuxScroll(AppLinuxWindow* window, PrVec2 delta, PrAppScrollUnit unit, double time) {
+void appLinuxScroll(AppLinuxWindow* window, PrVec2 delta, PrAppScrollUnit unit, PrClockTime time) {
     PrAppEvent event{};
     event.kind = PrAppEventKind_Scroll;
     event.time = time;
@@ -748,7 +775,7 @@ void appLinuxScroll(AppLinuxWindow* window, PrVec2 delta, PrAppScrollUnit unit, 
     appLinuxDeliver(window, event);
 }
 
-void appLinuxKey(AppLinuxWindow* window, uint32_t code, bool pressed, bool repeat, double time) {
+void appLinuxKey(AppLinuxWindow* window, uint32_t code, bool pressed, bool repeat, PrClockTime time) {
     AppLinux* app = window->app;
     AppLinuxKeyboard& keyboard = app->keyboard;
     PrAppModifierFlags modifiers = appLinuxKeyboardModifiers(keyboard);
@@ -794,7 +821,7 @@ void appLinuxKey(AppLinuxWindow* window, uint32_t code, bool pressed, bool repea
     appLinuxDeliver(window, text);
 }
 
-void appLinuxReleaseKeys(AppLinuxWindow* window, double time) {
+void appLinuxReleaseKeys(AppLinuxWindow* window, PrClockTime time) {
     AppLinux* app = window->app;
     uint64_t serial = window->serial;
     while (window->keysDown.count != 0) {
@@ -812,7 +839,7 @@ void appLinuxReleaseKeys(AppLinuxWindow* window, double time) {
     }
 }
 
-void appLinuxReleaseButtons(AppLinuxWindow* window, double time) {
+void appLinuxReleaseButtons(AppLinuxWindow* window, PrClockTime time) {
     AppLinux* app = window->app;
     uint64_t serial = window->serial;
     for (uint8_t button = 0; button < kLinuxPointerButtons; ++button) {

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "pr/base.h"
+#include "pr/file.h"
 #include "pr/font_set.h"
 #include "pr/status.h"
 #include "pr/string_view.h"
@@ -20,10 +21,10 @@ struct FontAndroidRefusal {
     uint32_t column;
 };
 
-// Creates the system from `root`'s etc/fonts.xml, whose files are in `root`'s fonts, or from the fonts in that
+// Creates the system from `root`'s etc/fonts.xml in `fs`, whose files are in `root`'s fonts, or from the fonts in that
 // directory if there is no fonts.xml. prFontAndroidCreate passes "/system". Returns null where prFontAndroidCreate
 // does, and then describes why in `*refusal` if it is not null.
-PrFontSystem* PR_NULLABLE fontAndroidCreateAt(PrStringView root, FontAndroidRefusal* PR_NULLABLE refusal);
+PrFontSystem* PR_NULLABLE fontAndroidCreateAt(PrFileSystem* fs, PrStringView root, FontAndroidRefusal* PR_NULLABLE refusal);
 
 } // namespace pr_impl
 

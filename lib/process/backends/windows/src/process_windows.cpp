@@ -542,9 +542,6 @@ PrStatus launch(PrProcessLauncher*, const PrProcessDesc* desc, PrProcess* PR_NUL
     return PrStatus_Ok;
 }
 
-// The seconds between 1601, where a FILETIME counts from, and the Unix epoch.
-constexpr double kFileTimeEpochSeconds = 11644473600.0;
-
 PrStatus launchDetached(PrProcessLauncher*, const PrProcessDesc* desc, PrStringView outputPath, uint32_t* id) {
     // The command line, the working directory, the environment block and the output's path, in UTF-16.
     RawArray<wchar_t> line;
@@ -567,10 +564,13 @@ PrStatus launchDetached(PrProcessLauncher*, const PrProcessDesc* desc, PrStringV
     SECURITY_ATTRIBUTES inherited{.nLength = sizeof(SECURITY_ATTRIBUTES), .bInheritHandle = TRUE};
     HANDLE input = INVALID_HANDLE_VALUE;
     HANDLE file = INVALID_HANDLE_VALUE;
+    // Whether the file was made for this launch, which removes it if the process does not start.
+    bool made = false;
     if (converted) {
         input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherited, OPEN_EXISTING, 0, nullptr);
         file = CreateFileW(output, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &inherited,
             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        made = file != INVALID_HANDLE_VALUE && GetLastError() != ERROR_ALREADY_EXISTS;
     }
     if (input != INVALID_HANDLE_VALUE && file != INVALID_HANDLE_VALUE) {
         HANDLE passed[2] = {input, file};
@@ -607,6 +607,8 @@ PrStatus launchDetached(PrProcessLauncher*, const PrProcessDesc* desc, PrStringV
     }
     closeHandle(&input);
     closeHandle(&file);
+    if (made && status != PrStatus_Ok)
+        DeleteFileW(output);
     line.reset();
     environment.reset();
     prMemoryFree(directory);
@@ -638,7 +640,7 @@ PrStatus launcherInfo(PrProcessLauncher*, uint32_t id, PrProcessInfoFlags flags,
         FILETIME user{};
         if (GetProcessTimes(process, &created, &exited, &kernel, &user)) {
             uint64_t ticks = (uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime;
-            out->started = double(ticks) / 1e7 - kFileTimeEpochSeconds;
+            out->started = prTimeSystemFromWindowsFileTime(ticks);
         }
     }
     CloseHandle(process);

@@ -1,11 +1,12 @@
 #include "tools/harness/harness.h"
 
-#include "pr/file.h"
 #include "pr/integer.h"
 #include "pr/memory.h"
+#include "pr/stdio.h"
 #include "pr/string_ops.h"
 
 #include "tools/harness/cpu_counters.h"
+#include "tools/harness/harness_clock.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -13,6 +14,8 @@
 
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
+
+using namespace harness;
 #endif
 
 using namespace pr;
@@ -43,7 +46,7 @@ void writeEscape(PrTextBuffer* out, uint32_t unit) {
 // program may write through either, and its output keeps the order that it wrote in.
 void writeOutput(PrStringView text) {
     fflush(stdout);
-    prFileStreamWrite(PrFileStream_Output, prStringBytes(text));
+    prStdioStreamWrite(PrStdioStream_Output, prStringBytes(text));
 }
 
 } // namespace
@@ -214,10 +217,16 @@ uint8_t harnessReadBound(PrStringView text) {
 
 HarnessCounters harnessCounters() {
     CpuCounters cpu = cpuCounters();
+    // The milliseconds count from the first reading, on the system's clock.
+    static const PrClockTime kFirst = prClockNow(systemClock());
     return HarnessCounters{
         cpu.instructions, cpu.cycles, cpu.performanceInstructions, cpu.performanceCycles,
-        cpu.energy, prTimeMonotonicMilliseconds(), 0, cpu.cpuMillis,
+        cpu.energy, prClockElapsed(systemClock(), kFirst), 0, cpu.cpuMillis,
     };
+}
+
+uint64_t harnessMemory() {
+    return processMemory();
 }
 
 HarnessCounters harnessSpent(const HarnessCounters& from, const HarnessCounters& to) {

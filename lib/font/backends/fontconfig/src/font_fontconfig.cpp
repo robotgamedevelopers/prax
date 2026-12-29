@@ -19,6 +19,7 @@ namespace {
 // The system's fonts, from the configuration that fontconfig loads. `lock` serializes the queries of the configuration,
 // which fontconfig may rescan as it answers them.
 struct FontconfigSystem : PrFontSystem {
+    PrFileSystem* fs;           // the file system that the fonts are files of
     FcConfig* config;
     PrMutex lock;
 };
@@ -69,11 +70,11 @@ PrRawString familyListed(FcPattern* font, FcPattern* listed, int before) {
 }
 
 // Adds the file of `font` to `set` as a file of `family`. Returns false if the font has no file.
-bool addFileOf(PrFontSet* set, FcPattern* font, PrStringView family) {
+bool addFileOf(FontconfigSystem* f, PrFontSet* set, FcPattern* font, PrStringView family) {
     FcChar8* file = nullptr;
     if (FcPatternGetString(font, FC_FILE, 0, &file) != FcResultMatch)
         return false;
-    prFontSetAddFileFamily(set, family, reinterpret_cast<const char*>(file));
+    prFontSetAddFileFamily(set, f->fs, family, reinterpret_cast<const char*>(file));
     return true;
 }
 
@@ -97,7 +98,7 @@ bool addFamily(PrFontSystem* system, PrFontSet* set, PrStringView family) {
     prMutexUnlock(&f->lock);
     bool added = false;
     for (int i = 0; fonts != nullptr && i < fonts->nfont; ++i)
-        added = addFileOf(set, fonts->fonts[i], family) || added;
+        added = addFileOf(f, set, fonts->fonts[i], family) || added;
     if (fonts != nullptr)
         FcFontSetDestroy(fonts);
     FcObjectSetDestroy(objects);
@@ -191,7 +192,7 @@ PrRawString addFallback(PrFontSystem* system, PrFontSet* set, PrStringView text,
                 FcPatternGetString(font, FC_FAMILY, 0, &name) != FcResultMatch)
             continue;
         family = prRawStringCopy(reinterpret_cast<const char*>(name));
-        if (!addFileOf(set, font, prRawStringView(&family)))
+        if (!addFileOf(f, set, font, prRawStringView(&family)))
             prRawStringReset(&family);
         break;
     }
@@ -208,7 +209,7 @@ PrRawString addFallback(PrFontSystem* system, PrFontSet* set, PrStringView text,
 
 using namespace pr_impl;
 
-PrFontSystem* PR_NULLABLE prFontFontconfigCreate(void) {
+PrFontSystem* PR_NULLABLE prFontFontconfigCreate(PrFileSystem* fs) {
     FcConfig* config = FcInitLoadConfigAndFonts();
     if (config == nullptr)
         return nullptr;
@@ -218,6 +219,7 @@ PrFontSystem* PR_NULLABLE prFontFontconfigCreate(void) {
     system->genericFamilyFn = genericFamily;
     system->addFallbackFn = addFallback;
     system->config = config;
+    system->fs = fs;
     prMutexInit(&system->lock);
     return system;
 }

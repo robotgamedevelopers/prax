@@ -92,7 +92,35 @@ typedef struct PrHttpDesc {
 
     // The most connections that the source keeps open to one origin, or zero for six.
     uint32_t connectionsPerOrigin;
+
+    // The most connections that the source keeps open in all, or zero for 64. An exchange that needs a new connection
+    // while the source has this many closes the connection that has been idle longest, or waits for one to be idle.
+    uint32_t totalConnections;
+
+    // How long, in milliseconds, a connection that carries no exchange stays open for the next, or zero for 30000. A
+    // server that keeps idle connections without end, as a test server may, otherwise holds them as long as the source
+    // lives.
+    double idleTimeout;
+
+    // Connects only to public addresses (prNetAddressIsPublic), as a source does that fetches what strangers point at,
+    // such as the images of a message, so that they cannot reach the hosts of the user's own network. The source
+    // resolves each host itself and connects to the public addresses it resolves to, in turn. An exchange whose host
+    // has none fails with Blocked. A host rule's target must be public too.
+    bool publicOnly;
+
+    // The longest, in milliseconds, that an exchange waits on its server: to connect, for the response, and for each
+    // part of the content that the client has room for; or zero for 30000. An exchange that waits longer fails with
+    // TimedOut.
+    double timeout;
 } PrHttpDesc;
+
+// Returns the network that the source runs on, on whose loop its exchanges and their callbacks run.
+PrNet* prHttpNet(const PrHttp* http);
+
+// Returns how many of the source's exchanges its limits on connections hold back: each waits for another exchange to
+// end, or for a connection to go idle, before it connects. An exchange that the source has yet to try to connect, as
+// one made since the loop last ran is, is not counted. Called on the network's loop.
+uint32_t prHttpWaitingCount(const PrHttp* http);
 
 // Closes the source's connections and frees it. Its exchanges must be destroyed first. Called on the network's loop,
 // outside the callbacks of its exchanges.

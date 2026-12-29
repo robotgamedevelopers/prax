@@ -48,7 +48,34 @@ void apply(const PrAffine4& matrix, const float in[4], float out[4]) {
     }
 }
 
-// Returns a list, frozen, that fills a rectangle with an image of `source`.
+// Returns a list, frozen, that fills a rectangle with an image of `source`. Returns a texture of 4 by 4 texels that no
+// device holds, which a list only records, with `flags` and a reference for the caller.
+PrTexture* fakeTexture(PrTextureFlags flags = 0) {
+    PrTextureView view{
+        .texture = PrGpuTexture{7},
+        .format = PrGpuFormat_Rgba8,
+        .extent = PrUVec2{4, 4},
+        .levelCount = 1,
+        .rect = PrRect{0, 0, 4, 4},
+    };
+    return prTextureCreate(nullptr, &view, flags);
+}
+
+// Returns a frozen list with a group that draws into a host's texture, which keeps the list from being settled.
+PrDrawList* layeredList() {
+    static uint64_t drawn = 0;
+    PrDrawGroupLayer layer{.texture = PrGpuTexture{8}, .extent = PrUVec2{4, 4}, .drawn = &drawn, .revision = 1};
+    PrDrawGroup group = prDrawGroupDefault();
+    group.bounds = PrRect{0, 0, 4, 4};
+    group.layer = &layer;
+    PrDrawList* list = prDrawListCreate();
+    prDrawListPushGroup(list, &group);
+    prDrawListRect(list, PrRect{0, 0, 4, 4}, {.color = PrColor{1, 0, 0, 1}});
+    prDrawListPopGroup(list);
+    prDrawListFreeze(list);
+    return list;
+}
+
 PrDrawList* imageList(PrDrawSource source) {
     PrDrawList* list = prDrawListCreate();
     PrDrawBrush brush = prDrawBrushImage(source, PrRect{0, 0, 4, 4}, PrDrawSampling_Linear);
@@ -265,7 +292,8 @@ TEST_CASE("a group in sRGB-linear is recorded as groups in sRGB, which one pop c
     prDrawListRelease(list);
 }
 
-TEST_CASE("a list reads the destination where it composites with it, and a clear does only at a clip's partial pixels") {
+TEST_CASE("a list reads the destination where it composites with it, plus-lighter only where the target does not "
+        "clamp, and a clear only at a clip's partial pixels") {
     const PrDrawTransform identity = prDrawTransformFromAffine2(prAffine2Identity());
     const PrDrawTransform half = prDrawTransformFromAffine2(prAffine2Translate(PrVec2{0.5f, 0}));
     const PrDrawTransform turned = prDrawTransformFromAffine2(prAffine2Rotate(0.3f));
@@ -273,10 +301,24 @@ TEST_CASE("a list reads the destination where it composites with it, and a clear
 
     PrDrawList* plain = prDrawListCreate();
     prDrawListRect(plain, PrRect{0, 0, 4, 4}, {.color = kRed});
-    CHECK_FALSE(prDrawListReadsDestination(plain, &identity));
+    CHECK_FALSE(prDrawListReadsDestination(plain, &identity, true));
     prDrawListRect(plain, PrRect{0, 0, 4, 4}, {.color = kRed, .blendMode = PrDrawBlendMode_Multiply});
-    CHECK(prDrawListReadsDestination(plain, &identity));
+    CHECK(prDrawListReadsDestination(plain, &identity, true));
     prDrawListRelease(plain);
+
+    // Plus-lighter adds as lighter into a target that clamps its channels, and reads one that does not, in an embedded
+    // list too.
+    PrDrawList* plus = prDrawListCreate();
+    prDrawListRect(plus, PrRect{0, 0, 4, 4}, {.color = kRed, .composite = PrDrawComposite_PlusLighter});
+    prDrawListFreeze(plus);
+    CHECK_FALSE(prDrawListReadsDestination(plus, &identity, true));
+    CHECK(prDrawListReadsDestination(plus, &identity, false));
+    PrDrawList* playsPlus = prDrawListCreate();
+    prDrawListEmbed(playsPlus, plus, PrDVec2{0, 0});
+    CHECK_FALSE(prDrawListReadsDestination(playsPlus, &identity, true));
+    CHECK(prDrawListReadsDestination(playsPlus, &identity, false));
+    prDrawListRelease(playsPlus);
+    prDrawListRelease(plus);
 
     PrDrawList* knockout = prDrawListCreate();
     PrDrawGroup group = prDrawGroupDefault();
@@ -284,16 +326,16 @@ TEST_CASE("a list reads the destination where it composites with it, and a clear
     prDrawListPushGroup(knockout, &group);
     prDrawListRect(knockout, PrRect{0, 0, 4, 4}, {.color = kRed});
     prDrawListPopGroup(knockout);
-    CHECK(prDrawListReadsDestination(knockout, &identity));
+    CHECK(prDrawListReadsDestination(knockout, &identity, true));
     prDrawListRelease(knockout);
 
     // A clear within a rectangle on pixels writes, until a transform moves its edges off them or turns it.
     PrDrawList* cleared = prDrawListCreate();
     prDrawListClearRect(cleared, PrRect{1, 1, 5, 5}, clear);
     prDrawListFreeze(cleared);
-    CHECK_FALSE(prDrawListReadsDestination(cleared, &identity));
-    CHECK(prDrawListReadsDestination(cleared, &half));
-    CHECK(prDrawListReadsDestination(cleared, &turned));
+    CHECK_FALSE(prDrawListReadsDestination(cleared, &identity, true));
+    CHECK(prDrawListReadsDestination(cleared, &half, true));
+    CHECK(prDrawListReadsDestination(cleared, &turned, true));
     prDrawListRelease(cleared);
 
     // An aliased clip covers whole pixels wherever its edges lie.
@@ -301,7 +343,7 @@ TEST_CASE("a list reads the destination where it composites with it, and a clear
     prDrawListPushClipRect(aliased, PrRect{0.25f, 0.25f, 8.5f, 8.5f}, PrDrawEdges_Aliased);
     prDrawListClearRect(aliased, PrRect{0, 0, 16, 16}, clear);
     prDrawListPopClip(aliased);
-    CHECK_FALSE(prDrawListReadsDestination(aliased, &identity));
+    CHECK_FALSE(prDrawListReadsDestination(aliased, &identity, true));
     prDrawListRelease(aliased);
 
     // A clear in an embedded list lies within the clips of the list that plays it.
@@ -312,9 +354,9 @@ TEST_CASE("a list reads the destination where it composites with it, and a clear
     prDrawListFreeze(inner);
     PrDrawList* outer = prDrawListCreate();
     prDrawListEmbed(outer, inner, PrDVec2{0, 0});
-    CHECK_FALSE(prDrawListReadsDestination(outer, &identity));
+    CHECK_FALSE(prDrawListReadsDestination(outer, &identity, true));
     prDrawListEmbed(outer, inner, PrDVec2{0.5, 0});
-    CHECK(prDrawListReadsDestination(outer, &identity));
+    CHECK(prDrawListReadsDestination(outer, &identity, true));
     prDrawListRelease(outer);
     prDrawListRelease(inner);
 }
@@ -620,21 +662,23 @@ TEST_CASE("an embed moved by an offset is one command, and its bounds move with 
     prDrawListRelease(outer);
 }
 
-TEST_CASE("a list holds a texture source until it is emptied or freed") {
-    const uint8_t texel[4] = {255, 255, 255, 255};
-    const PrTextureSource* image =
-        prTextureSourceCreateCopy(PrPixelView{texel, 4, {1, 1}}, PrPixelFormat_Rgba8, PrTextureAlpha_None);
+TEST_CASE("a list holds the textures that its sources draw until it is emptied or freed") {
+    PrTexture* texture = fakeTexture();
+    PrDrawSource source = prDrawSourceTexture(texture, PrRect{0, 0, 4, 4}, 0);
     PrDrawList* list = prDrawListCreate();
-    prDrawListHoldSource(list, image);
-    prDrawListHoldSource(list, image);
-    CHECK(prTextureSourceReferences(image) == 3);
+    // Two brushes, which the list keeps apart.
+    PrDrawBrush brush = prDrawBrushImage(source, PrRect{0, 0, 4, 4}, PrDrawSampling_Linear);
+    PrDrawBrush other = prDrawBrushImage(source, PrRect{8, 8, 12, 12}, PrDrawSampling_Nearest);
+    prDrawListRect(list, PrRect{0, 0, 4, 4}, {.brush = &brush});
+    prDrawListRect(list, PrRect{8, 8, 12, 12}, {.brush = &other});
+    CHECK(prTextureReferences(texture) == 3);
     prDrawListClear(list);
-    CHECK(prTextureSourceReferences(image) == 1);
-    prDrawListHoldSource(list, image);
-    CHECK(prTextureSourceReferences(image) == 2);
+    CHECK(prTextureReferences(texture) == 1);
+    prDrawListRect(list, PrRect{0, 0, 4, 4}, {.brush = &brush});
+    CHECK(prTextureReferences(texture) == 2);
     prDrawListRelease(list);
-    CHECK(prTextureSourceReferences(image) == 1);
-    prTextureSourceRelease(image);
+    CHECK(prTextureReferences(texture) == 1);
+    prTextureRelease(texture);
 }
 
 TEST_CASE("a list awaits the textures that it was recorded without, and so does a list that embeds it") {
@@ -645,13 +689,13 @@ TEST_CASE("a list awaits the textures that it was recorded without, and so does 
     PrTextureCacheDesc desc = prTextureCacheDescDefault(nullptr);
     PrTextureCache* cache = prTextureCacheCreate(&desc);
     PrDrawList* inner = prDrawListCreate();
-    PrTextureRegion region{};
+    const PrTexture* texture = nullptr;
     PrTextureCacheAsk ask = prTextureCacheAskEncoded(0);
-    CHECK(prDrawListRealize(inner, cache, image, ask, &region) == PrTextureCacheState_Pending);
+    CHECK(prDrawListRealize(inner, cache, image, ask, &texture) == PrTextureCacheState_Pending);
+    prTextureRelease(texture);
     prDrawListRect(inner, PrRect{0, 0, 4, 4}, {.color = PrColor{1, 0, 0, 1}});
     REQUIRE(prDrawListAwaitedCount(inner) == 1);
     CHECK(prDrawListAwaited(inner, 0).source == image);
-    CHECK(prTextureSourceReferences(image) == 2);
     PrDrawList* outer = prDrawListCreate();
     prDrawListEmbed(outer, inner, PrDVec2{0, 0});
     REQUIRE(prDrawListAwaitedCount(outer) == 1);
@@ -659,32 +703,15 @@ TEST_CASE("a list awaits the textures that it was recorded without, and so does 
     prDrawListRelease(inner);
     prDrawListClear(outer);
     CHECK(prDrawListAwaitedCount(outer) == 0);
-    CHECK(prTextureSourceReferences(image) == 1);
     prDrawListRelease(outer);
     prTextureCacheDestroy(cache);
+    CHECK(prTextureSourceReferences(image) == 1);
     prTextureSourceRelease(image);
 }
 
-TEST_CASE("a region of a still picture is a settled source, and one that plays or a host's texture is not") {
-    PrTextureRegion region{
-        .texture = PrTexture{.texture = PrGpuTexture{7}},
-        .extent = PrUVec2{4, 4},
-        .rect = PrRect{0, 0, 4, 4},
-    };
-    CHECK(prDrawSourceRegion(&region, PrRect{0, 0, 4, 4}, 0).settled);
-    region.playing = true;
-    CHECK_FALSE(prDrawSourceRegion(&region, PrRect{0, 0, 4, 4}, 0).settled);
-    CHECK_FALSE(prDrawSourceTexture(region.texture, region.extent, region.rect).settled);
-}
-
-TEST_CASE("a frozen list is settled unless it draws an unsettled source, awaits an ask or draws into a host's texture") {
-    PrTextureRegion region{
-        .texture = PrTexture{.texture = PrGpuTexture{7}},
-        .extent = PrUVec2{4, 4},
-        .rect = PrRect{0, 0, 4, 4},
-    };
-    PrDrawSource still = prDrawSourceRegion(&region, PrRect{0, 0, 4, 4}, 0);
-    PrDrawSource host = prDrawSourceTexture(region.texture, region.extent, region.rect);
+TEST_CASE("a frozen list is settled unless it awaits an ask or draws into a host's texture, whatever it samples") {
+    PrTexture* texture = fakeTexture();
+    PrDrawSource source = prDrawSourceTexture(texture, PrRect{0, 0, 4, 4}, 0);
 
     // A list that is not frozen may still change.
     PrDrawList* list = prDrawListCreate();
@@ -694,21 +721,14 @@ TEST_CASE("a frozen list is settled unless it draws an unsettled source, awaits 
     CHECK(prDrawListIsSettled(list));
     prDrawListRelease(list);
 
-    PrDrawList* stillList = imageList(still);
-    CHECK(prDrawListIsSettled(stillList));
-    PrDrawList* hostList = imageList(host);
-    CHECK_FALSE(prDrawListIsSettled(hostList));
-
-    // A nine-slice and written pixels draw their sources too.
+    // A texture that does not animate draws the same from one frame to the next.
+    PrDrawList* sampled = imageList(source);
+    CHECK(prDrawListIsSettled(sampled));
     PrDrawNineSlice slices{};
     PrDrawList* nineSlice = prDrawListCreate();
-    prDrawListNineSlice(nineSlice, host, &slices, PrRect{0, 0, 4, 4}, PrDrawSampling_Linear, {.color = PrColor{1, 1, 1, 1}});
+    prDrawListNineSlice(nineSlice, source, &slices, PrRect{0, 0, 4, 4}, PrDrawSampling_Linear, {.color = PrColor{1, 1, 1, 1}});
     prDrawListFreeze(nineSlice);
-    CHECK_FALSE(prDrawListIsSettled(nineSlice));
-    PrDrawList* written = prDrawListCreate();
-    prDrawListWritePixels(written, host, PrIVec2{0, 0});
-    prDrawListFreeze(written);
-    CHECK_FALSE(prDrawListIsSettled(written));
+    CHECK(prDrawListIsSettled(nineSlice));
 
     // A list that awaits an ask is replaced when the texture arrives.
     const uint8_t texel[4] = {255, 255, 255, 255};
@@ -717,50 +737,75 @@ TEST_CASE("a frozen list is settled unless it draws an unsettled source, awaits 
     PrTextureCacheDesc desc = prTextureCacheDescDefault(nullptr);
     PrTextureCache* cache = prTextureCacheCreate(&desc);
     PrDrawList* awaiting = prDrawListCreate();
-    PrTextureRegion pending{};
+    const PrTexture* pending = nullptr;
     REQUIRE(prDrawListRealize(awaiting, cache, image, prTextureCacheAskEncoded(0), &pending) ==
         PrTextureCacheState_Pending);
+    prTextureRelease(pending);
     prDrawListRect(awaiting, PrRect{0, 0, 4, 4}, {.color = PrColor{1, 0, 0, 1}});
     prDrawListFreeze(awaiting);
     CHECK_FALSE(prDrawListIsSettled(awaiting));
 
     // A group that draws into the host's texture keeps what it drew there before.
-    uint64_t drawn = 0;
-    PrDrawGroupLayer layer{.texture = PrGpuTexture{8}, .extent = PrUVec2{4, 4}, .drawn = &drawn, .revision = 1};
-    PrDrawGroup group = prDrawGroupDefault();
-    group.bounds = PrRect{0, 0, 4, 4};
-    group.layer = &layer;
-    PrDrawList* layered = prDrawListCreate();
-    prDrawListPushGroup(layered, &group);
-    prDrawListRect(layered, PrRect{0, 0, 4, 4}, {.color = PrColor{1, 0, 0, 1}});
-    prDrawListPopGroup(layered);
-    prDrawListFreeze(layered);
+    PrDrawList* layered = layeredList();
     CHECK_FALSE(prDrawListIsSettled(layered));
 
-    // Emptying a list forgets what it held.
-    PrDrawList* cleared = prDrawListCreate();
-    PrDrawBrush brush = prDrawBrushImage(host, PrRect{0, 0, 4, 4}, PrDrawSampling_Linear);
-    prDrawListRect(cleared, PrRect{0, 0, 4, 4}, {.brush = &brush});
-    prDrawListClear(cleared);
-    prDrawListRect(cleared, PrRect{0, 0, 4, 4}, {.color = PrColor{1, 0, 0, 1}});
-    prDrawListFreeze(cleared);
-    CHECK(prDrawListIsSettled(cleared));
-
-    PrDrawList* lists[] = {stillList, hostList, nineSlice, written, awaiting, layered, cleared};
+    PrDrawList* lists[] = {sampled, nineSlice, awaiting, layered};
     for (PrDrawList* l : lists)
         prDrawListRelease(l);
     prTextureCacheDestroy(cache);
     prTextureSourceRelease(image);
+    prTextureRelease(texture);
+}
+
+TEST_CASE("a list that samples a texture that animates, by an embed, as a source, as a mask or through a filter, is "
+        "unsettled") {
+    PrTexture* texture = fakeTexture(PrTextureFlag_Animates);
+    PrDrawList* inner = imageList(prDrawSourceTexture(texture, PrRect{0, 0, 4, 4}, 0));
+
+    PrDrawList* embeds = prDrawListCreate();
+    prDrawListEmbed(embeds, inner, PrDVec2{0, 0});
+    prDrawListFreeze(embeds);
+    PrDrawList* samples = imageList(prDrawSourceList(embeds, PrRect{0, 0, 4, 4}));
+    PrDrawMask mask = prDrawMaskFromList(inner, PrRect{0, 0, 4, 4}, PrDrawMaskMode_Alpha, PrColorSpace_Srgb);
+    PrDrawGroup group = prDrawGroupDefault();
+    group.mask = &mask;
+    PrDrawList* masked = prDrawListCreate();
+    prDrawListPushGroup(masked, &group);
+    prDrawListRect(masked, PrRect{0, 0, 4, 4}, {.color = PrColor{1, 0, 0, 1}});
+    prDrawListPopGroup(masked);
+    prDrawListFreeze(masked);
+    PrDrawFilterBuilder* builder = prDrawFilterBuilderCreate();
+    PrDrawFilterNode node{};
+    node.kind = PrDrawFilterKind_Image;
+    node.image.source = prDrawSourceTexture(texture, PrRect{0, 0, 4, 4}, 0);
+    node.image.rect = PrRect{0, 0, 4, 4};
+    prDrawFilterBuilderAdd(builder, &node);
+    const PrDrawFilter* filter = prDrawFilterCreate(builder);
+    prDrawFilterBuilderDestroy(builder);
+    PrDrawGroup filtered = prDrawGroupDefault();
+    filtered.filter = filter;
+    PrDrawList* filters = prDrawListCreate();
+    prDrawListPushGroup(filters, &filtered);
+    prDrawListRect(filters, PrRect{0, 0, 4, 4}, {.color = PrColor{1, 0, 0, 1}});
+    prDrawListPopGroup(filters);
+    prDrawListFreeze(filters);
+
+    PrDrawList* made[] = {inner, embeds, samples, masked, filters};
+    for (uint32_t i = 0; i < 5; ++i) {
+        CAPTURE(i);
+        CHECK_FALSE(prDrawListIsSettled(made[i]));
+    }
+    CHECK_FALSE(prDrawFilterIsSettled(filter));
+    prDrawFilterRelease(filter);
+    for (PrDrawList* l : made)
+        prDrawListRelease(l);
+    prTextureRelease(texture);
 }
 
 TEST_CASE("a list that plays an unsettled list, by an embed, as a source, as a mask or through a filter, is unsettled") {
-    PrTextureRegion region{
-        .texture = PrTexture{.texture = PrGpuTexture{7}},
-        .extent = PrUVec2{4, 4},
-        .rect = PrRect{0, 0, 4, 4},
-    };
-    PrDrawList* settled = imageList(prDrawSourceRegion(&region, PrRect{0, 0, 4, 4}, 0));
-    PrDrawList* unsettled = imageList(prDrawSourceTexture(region.texture, region.extent, region.rect));
+    PrTexture* texture = fakeTexture();
+    PrDrawList* settled = imageList(prDrawSourceTexture(texture, PrRect{0, 0, 4, 4}, 0));
+    PrDrawList* unsettled = layeredList();
     REQUIRE(prDrawListIsSettled(settled));
     REQUIRE_FALSE(prDrawListIsSettled(unsettled));
     PrDrawList* inners[] = {settled, unsettled};
@@ -812,30 +857,43 @@ TEST_CASE("a list that plays an unsettled list, by an embed, as a source, as a m
     }
     prDrawListRelease(settled);
     prDrawListRelease(unsettled);
+    prTextureRelease(texture);
 }
 
-TEST_CASE("the draw source of a texture region draws the rect of the region within the host's texture") {
-    // A slot of a shared page, of 2 by 1 texels at (40, 8).
-    PrTextureRegion region{
-        .texture = PrTexture{.texture = PrGpuTexture{7}, .alpha = PrTextureAlpha_Premultiplied},
+TEST_CASE("a texture source samples its rect where the texture's view holds the picture") {
+    // A picture of 2 by 1 texels in a slot of a shared page, at (40, 8).
+    PrTextureView view{
+        .texture = PrGpuTexture{7},
+        .format = PrGpuFormat_Rgba8,
+        .alpha = PrTextureAlpha_Premultiplied,
         .extent = PrUVec2{256, 256},
+        .levelCount = 1,
         .rect = PrRect{40, 8, 42, 9},
+        .source = PrUVec2{2, 1},
     };
-    PrDrawSource source = prDrawSourceRegion(&region, PrRect{0, 0, 2, 1}, 0);
+    PrTexture* texture = prTextureCreate(nullptr, &view, 0);
+    PrDrawSource source = prDrawSourceTexture(texture, PrRect{0, 0, 2, 1}, 0);
     CHECK(source.kind == PrDrawSourceKind_Texture);
-    CHECK(source.texture.id == 7);
-    CHECK(source.alpha == PrTextureAlpha_Premultiplied);
-    CHECK(source.extent.x == 256);
-    CHECK(source.rect.left == 40.0f);
-    CHECK(source.rect.right == 42.0f);
-    CHECK(source.rect.top == 8.0f);
     CHECK(prDrawSourceTexels(source).x == 2);
     CHECK(prDrawSourceTexels(source).y == 1);
+    PrDrawSampled sampled{};
+    REQUIRE(prDrawSourceSampled(source, &sampled));
+    CHECK(sampled.view.texture.id == 7);
+    CHECK(sampled.view.alpha == PrTextureAlpha_Premultiplied);
+    CHECK(sampled.view.extent.x == 256);
+    CHECK(sampled.rect.left == 40.0f);
+    CHECK(sampled.rect.right == 42.0f);
+    CHECK(sampled.rect.top == 8.0f);
     PrDrawList* list = prDrawListCreate();
     PrDrawBrush brush = prDrawBrushImage(source, PrRect{0, 0, 20, 10}, PrDrawSampling_Linear);
     prDrawListRect(list, PrRect{0, 0, 20, 10}, {.brush = &brush});
-    CHECK(prDrawListCommands(list)[0].brush->image.source.texture.id == 7);
+    CHECK(prDrawListCommands(list)[0].brush->image.source.texture == texture);
     prDrawListRelease(list);
+    // A texture that holds nothing samples nothing.
+    PrTextureView none{};
+    prTextureSet(texture, nullptr, &none, 0);
+    CHECK_FALSE(prDrawSourceSampled(source, &sampled));
+    prTextureRelease(texture);
 }
 
 TEST_CASE("an upright image brush shows the stored texels turned as the orientation of the image says") {
@@ -845,19 +903,31 @@ TEST_CASE("an upright image brush shows the stored texels turned as the orientat
     PrUVec2 shown = prTextureDescDisplayedExtent(&desc);
     CHECK(shown.x == 1);
     CHECK(shown.y == 2);
-    PrTextureRegion region{
-        .texture = PrTexture{.texture = PrGpuTexture{7}},
+    PrTextureView view{
+        .texture = PrGpuTexture{7},
+        .format = PrGpuFormat_Rgba8,
         .extent = PrUVec2{256, 256},
+        .levelCount = 1,
         .rect = PrRect{40, 8, 42, 9},
+        .source = PrUVec2{2, 1},
     };
-    PrDrawBrush brush =
-        prDrawBrushImage(prDrawSourceRegion(&region, PrRect{0, 0, 1, 2}, desc.orientation), PrRect{10, 20, 20, 40},
-            PrDrawSampling_Linear);
-    prDrawBrushImageUpright(&brush, desc.orientation, region.rect);
-    CHECK(brush.image.source.rect.left == 40.0f);
-    CHECK(brush.image.source.rect.right == 42.0f);
-    CHECK(brush.image.source.rect.top == 8.0f);
-    CHECK(brush.image.source.rect.bottom == 9.0f);
+    PrTexture* texture = prTextureCreate(nullptr, &view, 0);
+    PrRect displayed{0, 0, 1, 2};
+    PrDrawBrush brush = prDrawBrushImage(prDrawSourceTexture(texture, displayed, desc.orientation),
+        PrRect{10, 20, 20, 40}, PrDrawSampling_Linear);
+    prDrawBrushImageUpright(&brush, desc.orientation, PrRect{0, 0, float(desc.extent.x), float(desc.extent.y)});
+    // The source's rect is the stored texels of the picture, which the texture's view maps to the slot.
+    CHECK(brush.image.source.rect.left == 0.0f);
+    CHECK(brush.image.source.rect.right == 2.0f);
+    CHECK(brush.image.source.rect.top == 0.0f);
+    CHECK(brush.image.source.rect.bottom == 1.0f);
+    PrDrawSampled sampled{};
+    REQUIRE(prDrawSourceSampled(brush.image.source, &sampled));
+    CHECK(sampled.rect.left == 40.0f);
+    CHECK(sampled.rect.right == 42.0f);
+    CHECK(sampled.rect.top == 8.0f);
+    CHECK(sampled.rect.bottom == 9.0f);
+    prTextureRelease(texture);
     // The tile spans the stored texels, and the transform turns it onto the destination: the left texel shows on top,
     // and the right one below it.
     const PrRect& tile = brush.image.tiles.tile;
@@ -1204,7 +1274,8 @@ TEST_CASE("writing the pixels of a source that is not valid records nothing") {
 
 TEST_CASE("pixels written cover their image wherever the clips are") {
     PrDrawList* list = prDrawListCreate();
-    PrDrawSource image = prDrawSourceTexture(PrTexture{.texture = PrGpuTexture{7}}, PrUVec2{4, 4}, PrRect{0, 0, 4, 4});
+    PrTexture* texture = fakeTexture();
+    PrDrawSource image = prDrawSourceTexture(texture, PrRect{0, 0, 4, 4}, 0);
     prDrawListPushTransformAffine2(list, PrAffine2{2, 0, 0, 2, 100, 100});
     prDrawListPushClipRect(list, PrRect{0, 0, 1, 1}, PrDrawEdges_Antialiased);
     prDrawListWritePixels(list, image, PrIVec2{10, 20});
@@ -1216,6 +1287,7 @@ TEST_CASE("pixels written cover their image wherever the clips are") {
     CHECK(bounds.right == 14.0f);
     CHECK(bounds.bottom == 24.0f);
     prDrawListRelease(list);
+    prTextureRelease(texture);
 }
 
 TEST_CASE("a list that would reference itself does not") {

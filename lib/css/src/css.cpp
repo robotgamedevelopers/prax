@@ -23,6 +23,7 @@
 #include "css/src/css_media.h"
 #include "css/src/css_object.h"
 #include "css/src/css_parser.h"
+#include "css/src/css_random.h"
 #include "css/src/css_root.h"
 #include "css/src/css_selector_match.h"
 #include "css/src/css_serialize.h"
@@ -209,28 +210,16 @@ PrRawString descriptorValue(const Handle* handle, PrCssDescriptor descriptor) {
     return serialized([&](PrTextBuffer* out) { cssSerializeDeclarationValue(out, &rule->style, declaration); });
 }
 
-// Returns the selectors of an @scope rule's scoping root, or of its limit, or the null string if the rule has none. The
-// prelude is a <scope-boundaries>: the root's selectors in parentheses if written, then `to` and the limit's selectors
-// in parentheses if written. The rule's selectors are the root's, then the limit's (cssCompilePreludeSelectors).
+// Returns the selectors of an @scope rule's scoping root, or of its limit, or the null string if the rule has none
+// (cssScopeBoundaries).
 PrRawString scopeSelectors(const PrCssScopeRule* rule, bool limit) {
     const CssRuleData* data = dataOf(rule);
-    CssValueRun run = cssValueListRun(&data->prelude);
-    uint32_t counts[2] = {0, 0};    // number of selectors of the root and of the limit
-    bool written[2] = {false, false};
-    bool past = false;              // true once past the `to`
-    for (uint32_t i = 0; i < run.count; ++i) {
-        const CssValueNode* value = &run.values[i];
-        past = past || cssValueIsKeyword(value, PrCssKeyword_To);
-        written[past] = written[past] || cssValueIsLiteral(value, '(');
-        if (cssIsComplexSelectorNode(value)) {
-            ++counts[past];
-            i += value->next - 1;
-        }
-    }
-    if (!written[limit] || data->selectors == nullptr)
+    CssScopeBoundaries boundaries = cssScopeBoundaries(data);
+    uint32_t count = limit ? boundaries.end : boundaries.start;
+    if (count == 0 || data->selectors == nullptr)
         return prRawStringNull();
     return serialized([&](PrTextBuffer* out) {
-        cssSerializeSelectorRange(out, data->selectors, limit ? counts[0] : 0, counts[limit]);
+        cssSerializeSelectorRange(out, data->selectors, boundaries.first + (limit ? boundaries.start : 0), count);
     });
 }
 
@@ -544,7 +533,7 @@ constexpr CssAtRule kMarginRules[PrCssMargin_Count] = {
 void setCounterStyleDescriptor(PrCssRule* rule, PrCssDescriptor descriptor, PrStringView value) {
     CssValuePool pool{};
     bool parsed = parseInto(value, &pool, [&](CssTokenStream* ts, CssParser* parser, CssValueSpan* span) {
-        return cssParseDescriptorValue(descriptor, ts, &parser->pool, &parser->match, span);
+        return cssParseDescriptorValue(descriptor, CssValueOwner_None, ts, &parser->pool, &parser->match, span);
     });
     CssValueRun run = cssValuePoolRun(&pool, CssValueSpan{0, pool.values.count});
     bool accepted = parsed && cssCounterStyleRuleAccepts(rule->data, descriptor, run);
@@ -1035,15 +1024,22 @@ PrRawString prCssImportRuleLayerName(const PrCssImportRule* rule) {
 }
 
 PrRawString prCssImportRuleSupportsText(const PrCssImportRule* rule) {
-    // cssom-1/#dom-cssimportrule-supportstext: the contents of supports(), or the null string if the data has none. All
-    // the selectors that the data holds belong to the condition.
+    // cssom-1/#dom-cssimportrule-supportstext: the contents of supports(), or the null string if the data has none. The
+    // condition's selectors follow those of a scope() before it.
     const CssRuleData* data = dataOf(rule);
     CssValueRun run = cssValueListRun(&data->prelude);
     uint32_t condition = findProduction(run, CssValueDef_SupportsImportCondition);
     if (condition == run.count)
         return prRawStringNull();
+    uint32_t first = 0;
+    for (uint32_t i = 0; i < condition; ++i) {
+        if (cssIsComplexSelectorNode(&run.values[i])) {
+            ++first;
+            i += run.values[i].next - 1;
+        }
+    }
     return serialized([&](PrTextBuffer* out) {
-        cssSerializePreludeValues(out, cssValueChildren(run, condition + 1), false, data->selectors, 0);
+        cssSerializePreludeValues(out, cssValueChildren(run, condition + 1), false, data->selectors, first);
     });
 }
 
@@ -2112,6 +2108,12 @@ PrCssFontFaceSetLoadStatus prCssFontFaceSetStatus(const PrCssFontFaceSet* set) {
     return set->status;
 }
 
+void prCssFontFaceSetRequestFonts(PrCssFontFaceSet* set) {
+    const CssRoot* style = cssDocumentRoot(set->document);
+    if (style->presentationHooks != nullptr)
+        style->presentationHooks->requestFonts(style->presentation);
+}
+
 PrStatus prCssFontFaceSetCheck(const PrCssFontFaceSet* set, PrStringView font, bool* out) {
     RawArray<PrCssFontFace* PR_NONNULL> matched;
     PrStatus status = cssFontFaceSetMatch(set, font, &matched);
@@ -2162,7 +2164,7 @@ PrDomRange* PR_NULLABLE prCssHighlightAt(PrCssHighlight* highlight, uint32_t ind
 }
 
 bool prCssHighlightHas(const PrCssHighlight* highlight, const PrDomRange* range) {
-    return highlight->ranges.find(const_cast<PrDomRange*>(range)) != kArrayMissing;
+    return highlight->ranges.contains(range);
 }
 
 void prCssHighlightAdd(PrCssHighlight* highlight, PrDomRange* range) {
@@ -2390,7 +2392,8 @@ PrStatus prCssValueParseColor(PrStringView text, PrCssValue* out) {
     return valueWrite(out, [&](CssValuePool* pool) {
         uint32_t first = pool->values.count;
         bool parsed = parseInto(text, pool, [](CssTokenStream* ts, CssParser* parser, CssValueSpan* span) {
-            return cssParseValue(kCssValueDefGrammarRoot[CssValueDef_Color], ts, &parser->pool, &parser->match, span);
+            return cssParseValue(kCssValueDefGrammarRoot[CssValueDef_Color], CssValueOwner_None, ts, &parser->pool,
+                &parser->match, span);
         });
         if (!parsed)
             return PrStatus_Syntax;
@@ -2407,7 +2410,8 @@ PrStatus prCssValueParseColor(PrStringView text, PrCssValue* out) {
 PrStatus prCssParseColor(PrStringView text, const PrDomElement* PR_NULLABLE element, PrCssUsedColor* out) {
     CssValuePool pool{};
     bool parsed = parseInto(text, &pool, [](CssTokenStream* ts, CssParser* parser, CssValueSpan* span) {
-        return cssParseValue(kCssValueDefGrammarRoot[CssValueDef_Color], ts, &parser->pool, &parser->match, span);
+        return cssParseValue(kCssValueDefGrammarRoot[CssValueDef_Color], CssValueOwner_None, ts, &parser->pool,
+            &parser->match, span);
     });
     CssValueRun run = cssValuePoolRun(&pool, CssValueSpan{0, pool.values.count});
     CssColorContext context{.current = PrColor{0, 0, 0, 1}};
@@ -2419,11 +2423,10 @@ PrStatus prCssParseColor(PrStringView text, const PrDomElement* PR_NULLABLE elem
     }
     CssColor color{};
     bool resolved = parsed && cssResolveColorComponents(run, 0, context, &color);
-    // A keyword resolves to an sRGB color, which serializes as rgb() does, as do hex colors, rgb(), hsl() and hwb(). A
-    // color function's result keeps its own space.
-    const CssValueNode* value = run.values;
-    bool legacy = resolved && (value->kind == PrCssValueKind_Keyword || (value->kind == PrCssValueKind_Color &&
-        (cssValueColorLegacy(value) || color.space == PrColorSpace_Hsl || color.space == PrColorSpace_Hwb)));
+    // A keyword resolves to an sRGB color, which serializes as rgb() does, as do the other legacy colors, even with a
+    // missing component, which serializes as zero. A color function's result keeps its own space.
+    bool legacy = resolved && cssColorsAreLegacy(run.values, 0, run.count,
+        cssUsesDarkScheme(context.style, context.environment), CssLegacyMissing_Zero);
     cssValuePoolReset(&pool);
     if (!resolved)
         return PrStatus_Syntax;
@@ -2470,9 +2473,9 @@ PrRawString prCssUsedColorSerialize(const PrCssUsedColor* color, PrCssColorSeria
     }
     CssValuePool pool{};
     if (color->legacy)
-        cssValuePoolAddLegacyColor(&pool, value);
+        cssValuePoolAddLegacyColor(&pool, value, 0);
     else
-        cssValuePoolAddColorComponents(&pool, value);
+        cssValuePoolAddColorComponents(&pool, value, 0);
     PrRawString text = serializedValues(cssValuePoolRun(&pool, CssValueSpan{0, pool.values.count}));
     cssValuePoolReset(&pool);
     return text;
@@ -2487,7 +2490,7 @@ PrStatus prCssFontCreate(PrStringView text, const PrDomElement* PR_NULLABLE elem
     CssDeclarationBlock block = {};
     if (trimmed.size == 0 ||
             cssDeclarationBlockSet(&block, cssPropertyDeclaredName(PrCssProperty_Font), text, false, nullptr) ==
-            CssEditResult_Rejected) {
+            CssEditResult_Rejected || cssDeclarationBlockReadsElement(&block)) {
         cssDeclarationBlockReset(&block);
         return PrStatus_Syntax;
     }
@@ -2560,7 +2563,8 @@ PrStatus prCssParseFilterList(PrStringView text, const PrDomElement* PR_NULLABLE
     CssValuePool specified{};
     if (trimmed.size == 0 ||
             !cssParseDeclaredValue(cssPropertyDeclaredName(PrCssProperty_Filter), text, &specified, nullptr) ||
-            specified.values.count == 0 || specified.values.data[0].kind == PrCssValueKind_Tokens) {
+            specified.values.count == 0 || specified.values.data[0].kind == PrCssValueKind_Tokens ||
+            cssValueReadsElement(cssValuePoolRun(&specified, CssValueSpan{0, specified.values.count}))) {
         cssValuePoolReset(&specified);
         return PrStatus_Syntax;
     }
@@ -2876,8 +2880,11 @@ PrStatus prCssMatrixFromString(PrStringView text, PrDomMatrix* out) {
         CssParser parser = {};
         CssTokenStream stream = cssParserTokenize(&parser, text);
         CssValueSpan span;
-        valid = cssParsePropertyValue(PrCssProperty_Transform, &stream, &parser.pool, &parser.match, &span);
+        valid = cssParsePropertyValue(PrCssProperty_Transform, CssValueOwner_Element, &stream, &parser.pool,
+            &parser.match, &span);
         CssValueRun run = valid ? cssValuePoolRun(&parser.pool, span) : CssValueRun{};
+        // A matrix belongs to no element for its value to read.
+        valid = valid && !cssValueReadsElement(run);
         if (valid && !(run.count == 1 && cssValueIsKeyword(run.values, PrCssKeyword_None))) {
             for (uint32_t i = 0; valid && i < run.count; i += run.values[i].next) {
                 PrDomMatrix next;
@@ -2924,9 +2931,8 @@ PrCssFontFaceSetLoadEvent* PR_NULLABLE prCssFontFaceSetLoadEventQuery(PrDomEvent
     return nullptr;
 }
 
-PrCssFontFaceSetLoadEvent* prCssFontFaceSetLoadEventCreate(PrStringView type,
-        const PrCssFontFaceSetLoadEventInit* PR_NULLABLE init) {
-    PrCssFontFaceSetLoadEventInit values = init != nullptr ? *init : prCssFontFaceSetLoadEventInitDefault();
+PrCssFontFaceSetLoadEvent* prCssFontFaceSetLoadEventCreate(PrStringView type, const PrCssFontFaceSetLoadEventInit* init) {
+    PrCssFontFaceSetLoadEventInit values = *init;
     PrCssFontFaceSetLoadEvent* event =
         domEventCreate<PrCssFontFaceSetLoadEvent>(type, values.event, PrDomEventKind_FontFaceSetLoad);
     cssFontFaceSetLoadEventSetFaces(event, values.fontfaces, values.count);
@@ -2952,15 +2958,15 @@ PrCssAnimationEvent* PR_NULLABLE prCssAnimationEventQuery(PrDomEvent* PR_NULLABL
     return object != nullptr && object->kind == PrDomEventKind_Animation ? static_cast<PrCssAnimationEvent*>(object) : nullptr;
 }
 
-PrCssTransitionEvent* prCssTransitionEventCreate(PrStringView type, const PrCssAnimationEventInit* PR_NULLABLE init) {
-    PrCssAnimationEventInit values = init != nullptr ? *init : prCssAnimationEventInitDefault();
+PrCssTransitionEvent* prCssTransitionEventCreate(PrStringView type, const PrCssAnimationEventInit* init) {
+    PrCssAnimationEventInit values = *init;
     PrCssTransitionEvent* event = domEventCreate<PrCssTransitionEvent>(type, values.event, PrDomEventKind_Transition);
     domEventSetAnimation(event, values.name, values.elapsedTime, values.pseudoElement);
     return event;
 }
 
-PrCssAnimationEvent* prCssAnimationEventCreate(PrStringView type, const PrCssAnimationEventInit* PR_NULLABLE init) {
-    PrCssAnimationEventInit values = init != nullptr ? *init : prCssAnimationEventInitDefault();
+PrCssAnimationEvent* prCssAnimationEventCreate(PrStringView type, const PrCssAnimationEventInit* init) {
+    PrCssAnimationEventInit values = *init;
     PrCssAnimationEvent* event = domEventCreate<PrCssAnimationEvent>(type, values.event, PrDomEventKind_Animation);
     domEventSetAnimation(event, values.name, values.elapsedTime, values.pseudoElement);
     return event;

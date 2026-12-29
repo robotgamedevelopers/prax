@@ -1,5 +1,5 @@
-// The cost of the documents of suites/prax-limits, whose content multiplies or runs long: what the engine bounds, and
-// what must cost in proportion to what a document holds.
+// The cost of the documents whose content multiplies or runs long (tools/bench/gen_limits.py): what the engine bounds,
+// and what must cost in proportion to what a document holds.
 //
 // ./dev.sh bench limits runs this over every document of the corpus and prints its rows, a row for each document. An
 // SVG document is parsed and drawn, a Lottie animation read and its first frame drawn, and an HTML document loaded,
@@ -29,9 +29,11 @@
 #include "pr/svg_render.h"
 #include "pr/text.h"
 #include "pr/text_buffer.h"
-#include "pr/text_harfbuzz.h"
+#include "pr/text_builtin.h"
 
 #include "tools/harness/harness.h"
+#include "tools/harness/harness_clock.h"
+#include "tools/harness/harness_files.h"
 
 using namespace harness;
 using namespace pr;
@@ -50,12 +52,12 @@ struct Drawn {
 // The text that an HTML document is laid out with: the set of the checkout's Tinos, a shaper, and the default font.
 struct Text {
     PrFontSet* fonts = prFontSetCreate(nullptr);
-    PrTextShaper* shaper = prTextHarfBuzzCreate();
+    PrTextShaper* shaper = prTextBuiltinCreate();
     PrTextFont* font = nullptr;
 
     Text() {
         const PrFont* tinos = nullptr;
-        BlobRef opened = BlobRef::adopt(prFileOpen(PR_FONTS_DIR "/Tinos.ttf"));
+        BlobRef opened = BlobRef::adopt(prFileOpen(systemFiles(), PR_FONTS_DIR "/Tinos.ttf"));
         if (opened && prFontCreate(opened, 0, nullptr, &tinos) == PrStatus_Ok) {
             PrFontFaceDescriptor descriptor = prFontFaceDescriptorDefault();
             prFontSetAdd(fonts, &descriptor, tinos);
@@ -102,7 +104,7 @@ Drawn drawLottie(PrStringView source) {
 
 Drawn printHtml(PrStringView source, const Text& text) {
     Drawn drawn;
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(systemClock());
     host.font = text.font;
     host.shaper = text.shaper;
     PrHtmlPage* page = prHtmlPageCreate(&host);

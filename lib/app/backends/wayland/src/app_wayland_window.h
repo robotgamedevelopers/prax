@@ -24,7 +24,7 @@ float waylandScaleOf(const WaylandWindow* window);
 // Runs the frames that are due, and returns the earliest time that a frame is due without the compositor, or a negative
 // time if none is.
 void waylandRunDueFrames(WaylandApp* app);
-double waylandFrameDeadline(const WaylandApp* app);
+PrClockTime waylandFrameDeadline(const WaylandApp* app);
 
 // Delivers CloseRequested to the popups that show, but for `except` and the windows that it belongs to.
 void waylandClosePopups(WaylandApp* app, WaylandWindow* PR_NULLABLE except);

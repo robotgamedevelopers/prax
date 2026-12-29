@@ -93,6 +93,11 @@ PrStatus prHtmlSerializeFragment(const PrDomNode* node, bool requireWellFormed, 
 // Syntax, and changes nothing, for XML that is not well-formed, and InvalidState for any other node.
 PrStatus prHtmlSetInnerHtml(PrDomNode* node, PrStringView markup);
 
+// Replaces the children of `node`, an element or a shadow root, with `markup` parsed as prHtmlSetInnerHtml parses it,
+// but with declarative shadow roots allowed (html/#dom-element-sethtmlunsafe): a template with a shadowrootmode
+// attribute attaches a shadow root to its parent. A template's children are its contents.
+PrStatus prHtmlSetHtmlUnsafe(PrDomNode* node, PrStringView markup);
+
 // Writes to `out` the serialization of the element itself (html/#dom-element-outerhtml), HTML's in an HTML document and
 // otherwise XML's, which must be well-formed: returns InvalidState, with the null string, for one that is not. The
 // caller resets the string.
@@ -1009,7 +1014,7 @@ static inline PrHtmlErrorEventInit prHtmlErrorEventInitDefault(void) {
 PrHtmlErrorEvent* PR_NULLABLE prHtmlErrorEventQuery(PrDomEvent* PR_NULLABLE object);
 
 // Creates an ErrorEvent of `type`. The caller holds the one reference. The event copies the strings of `init`.
-PrHtmlErrorEvent* prHtmlErrorEventCreate(PrStringView type, const PrHtmlErrorEventInit* PR_NULLABLE init);
+PrHtmlErrorEvent* prHtmlErrorEventCreate(PrStringView type, const PrHtmlErrorEventInit* init);
 
 // Returns the members that the event was initialized with (PrHtmlErrorEventInit).
 PrStringView prHtmlErrorEventMessage(const PrHtmlErrorEvent* event);
@@ -1048,7 +1053,7 @@ PrHtmlMessageEvent* PR_NULLABLE prHtmlMessageEventQuery(PrDomEvent* PR_NULLABLE 
 
 // Creates a MessageEvent of `type` that carries no bytes. The caller holds the one reference. The event copies the
 // strings of `init`.
-PrHtmlMessageEvent* prHtmlMessageEventCreate(PrStringView type, const PrHtmlMessageEventInit* PR_NULLABLE init);
+PrHtmlMessageEvent* prHtmlMessageEventCreate(PrStringView type, const PrHtmlMessageEventInit* init);
 
 // Returns the bytes that the message was serialized to, or the null view if the event carries none.
 PrStringView prHtmlMessageEventSerializedData(const PrHtmlMessageEvent* event);
@@ -1070,7 +1075,7 @@ PR_HANDLE_UPCAST(HtmlPageRevealEvent, DomEvent, Event)
 PrHtmlPageRevealEvent* PR_NULLABLE prHtmlPageRevealEventQuery(PrDomEvent* PR_NULLABLE object);
 
 // Creates a PageRevealEvent of `type`. The caller holds the one reference.
-PrHtmlPageRevealEvent* prHtmlPageRevealEventCreate(PrStringView type, const PrDomEventInit* PR_NULLABLE init);
+PrHtmlPageRevealEvent* prHtmlPageRevealEventCreate(PrStringView type, const PrDomEventInit* init);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // PromiseRejectionEvent : Event (html)
@@ -1084,7 +1089,7 @@ PR_HANDLE_UPCAST(HtmlPromiseRejectionEvent, DomEvent, Event)
 PrHtmlPromiseRejectionEvent* PR_NULLABLE prHtmlPromiseRejectionEventQuery(PrDomEvent* PR_NULLABLE object);
 
 // Creates a PromiseRejectionEvent of `type`. The caller holds the one reference.
-PrHtmlPromiseRejectionEvent* prHtmlPromiseRejectionEventCreate(PrStringView type, const PrDomEventInit* PR_NULLABLE init);
+PrHtmlPromiseRejectionEvent* prHtmlPromiseRejectionEventCreate(PrStringView type, const PrDomEventInit* init);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // TimerHandler (html)
@@ -1121,7 +1126,7 @@ struct PrHtmlFrameRequestCallback {
 
 // Called in an idle period that ends at `deadline`, on the window's clock, or with `didTimeout` true if the request's
 // timeout passed first.
-typedef void (*PrHtmlIdleRequestFn)(void* PR_NULLABLE context, double deadline, bool didTimeout);
+typedef void (*PrHtmlIdleRequestFn)(void* PR_NULLABLE context, PrClockTime deadline, bool didTimeout);
 
 // The function that an idle request calls, with its context. A request keeps a copy of its callback, and calls `retain`
 // and `release` on the copy's context if they are given.
@@ -1208,6 +1213,15 @@ PrHtmlPerformance* PR_NULLABLE prHtmlPerformanceQuery(PrDomEventTarget* PR_NULLA
 // Returns the current time, coarsened (hr-time-3/#dfn-coarsen-time) (hr-time-3/#dom-performance-now).
 double prHtmlPerformanceNow(const PrHtmlPerformance* performance);
 
+// Returns `time`, a time of the window's clock (PrHtmlHost::clock), as a time of the Performance, coarsened
+// (hr-time-3/#dfn-relative-high-resolution-coarse-time), as an event's timeStamp gives the time of its creation.
+double prHtmlPerformanceTimeFromClock(const PrHtmlPerformance* performance, PrClockTime time);
+
+// Returns the milliseconds from `origin` to `time`, both of one clock, coarsened as a global that is not cross-origin
+// isolated coarsens its times (hr-time-3/#dfn-relative-high-resolution-coarse-time): for a global that is not a window,
+// whose time origin is `origin`.
+double prHtmlRelativeCoarseTime(PrClockTime origin, PrClockTime time);
+
 // Returns the time origin, in milliseconds since the Unix epoch (hr-time-3/#dom-performance-timeorigin).
 double prHtmlPerformanceTimeOrigin(const PrHtmlPerformance* performance);
 
@@ -1268,12 +1282,14 @@ void prHtmlWindowSetCustomElementRegistry(PrHtmlWindow* window, const PrDomCusto
 // Returns the window's object for `preference`.
 PrHtmlPreferenceObject* prHtmlWindowPreference(PrHtmlWindow* window, PrHtmlPreference preference);
 
-// Returns the window's clock (hr-time-3/#the-performance-attribute).
+// Returns the window's Performance (hr-time-3/#the-performance-attribute).
 PrHtmlPerformance* prHtmlWindowPerformance(PrHtmlWindow* window);
 
-// The current time that the window's dates read, in milliseconds since 1970: the host's wall clock
-// (PrHtmlHost::wallNow), or else the wall time of the window's time origin plus the time since then on the host's clock
-// (PrHtmlHost::now). Dates then advance with the window's timers, also on a clock that the host runs itself.
+// Returns the clock that the window runs on (PrHtmlHost::clock), whose times its timers, frames and events carry.
+const PrClock* prHtmlWindowClock(const PrHtmlWindow* window);
+
+// The current time that the window's dates read, in milliseconds since 1970: the system time of the window's clock
+// (PrHtmlHost::clock).
 double prHtmlWindowCurrentTime(const PrHtmlWindow* window);
 
 // Returns the orientation of the window's screen (screen-orientation/#dom-screen-orientation).
@@ -1472,11 +1488,6 @@ void prHtmlWindowScrollBy(PrHtmlWindow* window, const PrCssScrollToOptions* opti
 // the timer with that id and releases its handler, and does nothing if there is none. An interval that its handler
 // cancels does not run again.
 int32_t prHtmlWindowSetTimeout(PrHtmlWindow* window, const PrHtmlTimerHandler* handler, int32_t timeout, bool repeats);
-
-// Marks the window's event loop as performing a microtask checkpoint, or no longer, as the host runs microtasks within
-// a task: a microtask is then the currently running task, so a timer that it sets is nested in no timer
-// (html/#timer-initialisation-steps).
-void prHtmlWindowSetPerformingMicrotasks(PrHtmlWindow* window, bool performing);
 void prHtmlWindowClearTimeout(PrHtmlWindow* window, int32_t id);
 
 // Runs `handler` after `milliseconds`, and retains a copy of it until then (html/#run-steps-after-a-timeout). No id
@@ -1500,7 +1511,7 @@ void prHtmlWindowCancelIdleCallback(PrHtmlWindow* window, uint32_t handle);
 // Returns the milliseconds left before `deadline`, which an idle callback received, or before a timer or an animation
 // frame that has since become due first (requestidlecallback/#dom-idledeadline-timeremaining). The result is never
 // negative.
-double prHtmlWindowIdleTimeRemaining(const PrHtmlWindow* window, double deadline);
+double prHtmlWindowIdleTimeRemaining(const PrHtmlWindow* window, PrClockTime deadline);
 
 // Dispatches `event` at the window as a trusted event (html/#report-an-exception). `event` must be an ErrorEvent that
 // the caller made cancelable. Returns true if no listener canceled it, which means that the exception still needs to be

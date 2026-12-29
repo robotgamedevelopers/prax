@@ -1,6 +1,8 @@
 #include "image/backends/shared/src/image_shared.h"
 
 #include "pr/alloc.h"
+#include "pr/assert.h"
+#include "pr/color_space.h"
 #include "pr/mem.h"
 
 namespace pr_impl {
@@ -14,49 +16,37 @@ bool isTag(const uint8_t* bytes, const char* tag) {
 
 } // namespace
 
-PrStatus imageReadSource(const PrImageSource* source, const PrImageLimits& limits, uint64_t readerBytes,
-        uint8_t* PR_NULLABLE* PR_NONNULL out, size_t* size) {
-    *out = nullptr;
-    *size = 0;
-    uint64_t length = prImageSourceSize(source);
-    if (length > limits.inputBytes || length > size_t(-1) || length > limits.workingBytes ||
-            readerBytes > limits.workingBytes - length)
-        return PrStatus_Limit;
-    uint8_t* bytes = static_cast<uint8_t*>(prMemoryAlloc(size_t(length)));
-    PrStatus status = prImageSourceRead(source, 0, bytes, size_t(length));
-    if (status != PrStatus_Ok) {
-        prMemoryFree(bytes);
-        return status;
+PrImageRecognition imageRecognizeSignature(PrByteView prefix, bool complete, uint64_t signatureBytes,
+        bool (*hasSignature)(PrByteView bytes), uint64_t* needed) {
+    if (prefix.size < signatureBytes && !complete) {
+        *needed = signatureBytes;
+        return PrImageRecognition_More;
     }
-    *out = bytes;
-    *size = size_t(length);
+    return hasSignature(prefix) ? PrImageRecognition_Yes : PrImageRecognition_No;
+}
+
+PrStatus imageCheckBytes(const PrBlob* bytes, const PrImageLimits& limits, uint64_t readerBytes) {
+    uint64_t size = prBlobBytes(bytes).size;
+    if (size > limits.workingBytes || readerBytes > limits.workingBytes - size)
+        return PrStatus_Limit;
     return PrStatus_Ok;
+}
+
+PrStatus imageOpenPart(PrImageDecoder* decoder, const PrBlob* container, PrByteView part, const PrImageLimits* limits) {
+    PrByteView whole = prBlobBytes(container);
+    PR_ASSERT(part.data >= whole.data && part.data + part.size <= whole.data + whole.size);
+    const PrBlob* slice = prBlobSlice(container, uint64_t(part.data - whole.data), part.size);
+    const PrBlobSource* source = prBlobSourceCreateBlob(slice);
+    PrStatus status = prImageDecoderOpen(decoder, source, limits);
+    prBlobSourceRelease(source);
+    prBlobRelease(slice);
+    return status;
 }
 
 PrColorSpace imageCicpSpace(uint8_t primaries, uint8_t transfer, uint8_t matrix, uint8_t fullRange) {
     if (matrix != 0 || fullRange != 1)
         return PrColorSpace_Count;
-    // Primaries: 1 is BT.709 and sRGB, 9 is BT.2020 and BT.2100, 12 is Display P3. Transfer: 13 is sRGB's, 8 is linear,
-    // 16 is PQ, 18 is HLG, and 1, 6, 14 and 15 are BT.709's and BT.2020's.
-    bool rec709Curve = transfer == 1 || transfer == 6 || transfer == 14 || transfer == 15;
-    switch (primaries) {
-        case 1:
-            return transfer == 13 ? PrColorSpace_Srgb : transfer == 8 ? PrColorSpace_SrgbLinear : PrColorSpace_Count;
-        case 12:
-            if (transfer == 13)
-                return PrColorSpace_DisplayP3;
-            return transfer == 8 ? PrColorSpace_DisplayP3Linear : PrColorSpace_Count;
-        case 9:
-            if (transfer == 16)
-                return PrColorSpace_Rec2100Pq;
-            if (transfer == 18)
-                return PrColorSpace_Rec2100Hlg;
-            if (transfer == 8)
-                return PrColorSpace_Rec2100Linear;
-            return rec709Curve ? PrColorSpace_Rec2020 : PrColorSpace_Count;
-        default:
-            return PrColorSpace_Count;
-    }
+    return prColorSpaceFromCicp(primaries, transfer);
 }
 
 PrColorSpace imageProfileCicpSpace(PrByteView profile) {

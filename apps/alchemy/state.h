@@ -7,6 +7,7 @@
 #include "pr/array.h"
 #include "pr/base.h"
 #include "pr/compress.h"
+#include "pr/file.h"
 #include "pr/hash.h"
 #include "pr/hash_key.h"
 #include "pr/image.h"
@@ -242,6 +243,7 @@ UseWhat parseUseWhat(PrStringView name);
 // The state of the application.
 struct AppState {
     // The services, which main() owns.
+    PrFileSystem* fs = nullptr;
     ComfyClient* client = nullptr;
     ImageCache* images = nullptr;
     PrImageCodecSet* codec = nullptr;
@@ -321,8 +323,8 @@ bool generate(AppState& state);
 // Stops the run that the server is running.
 void interruptRun(AppState& state);
 
-// Takes the server's events and the landed model surveys into the state, and moves the held events on by `dt` seconds.
-// Called once per frame, before the build.
+// Takes the server's events and the landed model surveys into the state, and moves the held events on by `dt`
+// milliseconds. Called once per frame, before the build.
 void pumpEvents(AppState& state, double dt);
 
 // Returns the job that the status bar reports: the running job, or else the next pending one, or null.

@@ -29,9 +29,12 @@
 #include "pr/text_buffer.h"
 
 #include "css/src/css_color_value.h"
+#include "css/src/css_math.h"
 #include "css/src/css_property.h"
+#include "css/src/css_random.h"
 #include "css/src/css_style_group.h"
 #include "css/src/css_value.h"
+#include "css/src/css_value_def.h"
 
 PR_ASSUME_NONNULL_BEGIN
 
@@ -87,11 +90,21 @@ inline CssValueRun cssStyleValue(const CssStyleValues* values, uint32_t index) {
 // name.
 constexpr uint32_t kCssCustomInvalid = 0xffffffffu;
 
+// What a custom property's value was computed from beyond its text, which a value that substitutes it inherits. A value
+// is part of what two sets compare along with its traits.
+enum {
+    CssCustomTrait_Tainted = 1 << 0,        // an attr() (css-values-5/#attr-security)
+    CssCustomTrait_ReadsViewport = 1 << 1,  // a length relative to the viewport
+};
+typedef uint8_t CssCustomTraits;
+
 // One entry of a set. Entries are sorted by name hash, then by name.
 struct CssCustomEntry {
     uint32_t hash;                  // cssCustomHash of the name
     uint32_t name;                  // offsets into the set's text
-    uint32_t nameSize;
+    uint32_t nameSize : 29;
+    uint32_t resets : 1;            // CssCustomRow::resets
+    uint32_t traits : 2;            // CssCustomTraits of a valid value
     uint32_t value;
     uint32_t valueSize;             // kCssCustomInvalid for a guaranteed-invalid value
 };
@@ -113,6 +126,10 @@ struct CssCustomProperties {
     char* PR_NULLABLE text;
     CssStyleTable* PR_NULLABLE owner; // the table that interns the set; the set leaves it when freed
     uint32_t slot;                    // the set's position among the sets of its part of the owner
+
+    // True if an own entry resets (CssCustomRow::resets). Such an entry is always an own entry: the set of each child
+    // of the element hides it with the property's initial value, unless the child declares the property.
+    bool resets;
 };
 
 // An entry used to create a set: a name and its value, which the set copies.
@@ -120,7 +137,12 @@ struct CssCustomRow {
     uint32_t hash;
     PrStringView name;
     PrStringView value;
-    bool invalid;                   // true for a guaranteed-invalid value; `value` is ignored
+    bool invalid;                   // true for a guaranteed-invalid value; `value` and `traits` are ignored
+    CssCustomTraits traits;
+
+    // True for the value of a registered property that does not inherit, other than its initial value, that the element
+    // declared. The set of a child that does not declare the property holds its initial value instead.
+    bool resets;
 };
 
 // Returns the hash that orders and finds entries by `name`.
@@ -135,10 +157,12 @@ bool cssCustomBefore(uint32_t hashA, PrStringView a, uint32_t hashB, PrStringVie
 const CssCustomProperties* cssCustomPropertiesCreate(CssStyleTable* table, const CssCustomProperties* PR_NULLABLE base,
     const CssCustomRow* PR_NULLABLE rows, uint32_t count);
 
-// Looks up the value of custom property `name`. Returns false if the set has no valid value for it.
-bool cssCustomValue(const CssCustomProperties* PR_NULLABLE custom, PrStringView name, PrStringView* out);
+// Looks up the value of custom property `name`, and writes its traits to `*traits` if it is given. Returns false if the
+// set has no valid value for it.
+bool cssCustomValue(const CssCustomProperties* PR_NULLABLE custom, PrStringView name, PrStringView* out,
+    CssCustomTraits* PR_NULLABLE traits = nullptr);
 
-// Returns true if the two sets hold the same names with the same values, however they are layered.
+// Returns true if the two sets hold the same names with the same values and traits, however they are layered.
 bool cssCustomPropertiesEqual(const CssCustomProperties* PR_NULLABLE a, const CssCustomProperties* PR_NULLABLE b);
 
 // Adds or releases a reference. The last release frees the set and releases its base.
@@ -248,6 +272,72 @@ enum {
 };
 typedef uint8_t CssAppearance;
 
+// The position of a legacy justify-items, which a child's plain legacy computes to
+// (css-align-3/#valdef-justify-items-legacy).
+enum : uint8_t {
+    CssLegacyItems_None,            // the value is not legacy, so a child's plain legacy computes to normal
+    CssLegacyItems_Left,
+    CssLegacyItems_Right,
+    CssLegacyItems_Center,
+    CssLegacyItems_Count,
+};
+typedef uint8_t CssLegacyItems;
+
+// What the cascade decided of an element besides its values (CssComputedStyle::flags).
+enum : uint16_t {
+    // A property that does not inherit takes the parent's value, as with `inherit`.
+    CssStyleFlag_InheritsReset = 1u << 0,
+
+    // Absolutely positioned, with a display blockified from an inline-level one.
+    CssStyleFlag_StaticInline = 1u << 1,
+
+    // The display computed to flow-root or inline-block from a legacy box, -webkit-box or -webkit-inline-box, whose
+    // lines clamp (css-overflow-4/#webkit-line-clamp). A continue of -webkit-legacy collapses its lines, and is normal
+    // on any other box.
+    CssStyleFlag_LegacyClamp = 1u << 2,
+
+    // The boxes of the element's children are a flex or grid container's items, which blockifies their display
+    // (css-display-4/#transformations). This holds if the element's display is flex, inline-flex, grid or inline-grid.
+    // It also holds for contents, if the parent's children's boxes are items, because contents puts the element's
+    // children among its parent's children (css-display-4/#box-generation).
+    CssStyleFlag_ChildrenAreItems = 1u << 3,
+
+    // The boxes of the element's children are the items of a legacy box, which lays them out as -webkit-box-flex and
+    // -webkit-box-ordinal-group say (compat/#css-property-mappings). This holds if the element's display is -webkit-box
+    // or -webkit-inline-box, unless the element lays a legacy box out as flow (cssBoxFlowsLegacyBox), and for contents
+    // if it holds for the parent. LegacyItem holds if it holds for the parent.
+    CssStyleFlag_ChildrenAreLegacyItems = 1u << 4,
+    CssStyleFlag_LegacyItem = 1u << 5,
+
+    // A value read a metric of the element's or its parent's font, or of the root's (CssFontMetrics). A change of the
+    // fonts that the style's font may come from restyles such an element.
+    CssStyleFlag_ReadsFontMetrics = 1u << 6,
+    CssStyleFlag_ReadsRootMetrics = 1u << 7,
+
+    // Rendered in the top layer of its document (CssCascadeInput::topLayer), whose box is a sibling of the root's.
+    CssStyleFlag_TopLayer = 1u << 8,
+
+    // The flags that decide the boxes of the element and of its children, besides its values.
+    CssStyleFlag_Boxes = CssStyleFlag_StaticInline | CssStyleFlag_LegacyClamp | CssStyleFlag_ChildrenAreItems |
+        CssStyleFlag_ChildrenAreLegacyItems | CssStyleFlag_LegacyItem | CssStyleFlag_TopLayer,
+
+    // The flags that say which metrics the element's values read. A copy of its style for another element leaves them
+    // out.
+    CssStyleFlag_Metrics = CssStyleFlag_ReadsFontMetrics | CssStyleFlag_ReadsRootMetrics,
+
+    // The flags that the groups of a style decide as they are computed (CssCascadeScratch::flags).
+    CssStyleFlag_Groups = CssStyleFlag_InheritsReset | CssStyleFlag_StaticInline | CssStyleFlag_LegacyClamp,
+
+    // Whether the children's boxes are items, and of a legacy box.
+    CssStyleFlag_Items = CssStyleFlag_ChildrenAreItems | CssStyleFlag_ChildrenAreLegacyItems,
+};
+typedef uint16_t CssStyleFlags;
+
+// Sets `flag` in `flags` if `on`, and clears it otherwise.
+inline void cssStyleFlagsSet(CssStyleFlags& flags, CssStyleFlags flag, bool on) {
+    flags = CssStyleFlags(on ? flags | flag : flags & ~flag);
+}
+
 // An element's computed style. It holds a reference to a group of each kind, its custom properties, the longhands that
 // important declarations won, and the locale that its language resolves to. The locale inherits in the same way as the
 // properties of an inherited group.
@@ -263,21 +353,16 @@ struct CssComputedStyle {
     // of the element or pseudo-element that originates it.
     CssAppearance appearance;
 
-    bool inheritsReset;                                  // a property that does not inherit takes the parent's value,
-                                                         // as with `inherit`
-    bool staticInline;                                   // absolutely positioned, with a display blockified from an
-                                                         // inline-level one
+    CssStyleFlags flags;
 
-    // The boxes of the element's children are a flex or grid container's items, which blockifies their display
-    // (css-display-4/#transformations). This holds if the element's display is flex, inline-flex, grid or inline-grid.
-    // It also holds for contents, if the parent's children's boxes are items, because contents puts the element's
-    // children among its parent's children (css-display-4/#box-generation).
-    bool childrenAreItems;
+    // The position of the element's justify-items if it is legacy, which its children's plain legacy computes to.
+    CssLegacyItems legacyItems;
 
-    // A value read a metric of the element's or its parent's font, or of the root's (CssFontMetrics). A change of the
-    // fonts that the style's font may come from restyles such an element.
-    bool readsFontMetrics;
-    bool readsRootMetrics;
+    // A highlight pseudo-element's color or background-color has a cascaded value, or inherits one through the
+    // highlights of its originating element's ancestors. A highlight without one shows the paired default highlight
+    // colors (css-pseudo-4/#paired-defaults). The user agent declares no highlight colors, so every cascaded value is
+    // an author's.
+    bool highlightColors;
 
     CssFontBases font;              // the bases that the font group gives (cssComputedStyleSetFontBases)
 };
@@ -285,6 +370,13 @@ struct CssComputedStyle {
 // Sets a style's font bases from its font group. The code that creates a style calls this once the style's groups are
 // set.
 void cssComputedStyleSetFontBases(CssComputedStyle* style);
+
+// Returns the position of a computed justify-items, `run`, if it is legacy.
+CssLegacyItems cssLegacyItems(CssValueRun run);
+
+// Returns the computed justify-items `legacy <position>`, written in `nodes`, which is what a child's plain legacy
+// computes to under a parent whose value is legacy at `position`, however the parent's value was written.
+CssValueRun cssLegacyItemsValue(CssLegacyItems position, CssValueNode (&nodes)[2]);
 
 // Returns the computed value of `property`, which the engine renders. A flow-relative property has the computed value
 // of its physical counterpart, chosen by the style's own writing mode and direction (cssPhysicalProperty).
@@ -309,7 +401,8 @@ bool cssIsFlowRelative(PrCssProperty property);
 void cssComputedStyleRetain(const CssComputedStyle* style);
 void cssComputedStyleRelease(const CssComputedStyle* PR_NULLABLE style);
 
-// Returns true if an important declaration won `property` in the style's cascade.
+// Returns true if an important declaration won `property` in the style's cascade. The user agent's important rules win
+// overlay for every element (css-position-4/#overlay).
 bool cssStyleIsImportant(const CssComputedStyle* style, PrCssProperty property);
 
 // Creates the list of `count` important longhands in increasing order, with one reference, or retains or releases one.
@@ -333,6 +426,17 @@ struct CssViewport {
 constexpr CssFontBases kCssInitialFontBases =
     cssFontBases(kCssMediumFontSize, kCssMediumFontSize * kCssNormalLineHeight);
 
+// Gives container-relative lengths their base (css-conditional-5/#container-lengths): sets `*px` to the size in px of
+// the content box of the element's query container in the physical axis `vertical`, and returns true, or returns false
+// if no ancestor is a query container in that axis, so that the length is relative to the small viewport.
+typedef bool (*CssContainerLengthFn)(void* PR_NULLABLE context, bool vertical, double* px);
+
+// What resolves an element's container-relative lengths, which a style takes from its ancestors.
+struct CssContainerLengths {
+    CssContainerLengthFn sizeFn;
+    void* PR_NULLABLE context;
+};
+
 // The values that a computed value is relative to (css-values-4/#relative-lengths). The font group computes `font-size`
 // first, then `line-height`, then the rest. `font` changes as it goes. It holds the parent's bases while font-size
 // computes, takes the element's font size before line-height computes, and takes the element's line height after.
@@ -343,10 +447,29 @@ struct CssStyleContext {
     PrColor parentColor;            // the parent's computed color, which `color: currentcolor` takes
     CssViewport viewport;
     bool* PR_NULLABLE readsViewport;   // set if a value resolves a length relative to the viewport's extent
-    bool* PR_NULLABLE readsFont;       // set if a value resolves a length relative to the element's font
+
+    // The query containers of container-relative lengths, or null to resolve them against the small viewport, as where
+    // no ancestor is a query container.
+    const CssContainerLengths* PR_NULLABLE containers;
+
+    // Set if a value depends on the font group: it resolves a length relative to the element's font, or it computes
+    // with the parent's direction.
+    bool* PR_NULLABLE readsFont;
+
+    // True if `root` is the element's own font, as the root element's is once its font computes, so that a
+    // root-relative length reads the font too (readsFont).
+    bool rootIsFont;
 
     // Measures and records the metrics that ex, cap, ch and ic read, or null to take each metric's fallback.
     CssFontMetrics* PR_NULLABLE metrics;
+
+    // Names the random functions of a typed value, such as a registered custom property's or a style query's, which
+    // then take their base values (cssResolveRandom), or null to leave them as written.
+    const CssRandomScope* PR_NULLABLE random;
+
+    // What the tree-counting functions of a typed value give (cssResolveTreeCounting), or null to leave them as
+    // written.
+    const CssTreeCounting* PR_NULLABLE counting;
 };
 
 // The parts that a table divides its groups among, chosen by the top bits of each group's hash. Each part has a lock of
@@ -376,6 +499,10 @@ struct CssStyleTable {
     const CssStyleValues* PR_NULLABLE initial[CssStyleGroup_Count]; // the group of initial values for each kind
     CssStyleTablePart parts[kCssStyleTableParts];                   // indexed by the top bits of a group's hash
     CssCustomTablePart customParts[kCssStyleTableParts];            // indexed by the top bits of a set's key
+
+    // The Flex group of an element that declares none of its properties under a parent whose justify-items is legacy,
+    // by the parent's position: the initial values, but justify-items, which is the parent's. None's is null.
+    const CssStyleValues* PR_NULLABLE legacyFlex[CssLegacyItems_Count];
 };
 
 // Initializes a table that holds the initial groups, or frees what the table holds. The groups and sets that styles
@@ -408,6 +535,10 @@ void cssStyleBuilderReset(CssStyleBuilder* builder);
 // Returns the group of initial values of the properties of `group`. The caller holds one reference to it.
 const CssStyleValues* cssStyleInitial(CssStyleBuilder* builder, CssStyleGroup group);
 
+// Returns the table's Flex group for an element that declares none of its properties under a parent whose justify-items
+// is legacy at `position`, which is not None. The caller holds one reference to it.
+const CssStyleValues* cssStyleLegacyFlex(CssStyleBuilder* builder, CssLegacyItems position);
+
 // Starts a group, whose values the caller adds in slot order.
 void cssStyleBegin(CssStyleBuilder* builder);
 
@@ -422,6 +553,14 @@ void cssStyleComputeValue(CssValuePool* pool, PrCssProperty property, CssValueRu
 // family is the user agent's (css-fonts-4/#font-family-prop).
 void cssStyleComputeInitial(CssValuePool* pool, PrCssProperty property, const CssStyleContext& context);
 
+// Appends the computed value of a value of the data type `type` to `pool`, as a property that takes the type computes
+// it (css-properties-values-api-1/#calculation-of-computed-values): a numeric value in the canonical unit of its type,
+// with a calculation resolved where it can be (css-values-4/#calc-computed-value), and an integer rounded; a color as
+// the color properties other than `color` compute one; an image with its lengths absolute; and anything else, such as a
+// transform, with its lengths absolute. Its random functions take their base values in `context.random`, and its
+// tree-counting functions their integers in `context.counting`, if given.
+void cssStyleComputeTyped(CssValuePool* pool, CssValueDef type, CssValueRun specified, const CssStyleContext& context);
+
 // Returns the px of `number` in the length unit `unit`, relative to `context` (css-values-4/#lengths), or false if
 // `context` does not resolve the unit.
 bool cssStyleLengthPx(double number, PrCssUnit unit, const CssStyleContext& context, double* out);
@@ -432,6 +571,10 @@ void cssStyleAddValue(CssStyleBuilder* builder, CssValueRun computed);
 // Returns the value that the builder added last.
 CssValueRun cssStyleLastValue(const CssStyleBuilder* builder);
 
+// Makes the value that the builder added last, of `property`, the value of a declaration in the shadow tree whose root
+// is `tree`, for the tree-scoped references that it holds (cssValuePoolScopeTree).
+void cssStyleScopeLastValue(CssStyleBuilder* builder, PrCssProperty property, const PrDomNode* tree);
+
 // Ends the group and returns it interned in the builder's table. The caller holds one reference to it.
 const CssStyleValues* cssStyleEnd(CssStyleBuilder* builder, CssStyleGroup group);
 
@@ -441,8 +584,14 @@ void cssStyleValuesRelease(const CssStyleValues* PR_NULLABLE values);
 
 // Replaces `out` with the families of a computed font-family (css-fonts-4/#font-family-prop), whose names are views of
 // `names`, which the call also replaces. A keyword, alone or in generic(), is a generic family. A string or a sequence
-// of identifiers names a family, never a generic one.
+// of identifiers names a family, never a generic one. A family that a shadow tree defines (cssScopeFamilies) is named
+// by the tree's name for it (cssAppendTreeFamilyScope).
 void cssFontFamilies(CssValueRun run, PrTextBuffer* names, RawArray<PrFontFamily>* out);
+
+// Appends to the name of a family that the @font-face rules of the shadow tree whose root is `tree` define what makes
+// it the name that the font set knows the tree's faces of the family by, which no other tree's family, nor a family
+// that a style sheet can name, has (css-shadow-1/#shadow-names).
+void cssAppendTreeFamilyScope(PrTextBuffer* name, const PrDomNode* tree);
 
 // Returns what the style's font-variant longhands, font-kerning, font-feature-settings and font-synthesis longhands ask
 // of the shaping of its text (css-fonts-4/#feature-variation-precedence), or null if they ask for shaping's defaults.
@@ -553,6 +702,11 @@ double cssMathDepthScale(const CssStyleContext& context, int32_t inherited, int3
 // Writes the color of the value at `index` of `run` in `context`, in its own space with its missing components, as
 // cssResolveColor resolves it before converting it. Returns false for a value that is not a <color>.
 bool cssResolveColorComponents(CssValueRun run, uint32_t index, const CssColorContext& context, CssColor* out);
+
+// Writes the color of the value at `index` of `run` in `context` as cssResolveColorComponents does, for an animation to
+// combine, which reads a color that an animation combined with the range that combining gave it
+// (CssValueAuxFlag_ColorUnclamped). Every other reader takes the channels in their range.
+bool cssResolveColorCombining(CssValueRun run, uint32_t index, const CssColorContext& context, CssColor* out);
 
 // Returns `color` converted to `space` for interpolation (css-color-4/#interpolation-missing): its missing analogous
 // components are carried forward as missing, and a conversion to another space makes a powerless hue missing.

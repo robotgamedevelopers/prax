@@ -18,8 +18,10 @@ namespace pr_impl {
 namespace {
 
 // The system's fonts, from DirectWrite's shared factory. `fonts` holds the fonts installed for all users and for the
-// current user, and `fallback` is the system's font fallback. Objects of the shared factory are thread-safe.
+// current user, and `fallback` is the system's font fallback. Objects of the shared factory are thread-safe. The fonts'
+// files are read through `fs`.
 struct DirectWriteSystem : PrFontSystem {
+    PrFileSystem* fs;
     IDWriteFactory3* factory;
     IDWriteFontSet* fonts;
     IDWriteFontFallback* fallback;
@@ -34,7 +36,7 @@ PrRawString nameOf(IDWriteLocalizedStrings* names) {
         at = 0;
     UINT32 length = 0;
     if (names->GetCount() > at && SUCCEEDED(names->GetStringLength(at, &length)) && length != 0) {
-        wchar_t* wide = static_cast<wchar_t*>(prMemoryAlloc((size_t(length) + 1) * sizeof(wchar_t)));
+        wchar_t* wide = allocArray<wchar_t>(size_t(length) + 1);
         if (SUCCEEDED(names->GetString(at, wide, length + 1)))
             name = prWindowsNarrowToRawString(wide, length);
         prMemoryFree(wide);
@@ -54,7 +56,7 @@ PrRawString pathOf(IDWriteFontFaceReference* reference) {
     if (SUCCEEDED(reference->GetFontFile(&file)) && SUCCEEDED(file->GetLoader(&loader)) &&
             SUCCEEDED(loader->QueryInterface(IID_PPV_ARGS(&local))) && SUCCEEDED(file->GetReferenceKey(&key, &keySize)) &&
             SUCCEEDED(local->GetFilePathLengthFromKey(key, keySize, &length)) && length != 0) {
-        wchar_t* wide = static_cast<wchar_t*>(prMemoryAlloc((size_t(length) + 1) * sizeof(wchar_t)));
+        wchar_t* wide = allocArray<wchar_t>(size_t(length) + 1);
         if (SUCCEEDED(local->GetFilePathFromKey(key, keySize, wide, length + 1)))
             path = prWindowsNarrowToRawString(wide, length);
         prMemoryFree(wide);
@@ -69,7 +71,7 @@ PrRawString pathOf(IDWriteFontFaceReference* reference) {
 }
 
 // Adds the local files of the fonts of `fonts` to `set` as files of `family`, and returns true if it added any.
-bool addFiles(PrFontSet* set, IDWriteFontSet* fonts, PrStringView family) {
+bool addFiles(PrFileSystem* fs, PrFontSet* set, IDWriteFontSet* fonts, PrStringView family) {
     bool added = false;
     UINT32 count = fonts->GetFontCount();
     for (UINT32 i = 0; i < count; ++i) {
@@ -79,7 +81,7 @@ bool addFiles(PrFontSet* set, IDWriteFontSet* fonts, PrStringView family) {
         PrRawString path = pathOf(reference);
         reference->Release();
         if (!prRawStringIsNull(&path)) {
-            prFontSetAddFileFamily(set, family, prRawStringView(&path));
+            prFontSetAddFileFamily(set, fs, family, prRawStringView(&path));
             added = true;
         }
         prRawStringReset(&path);
@@ -111,7 +113,7 @@ bool addFamily(PrFontSystem* system, PrFontSet* set, PrStringView family) {
         DWRITE_FONT_PROPERTY property{id, name, nullptr};
         IDWriteFontSet* matching = nullptr;
         if (SUCCEEDED(d->fonts->GetMatchingFonts(&property, 1, &matching))) {
-            added = addFiles(set, matching, family);
+            added = addFiles(d->fs, set, matching, family);
             matching->Release();
         }
         if (added)
@@ -165,26 +167,26 @@ struct ClusterSource final : IDWriteTextAnalysisSource {
     ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
     ULONG STDMETHODCALLTYPE Release() override { return 1; }
 
-    HRESULT STDMETHODCALLTYPE GetTextAtPosition(UINT32 position, const WCHAR** out, UINT32* outLength) override {
+    HRESULT STDMETHODCALLTYPE GetTextAtPosition(UINT32 position, const WCHAR** out, UINT32* outLength) noexcept override {
         *out = position < length ? text + position : nullptr;
         *outLength = position < length ? length - position : 0;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE GetTextBeforePosition(UINT32 position, const WCHAR** out, UINT32* outLength) override {
+    HRESULT STDMETHODCALLTYPE GetTextBeforePosition(UINT32 position, const WCHAR** out, UINT32* outLength) noexcept override {
         *out = position != 0 && position <= length ? text : nullptr;
         *outLength = position <= length ? position : 0;
         return S_OK;
     }
-    DWRITE_READING_DIRECTION STDMETHODCALLTYPE GetParagraphReadingDirection() override {
+    DWRITE_READING_DIRECTION STDMETHODCALLTYPE GetParagraphReadingDirection() noexcept override {
         return DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
     }
-    HRESULT STDMETHODCALLTYPE GetLocaleName(UINT32 position, UINT32* outLength, const WCHAR** out) override {
+    HRESULT STDMETHODCALLTYPE GetLocaleName(UINT32 position, UINT32* outLength, const WCHAR** out) noexcept override {
         *outLength = position < length ? length - position : 0;
         *out = locale;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetNumberSubstitution(UINT32 position, UINT32* outLength,
-            IDWriteNumberSubstitution** out) override {
+            IDWriteNumberSubstitution** out) noexcept override {
         *outLength = position < length ? length - position : 0;
         *out = nullptr;
         return S_OK;
@@ -227,7 +229,7 @@ PrRawString addFallback(PrFontSystem* system, PrFontSet* set, PrStringView text,
                 SUCCEEDED(font3->GetFontFaceReference(&reference))) {
             PrRawString path = pathOf(reference);
             if (!prRawStringIsNull(&path)) {
-                prFontSetAddFileFamily(set, prRawStringView(&family), prRawStringView(&path));
+                prFontSetAddFileFamily(set, d->fs, prRawStringView(&family), prRawStringView(&path));
                 added = true;
             }
             prRawStringReset(&path);
@@ -256,7 +258,7 @@ PrRawString addFallback(PrFontSystem* system, PrFontSet* set, PrStringView text,
 
 using namespace pr_impl;
 
-PrFontSystem* PR_NULLABLE prFontDirectWriteCreate(void) {
+PrFontSystem* PR_NULLABLE prFontDirectWriteCreate(PrFileSystem* fs) {
     IDWriteFactory3* factory = nullptr;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory3),
             reinterpret_cast<IUnknown**>(&factory))))
@@ -274,6 +276,7 @@ PrFontSystem* PR_NULLABLE prFontDirectWriteCreate(void) {
     system->addFamilyFn = addFamily;
     system->genericFamilyFn = genericFamily;
     system->addFallbackFn = addFallback;
+    system->fs = fs;
     system->factory = factory;
     system->fonts = fonts;
     system->fallback = fallback;

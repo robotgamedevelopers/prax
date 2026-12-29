@@ -20,6 +20,8 @@
 #include "pr/draw_list.h"
 #include "pr/draw_renderer.h"
 #include "pr/draw_select.h"
+#include "pr/file.h"
+#include "pr/file_select.h"
 #include "pr/font_bundle.h"
 #include "pr/font_select.h"
 #include "pr/font_set.h"
@@ -38,6 +40,7 @@
 #include "pr/layout_tree.h"
 #include "pr/net_select.h"
 #include "pr/print.h"
+#include "pr/resource_select.h"
 #include "pr/svg_glyph.h"
 #include "pr/task_select.h"
 #include "pr/text.h"
@@ -234,9 +237,9 @@ struct Gpu {
 struct Example;
 
 // A window that main.cpp composed: what the pages see of it (Window), the page's callbacks, the parent window, and the
-// objects it renders with. `chrome` holds what the last frame reported, for prKitWindow. A transparent window's swap
-// chain presents alpha. `framed` is true if the window began a frame since the texture cache's last trim. reapWindows
-// destroys a window marked `closing` after the callback that closed it returns.
+// objects it renders with. `chrome` holds the title bar that the last frame reported, for prKitWindow. A transparent
+// window's swap chain presents alpha. `framed` is true if the window began a frame since the texture cache's last trim.
+// reapWindows destroys a window marked `closing` after the callback that closed it returns.
 struct Composed final : Window {
     Example* example = nullptr;
     void (*build)(Features& f, Window& window, PrLayoutNode content) = nullptr;
@@ -262,6 +265,9 @@ struct Example {
     PrCommandRegistry* commands = nullptr;
     PrNet* PR_NULLABLE net = nullptr;           // only while automation is asked for
     PrAppHost* host = nullptr;
+    PrFileSystem* PR_NULLABLE files = nullptr;
+    PrClock* PR_NULLABLE clock = nullptr;
+    PrResources* PR_NULLABLE resources = nullptr;
     PrTaskPool* PR_NULLABLE pool = nullptr;
     PrCompressCodecSet* PR_NULLABLE compress = nullptr;
     PrImageCodecSet* PR_NULLABLE images = nullptr;
@@ -410,7 +416,7 @@ void reapWindows(Example& x) {
 // Sets the texture cache's time. If this window has already begun a frame since the last trim, trims the cache and
 // starts a new period for every window. If the trim cancelled a realization that was waiting, a window that has not
 // drawn since the last trim may have asked for it, and is asked for a frame.
-void beginWindowFrame(Example& x, Composed& w, double time) {
+void beginWindowFrame(Example& x, Composed& w, PrClockTime time) {
     prTextureCacheSetTime(x.textures, time);
     if (w.framed) {
         bool anyCancelled = prTextureCacheTrim(x.textures);
@@ -426,7 +432,7 @@ void beginWindowFrame(Example& x, Composed& w, double time) {
 // Declares a round: the window's root, with its title in its own title bar, and the page's content.
 void build(void* context, PrUi*, const PrUiRound*) {
     Composed& w = composedOf(context);
-    PrKitWindowParts parts = prKitWindow(w.kit, &w.chrome);
+    PrKitWindowParts parts = prKitWindow(w.kit, w.chrome);
     if (w.decoration == PrAppWindowDecoration_Custom)
         prKitLabel(w.kit, parts.titleBar, {.text = prAppWindowTitle(w.window)}, {.role = PrKitTextRole_Strong});
     w.build(w.example->features, w, parts.content);
@@ -460,9 +466,7 @@ PrAppOutput frame(void* context, PrAppWindow* window, const PrAppFrame* f) {
     prDrawPresenterPresent(w.presenter, &present);
     PrAppOutput output = prUiOutput(w.ui);
     // An animated image changes at a known time, so the window requests a frame for then.
-    double next = prTextureCacheNextFrame(x.textures);
-    if (next != 0 && (output.frameTime == 0 || next < output.frameTime))
-        output.frameTime = next;
+    output.frameTime = prClockTimeEarliest(output.frameTime, prTextureCacheNextFrame(x.textures));
     reapWindows(x);
     return output;
 }
@@ -514,8 +518,8 @@ PrStatus openComposed(void* PR_NULLABLE context, const WindowDesc& desc, Window*
     w->transparent = desc.window.transparent || desc.window.backdrop != PrAppWindowBackdrop_Opaque;
     PrLayoutTreeDesc treeDesc{.shaper = x.shaper};
     w->tree = prLayoutTreeCreate(&treeDesc);
-    // The compositor's clock is the monotonic clock in milliseconds, the clock that PrAppFrame::time counts in seconds.
-    PrLayoutCompositorDesc compositorDesc{.canvasFilled = true};
+    // The compositor runs on the application's clock, whose time PrAppFrame::time carries.
+    PrLayoutCompositorDesc compositorDesc{.clock = x.clock, .canvasFilled = true};
     w->compositor = prLayoutCompositorCreate(&compositorDesc);
     w->list = prDrawListCreate();
     PrUiDesc uiDesc{.tree = w->tree, .compositor = w->compositor};
@@ -580,19 +584,29 @@ bool openControl(Example& x) {
     return true;
 }
 
-// Creates the host, the pool, the texture cache, the codecs and the decoder of SVG and bitmap glyphs, the fonts, the
-// shaper, and the control window, whose first frame creates the GPU device.
+// Creates the file system and the resources, the host, the pool, the texture cache, the codecs and the decoder of SVG
+// and bitmap glyphs, the fonts, the shaper, and the control window, whose first frame creates the GPU device.
 bool start(void* context, PrApp* app) {
     Example& x = exampleOf(context);
     x.app = app;
+    x.files = prFileSystemCreate(PrFileBackend_Default);
+    if (x.files == nullptr) {
+        printError("app_features: the build has no file system\n");
+        prAppExit(app, 1);
+        return false;
+    }
+    x.clock = prAppClock(app);
+    x.resources = prResourcesCreate(PrResourceBackend_Default);
     x.compress = prCompressCodecSetCreateDefault();
     x.commands = prCommandRegistryCreate();
-    x.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default) : nullptr;
+    x.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default, x.clock) : nullptr;
     PrAppHostDesc hostDesc{
         .app = app,
+        .clock = x.clock,
         .name = "app_features",
         .commands = x.commands,
         .net = x.net,
+        .files = x.files,
         .compress = x.compress,
     };
     x.host = prAppHostCreate(&hostDesc);
@@ -605,19 +619,21 @@ bool start(void* context, PrApp* app) {
     x.textures = prTextureCacheCreate(&texturesDesc);
     x.images = x.compress != nullptr ? prImageCodecSetCreateDefault(x.compress) : nullptr;
     x.glyphs = prSvgGlyphDecoderCreate(x.images, x.compress, x.textures);
-    // The system's fonts, or the Standard14 bundle if the platform has no font system, as on the web.
+    // The system's fonts, or the Standard14 bundle among the program's resources if the platform has no font system, as
+    // on the web.
     x.fonts = prFontSetCreate(nullptr);
-    x.system = prFontSystemCreate(PrFontSystemBackend_Default);
+    x.system = prFontSystemCreate(PrFontSystemBackend_Default, x.files);
     const PrFontBundle bundles[] = {PrFontBundle_Standard14};
     if (x.system != nullptr) {
         prFontSetSetSystem(x.fonts, x.system);
-    } else if (prFontBundleInstall(x.fonts, bundles, uint32_t(countOf(bundles))) == 0) {
+    } else if (x.resources == nullptr || prFontBundleInstall(x.fonts, x.resources, bundles, uint32_t(countOf(bundles))) == 0) {
         printError("app_features: the font bundles among its resources could not be installed\n");
         prAppExit(x.app, 1);
         return false;
     }
     x.shaper = prTextShaperCreate(PrTextShaperBackend_Default);
     x.features.app = x.app;
+    x.features.files = x.files;
     x.features.host = WindowHost{.open = openComposed, .close = closeComposed, .context = &x};
     if (!openControl(x)) {
         printError("app_features: the control window could not be created\n");
@@ -672,6 +688,8 @@ void shutdown(void* context, PrApp*) {
     prCompressCodecSetDestroy(x.compress);
     prNetDestroy(x.net);
     prCommandRegistryDestroy(x.commands);
+    prResourcesDestroy(x.resources);
+    prFileSystemDestroy(x.files);
 }
 
 } // namespace

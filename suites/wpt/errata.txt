@@ -34,10 +34,13 @@ css/compositing/mix-blend-mode/mix-blend-mode-stacking-context-001.html
 
 css/css-conditional/js/CSS-supports-details-content-pseudo-parsing.html:7
 css/css-forms/parsing/picker-select-pseudo-element.html:17
+css/css-shadow/part/pseudo-elements-after-part.html:0
     css-pseudo-4/#element-backed: "All pseudo-classes and pseudo-elements are syntactically
-    allowed after an element-backed pseudo-element", which ::details-content is, and
+    allowed after an element-backed pseudo-element", which ::details-content and ::part() are, and
     ::picker(select) is, being the select popover (html/#the-select-element-2). The corpus
-    rejects ::part() and ::slotted() after them, which not every engine does.
+    rejects ::part() and ::slotted() after them, which not every engine does. css-shadow-1/#part
+    says that ::part()::part() never matches, not that it is invalid, and the engine matches nothing
+    with it.
 
 css/css-counter-styles/japanese-formal/counter-japanese-formal-extended.html
 css/css-counter-styles/japanese-informal/counter-japanese-informal-extended.html
@@ -54,6 +57,20 @@ css/css-display/run-in/run-in-listitem-between-001.xht
     neither item draws a marker. css-lists-3/#marker-pseudo gives every list item a marker, and an item
     with no content lays out a line for its marker: an empty item is one line tall in Chrome, Firefox
     and Safari, and each draws both markers. The file predates markers that browsers draw this way.
+
+css/css-flexbox/alignment/flex-align-baseline-line-clamp-001.tentative.html:2,14,18,22,24
+css/css-flexbox/alignment/flex-align-baseline-line-clamp-002.tentative.html:0,2-4,6,8,10,12,14-16,18-20,22-23
+css/css-grid/alignment/grid-align-baseline-line-clamp-001.tentative.html:2,14,18,22,24
+css/css-grid/alignment/grid-align-baseline-line-clamp-002.tentative.html:0,2-4,6,8,10,12,14-16,18-20,22-23
+    csswg-drafts#14448 resolved on 2026-11-16, and css-overflow-4/#block-ellipsis now says that the block
+    overflow ellipsis displaces content back to the last soft wrap opportunity at which it fits, and if none
+    does, as if there were a soft wrap opportunity around every typographic character unit. Content that leaves
+    the ellipsis no room is displaced, all of it if need be, and a line left with none holds a strut.
+    The tentative cases predate the resolution: the line before the clamp point holds an inline-block 1em
+    wide in a container as wide, which leaves the ellipsis no room, and they keep the inline-block there,
+    with its baseline. The engine displaces it, so the line holds a strut of line-height 0, and the
+    container's baselines and size follow from that, as do those of a box around the line that the clamp
+    cuts, which ends with it.
 
 css/css-fonts/animations/font-palette-interpolation.html:112-113
     These cases expect a computed palette-mix() to keep the default interpolation method, as in
@@ -88,6 +105,18 @@ css/css-images/parsing/image-resolution-valid.html:1-2,8-11
     which css-images-4/#propdef-image-resolution gives as "per grammar": `from-image` before the
     <resolution>, and `snap` last. The file expects the order written.
 
+css/css-inline/baseline-source/baseline-source-first-002.html:8
+css/css-inline/baseline-source/baseline-source-last-001.html:8
+css/css-inline/baseline-source/baseline-source-last-002.html:8
+css/css-inline/baseline-source/baseline-source-last-003.html:8
+    csswg-drafts#14448 resolved on 2026-11-16, and css-overflow-4/#block-ellipsis now says that the block
+    overflow ellipsis displaces content back to the last soft wrap opportunity at which it fits, and if none
+    does, as if there were a soft wrap opportunity around every typographic character unit. Content that leaves
+    the ellipsis no room is displaced, all of it if need be, and a line left with none holds a strut.
+    The case predates the resolution: a -webkit-line-clamp: 3 inline box shrinks to the 1em inline-blocks of
+    its lines, which leaves the ellipsis no room on the third, and it keeps the inline-block there. The engine
+    displaces it, so the line holds a strut of line-height 0, and the box's baselines and size follow from that.
+
 css/css-lists/counter-001.html
 css/css-lists/counter-002.html
 css/css-lists/counter-003.html
@@ -108,6 +137,20 @@ css/css-multicol/parsing/column-pseudo-valid.html:2-3
     defined to exist in another specification, pseudo-element selectors are not valid when
     compounded to another pseudo-element selector." css-multicol-2/#column-pseudo defines
     ::column::scroll-marker, and no spec ::before::column.
+
+css/css-overflow/line-clamp/block-ellipsis-016.html
+    csswg-drafts#14448 resolved on 2026-11-16, and css-overflow-4/#block-ellipsis now says that the block
+    overflow ellipsis displaces content back to the last soft wrap opportunity at which it fits, and if none
+    does, as if there were a soft wrap opportunity around every typographic character unit. Content that leaves
+    the ellipsis no room is displaced, all of it if need be, and a line left with none holds a strut.
+    The reference predates the resolution and displaces `uncharacteristically` whole, where the engine
+    draws `uncharacteristicall…`.
+
+css/css-overflow/line-clamp/discard/discard-multicol-002.html
+    css-overflow-4/#block-ellipsis gives block-ellipsis the values no-ellipsis, ellipsis and a
+    string. The test sets auto, the value that ellipsis replaced, which is invalid, so the box
+    keeps no-ellipsis and its last line shows no ellipsis, where the reference draws one. With
+    ellipsis in its place, the engine matches the reference. No browser ships continue: discard.
 
 css/css-overflow/margin-block-end-scroll-area-001.html
     css-overflow-3/#scrollable: a box's scrollable overflow holds the margin areas of grid and
@@ -156,6 +199,20 @@ css/css-syntax/urange-parsing.html:0,30,47,66,76,87
     cannot appear inside one: a tokenizer reading code points cannot skip it. The suite tests
     the <urange> production css-syntax-3 removed, which was a pattern over existing tokens.
 
+css/css-text/animations/hyphen-limit-chars-interpolation.html:0,8,16,24,32,40,48,56,64,72,80,88
+    hyphenate-limit-chars takes integers in [0,∞] (css-text-4/#propdef-hyphenate-limit-chars), and a value that
+    interpolation takes below the range is clamped to it (css-values-4/#combining-range), so the cases at -0.5 give 0
+    where they expect -1. The harness computes each expectation from a style that it sets, and a -1 is invalid there,
+    so the expectation is the initial auto, which no interpolation of these values gives. No engine that keeps the
+    range passes these cases.
+
+css/css-text/hyphens/hyphens-auto-004.html
+    css-text-3/#white-space-phase-2 hangs the white space and other space separators that end a line,
+    U+3000 IDEOGRAPHIC SPACE among them, for white-space normal. The references set the six
+    ideographic spaces after `lation` on a line of their own, which they leave blank; hanging, they
+    end the line of `lation`. Firefox draws the six lines the engine does, and passes
+    hyphens-auto-003, which needs the same spaces to hang.
+
 css/css-text/parsing/hanging-punctuation-valid.html:7,9-10,12-16
     The canonical order of css-text-4/#propdef-hanging-punctuation is "per grammar": `first`,
     then `force-end` or `allow-end`, then `last`. The file expects the order written, as
@@ -165,6 +222,30 @@ css/css-text/parsing/word-space-transform-valid.html:5-6
     The canonical order of css-text-4/#propdef-word-space-transform is "per grammar": the
     keyword before `auto-phrase`. The file expects the order written, as
     image-resolution-valid.html:1.
+
+css/css-text/white-space/text-wrap-balance-float-005.html
+    css-text-4/#valdef-text-wrap-style-balance leaves the method of balancing to the user agent. The engine narrows
+    every line by the same amount, the most that keeps the number of lines, as Chrome and Firefox do, and breaks
+    `abcde fghi jklm`, `nop` beside the floats, and `qrst uvw xyz!`. The reference breaks `abcde fghi`, `jklm nop` and
+    `qrst uvw xyz!`, which leaves the same spaces, 54, 114 and 78 px, on other lines, so no measure of how even the
+    spaces are tells them apart. It follows from laying the paragraph out again at each narrowing, placing the floats
+    anew, and narrowing a line no further once a float lands on it, which is a property of one implementation's
+    method. Chromium fails the test.
+
+css/css-text/white-space/text-wrap-balance-line-clamp-003.html
+css/css-text/white-space/text-wrap-balance-line-clamp-004.html
+    csswg-drafts#14448 resolved on 2026-11-16, and css-overflow-4/#block-ellipsis now says that the block
+    overflow ellipsis displaces content back to the last soft wrap opportunity at which it fits, and if none
+    does, as if there were a soft wrap opportunity around every typographic character unit. Content that leaves
+    the ellipsis no room is displaced, all of it if need be, and a line left with none holds a strut.
+    The references predate the resolution and displace the unbreakable word whole, `unbreakable` and
+    `123456789012`. The engine draws `unbreaka…` and `12345678…`, as Chrome, Firefox and Safari do.
+
+css/css-transforms/parsing/transform-valid.html:18,20,22,36,38
+    The cases expect scaleX(), scaleY(), scaleZ(), skewX() and skewY() to serialize in lowercase, while
+    translateX() and translateY() keep the camel case that css-transforms-1/#transform-functions and
+    css-transforms-2/#transform-functions spell them in. Chrome, Firefox and Safari serialize every one of these
+    functions in that camel case however it was written, as the engine does.
 
 css/css-typed-om/stylevalue-serialization/cssKeywordValue.tentative.html:1
     css-typed-om-1/#keywordvalue-serialization returns the value string unchanged; the test
@@ -201,6 +282,12 @@ dom/events/Event-dispatch-click.tentative.html:4-5
     type to date restores nothing. Chrome and WebKit leave the morphed checkbox checked and the
     morphed radio checked over its group, as the engine does. Only Firefox restores them, as the
     tentative test expects.
+
+dom/nodes/MutationObserver-characterData.html:12
+    html/#tag-open-state sends a U+003F QUESTION MARK to the processing instruction open state, so
+    `<?processing data?>` is a processing instruction whose data is `data`. The case predates
+    processing instructions in HTML and expects the bogus comment `?processing data?`, the old value
+    of its first change. WPT's html/syntax/parsing corpus expects the instruction.
 
 html/browsers/history/the-location-interface/scripted_click_location_assign_during_load.html:0
     html/#location-object-navigate replaces the entry of a document that has yet to completely
@@ -256,6 +343,13 @@ mathml/presentation-markup/scripts/underover-parameters-4.tentative.html:2-5
     that TeX's rule is to align the baselines and that its rule is a simplification for arbitrary overscripts.
     In underover-parameters-4, the accents are breves, which MathML 4 makes accents by the dictionary where the
     attribute is absent; every other expectation of those cases holds.
+
+scroll-animations/scroll-timelines/scroll-animation-effect-phases.tentative.html:23
+    web-animations-2/#at-timeline-boundary takes the timeline time that the current time gives, current time / playback
+    rate + start time, which at the scroll container's end with a start time of 100% and a current time of 0% is 100%
+    whatever the rate. The animation is at the boundary, so its effect is active at rate -2 as at -1. The case expects
+    the before phase at -2, as Chrome draws it. Safari draws the active phase, as the engine does, and Firefox fails
+    the case earlier.
 
 svg/animations/svgboolean-animation-1.html:0
     svg-animations/#CalcModeAttribute: an attribute that does not interpolate, such as a boolean, ignores calcMode
@@ -332,3 +426,7 @@ svg/types/scripted/SVGRect.html:2
     SVGRect a [LegacyWindowAlias] of DOMRect, whose attributes are unrestricted doubles. The engine follows them, as
     does WPT's own interfaces/geometry.idl, which css/geometry/idlharness.any.js checks. Chrome, Firefox and Safari keep
     a separate SVGRect, as they keep SVGPoint and SVGMatrix.
+
+url/IdnaTestV2.any.js:2492-2493
+    These cases expect U+3E8AC to be disallowed in a host, as in Unicode 17, which does not assign it. Unicode 18 assigns
+    it to an ideograph, which its IdnaMappingTable.txt makes valid.

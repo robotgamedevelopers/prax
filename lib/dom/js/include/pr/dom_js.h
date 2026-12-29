@@ -25,11 +25,19 @@ typedef struct PrDomJs PrDomJs;
 
 // The internal values of a node's wrapper that the DOM binding keeps (prJsWrapperInternal). Other bindings keep theirs
 // from this index on.
-PR_CONSTANT uint32_t kPrDomJsInternalCount = 4;
+PR_CONSTANT uint32_t kPrDomJsInternalCount = 5;
+
+// Returns the milliseconds from the time origin of the realm's global to `time`, a time of the realm's clock
+// (prJsRealmClock), coarsened as the global coarsens its times (hr-time-3/#dfn-relative-high-resolution-coarse-time),
+// as an event's timeStamp gives it (dom/#dom-event-timestamp). Every global has a time origin, which the library that
+// makes the global knows.
+typedef double (*PrDomJsTimeFromClockFn)(void* PR_NULLABLE context, PrClockTime time);
 
 // Binds the DOM's interfaces to the realm's global object, and `document` to its document, unless it is null, as it is
-// for a window, which presents its own. The realm binds DOMException first (prWebIdlJsBind).
-PrDomJs* prDomJsCreate(PrJsRealm* realm, PrDomDocument* PR_NULLABLE document);
+// for a window, which presents its own. `timeFromClock` with `context` gives the times of the global
+// (PrDomJsTimeFromClockFn). The realm binds DOMException first (prWebIdlJsBind).
+PrDomJs* prDomJsCreate(PrJsRealm* realm, PrDomDocument* PR_NULLABLE document, PrDomJsTimeFromClockFn timeFromClock,
+    void* PR_NULLABLE context);
 
 // Frees the binding, after its heap is destroyed.
 void prDomJsDestroy(PrDomJs* PR_NULLABLE binding);

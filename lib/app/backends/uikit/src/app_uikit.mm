@@ -36,8 +36,14 @@ PrUiKitWindow* uiKitObjectOf(const PrAppWindow* window) {
     return (__bridge PrUiKitWindow*)static_cast<const UiKitWindow*>(window)->object;
 }
 
-double uiKitUptime() {
-    return NSProcessInfo.processInfo.systemUptime;
+PrClockTime uiKitNow() {
+    return uiKitTime(NSProcessInfo.processInfo.systemUptime);
+}
+
+PrClockTime uiKitTime(NSTimeInterval timestamp) {
+    // The identity of UIKit's clock of events, which is one for the process.
+    static const PrClockId clock = prClockIdNew();
+    return PrClockTime{timestamp * 1000, clock};
 }
 
 NSString* uiKitStringOf(PrStringView text) {
@@ -293,7 +299,7 @@ void wake(PrApp* app) {
         uiKit->wakePending.store(false);
         PrAppEvent event{};
         event.kind = PrAppEventKind_Wake;
-        event.time = uiKitUptime();
+        event.time = uiKitNow();
         [(__bridge PrUiKitHost*)uiKit->host deliver:event to:nullptr];
     });
 }
@@ -330,7 +336,8 @@ PrAppLifecycle lifecycle(const PrApp* app) {
 }
 
 void timerSet(PrApp* app, uint64_t tag, double delay, double interval) {
-    [uiKitHostOf(app) setTimer:tag delay:delay interval:interval];
+    // The host's timers run on NSTimeInterval, in seconds.
+    [uiKitHostOf(app) setTimer:tag delay:delay / 1000 interval:interval / 1000];
 }
 
 void timerCancel(PrApp* app, uint64_t tag) {
@@ -360,7 +367,7 @@ PrApp* windowApp(const PrAppWindow* window) {
 }
 
 PrAppFrame frameState(PrAppWindow* window) {
-    return [uiKitObjectOf(window) frameAt:uiKitUptime()];
+    return [uiKitObjectOf(window) frameAt:uiKitNow()];
 }
 
 void requestFrame(PrAppWindow* window) {
@@ -374,7 +381,6 @@ void setTitle(PrAppWindow* window, PrStringView title) {
     // The system shows a scene's title in its switcher, where the device has one.
     if (UIWindowScene* scene = uiKitObjectOf(window).window.windowScene)
         scene.title = uiKitStringOf(title);
-    requestFrame(window);
 }
 
 PrStringView title(const PrAppWindow* window) {
@@ -466,7 +472,7 @@ void setHiddenSystemBars(PrAppWindow* window, PrAppSystemBarFlags hidden) {
 void dragStart(PrAppWindow* window, const PrAppDragDesc*) {
     PrAppEvent event{};
     event.kind = PrAppEventKind_DragEnd;
-    event.time = uiKitUptime();
+    event.time = uiKitNow();
     event.drag.operation = PrAppDragOperation_None;
     [uiKitObjectOf(window).host deliver:event to:window];
 }
@@ -620,7 +626,7 @@ using namespace pr_impl;
         [self requestFrame];
         return;
     }
-    double now = uiKitUptime();
+    PrClockTime now = uiKitNow();
     PrAppFrame frame = [self frameAt:now];
     self.lastFrame = now;
     self.framedExtent = self.view.bounds.size;
@@ -629,11 +635,11 @@ using namespace pr_impl;
     [host endCallback];
 }
 // The window as a frame at `now` finds it.
-- (PrAppFrame)frameAt:(double)now {
+- (PrAppFrame)frameAt:(PrClockTime)now {
     PrUiKitView* view = self.view;
     PrAppFrame frame{};
     frame.time = now;
-    frame.delta = self.lastFrame == 0 ? 0 : now - self.lastFrame;
+    frame.delta = prClockTimeIsNone(self.lastFrame) ? 0 : now - self.lastFrame;
     frame.extent = PrVec2{float(view.bounds.size.width), float(view.bounds.size.height)};
     frame.display = displayOf(self.host, view);
     frame.backdrop = PrAppWindowBackdrop_Opaque;
@@ -725,12 +731,12 @@ using namespace pr_impl;
 #endif
     self.displayLink.paused = NO;
 }
-- (void)requestFrameAt:(double)time {
+- (void)requestFrameAt:(PrClockTime)time {
     [self.frameTimer invalidate];
     self.frameTimer = nil;
-    if (self.record == nullptr || !self.host.running || time == 0)
+    if (self.record == nullptr || !self.host.running || prClockTimeIsNone(time))
         return;
-    double delay = MAX(time - uiKitUptime(), 0.0);
+    double delay = MAX((time - uiKitNow()) / 1000, 0.0);
     __weak PrUiKitWindow* weak = self;
     self.frameTimer = [NSTimer timerWithTimeInterval:delay repeats:NO block:^(NSTimer*) {
         PrUiKitWindow* window = weak;
@@ -904,7 +910,7 @@ using namespace pr_impl;
         self.spare = nil;
     PrAppEvent event{};
     event.kind = PrAppEventKind_CloseRequested;
-    event.time = uiKitUptime();
+    event.time = uiKitNow();
     for (PrUiKitWindow* window in [self.windows copy]) {
         if (window.scene != scene)
             continue;
@@ -936,7 +942,7 @@ using namespace pr_impl;
     }
     PrAppEvent event{};
     event.kind = PrAppEventKind_Open;
-    event.time = uiKitUptime();
+    event.time = uiKitNow();
     event.open.source = appDataSourceCreate(*[self sources], store, nullptr);
     [self deliver:event to:nullptr];
 }
@@ -1042,7 +1048,7 @@ using namespace pr_impl;
         return;
     PrAppEvent event{};
     event.kind = kind;
-    event.time = uiKitUptime();
+    event.time = uiKitNow();
     [self deliver:event to:nullptr];
 }
 - (PrAppLifecycle)computedLifecycle {
@@ -1102,7 +1108,7 @@ using namespace pr_impl;
         return;
     PrAppEvent event{};
     event.kind = PrAppEventKind_Timer;
-    event.time = uiKitUptime();
+    event.time = uiKitNow();
     event.tag = tag;
     [self deliver:event to:nullptr];
 }
@@ -1241,7 +1247,12 @@ PrApp* prAppUiKitCreate(const PrAppOptions* options) {
     app->stopFn = stop;
     app->wakeFn = wake;
     app->cancelFn = uiKitDataCancel;
-    app->nowFn = [](const PrApp*) { return uiKitUptime(); };
+    app->eventClock = PrClock{
+        .destroyFn = [](PrClock*) { PR_FATAL("an application frees its own clock"); },
+        .nowFn = [](const PrClock*) { return uiKitNow(); },
+        .systemNowFn = [](const PrClock*) { return prTimeSystemFromUnixMilliseconds(NSDate.date.timeIntervalSince1970 * 1000); },
+    };
+    app->clock = &app->eventClock;
     app->windowModelFn = windowModel;
     app->lifecycleFn = lifecycle;
     app->languagesFn = languages;
@@ -1275,6 +1286,8 @@ PrApp* prAppUiKitCreate(const PrAppOptions* options) {
     appDataRequestsInit(app->requests, app->sources);
     PrUiKitHost* host = [[PrUiKitHost alloc] init];
     host.app = app;
+    host.writes = dispatch_queue_create("pr.app.writes",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     host.headless = options->headless;
     host.requestedModel = options->windowModel;
     app->host = (__bridge_retained void*)host;

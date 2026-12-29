@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "pr/alloc.h"
 #include "pr/assert.h"
 #include "pr/base.h"
 #include "pr/mem.h"
@@ -26,9 +27,6 @@ uint32_t arrayInitialCapacity() {
     uint32_t bytes = kArrayInitialBytes / uint32_t(sizeof(T));
     return bytes > kArrayInitialCount ? bytes : kArrayInitialCount;
 }
-
-// The index that RawArray::find returns when no element equals the value.
-constexpr uint32_t kArrayMissing = 0xffffffffu;
 
 // A growable array that owns its storage. Elements are copied as bytes, so they must be trivially copyable, and none is
 // constructed or destroyed. The owner frees the storage with `reset`. Growth invalidates `data` and references into it,
@@ -123,22 +121,29 @@ struct RawArray {
     void resizeZeroed(uint32_t newCount) {
         static_assert(isTriviallyCopyable<T>, "a RawArray copies its elements as bytes");
         PR_ASSERT(data == nullptr);
-        data = static_cast<T*>(prMemoryAllocZeroed(size_t(newCount) * sizeof(T)));
+        data = allocZeroedArray<T>(size_t(newCount));
         count = newCount;
         capacity = newCount;
     }
 
-    // Returns the index of the first element equal to `value`, or kArrayMissing if there is none.
-    uint32_t find(const T& value) const {
-        for (uint32_t i = 0; i < count; ++i) {
-            if (data[i] == value)
-                return i;
-        }
-        return kArrayMissing;
+    // Returns the bytes of the array's storage, which its capacity holds, for an owner that counts what it holds.
+    uint64_t capacityBytes() const { return uint64_t(capacity) * sizeof(T); }
+
+    // Returns the index of the first element equal to `value`, or kArrayMissing if there is none (Span::find).
+    template <typename Value>
+    uint32_t find(const Value& value) const {
+        return span().find(value);
+    }
+
+    // Returns true if an element equals `value`.
+    template <typename Value>
+    bool contains(const Value& value) const {
+        return span().contains(value);
     }
 
     // Removes the first element equal to `value`, and keeps the order of the rest. Returns false if there is none.
-    bool removeFirst(const T& value) {
+    template <typename Value>
+    bool removeFirst(const Value& value) {
         uint32_t at = find(value);
         if (at == kArrayMissing)
             return false;
@@ -193,7 +198,9 @@ PR_NOINLINE void RawArray<T>::reserve(uint32_t minCapacity) {
     static_assert(isTriviallyCopyable<T>, "a RawArray copies its elements as bytes");
     if (minCapacity <= capacity)
         return;
-    PR_ASSERT(capacity < kArrayMaxGrowth);
+    // Past this, doubling would wrap, in every build.
+    if (capacity >= kArrayMaxGrowth)
+        PR_FATAL("an array grew past its largest capacity");
 
     uint32_t doubled = capacity == 0 ? arrayInitialCapacity<T>() : capacity * 2;
     uint32_t grown = doubled > minCapacity ? doubled : minCapacity;

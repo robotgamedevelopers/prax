@@ -54,39 +54,21 @@ selectors or the cascade. A client builds a tree of nodes, each styled by a reco
   nothing and reads no table.
 
 A producer fills a group, interns it with its `Intern` function or creates it, and interns or creates a record of the
-group indices. The DOM's projection interns its groups. A component library finds its groups by its own recipes,
-creates them, and interns its records (component_library.md, Records).
+group indices. The DOM's projection interns its groups. lib/ui's element builder interns the groups and records that an element's
+ops make (component_library.md, Records).
 
 ### Inheritance
 
-Inheritance is designed for the immediate-mode producer, not for the DOM, whose projection is retained, is under our
-control, and can supply records in any form. A component library declares its records over `lib/ui`, which routes
-input over the layout tree ([ui.md](ui.md)), so inheritance is a question for `lib/layout` and the producers that build
-its trees.
+`lib/layout` resolves no inheritance. A record holds computed values, so a node's record is all that layout reads of
+its style, and the producer gives each box the values that it inherits: the DOM's projection from its cascade, and
+`lib/ui`'s builder by giving an element its parent's font and color groups, changed by the text properties that the
+element sets ([ui.md](ui.md), Elements). A change to a value that descendants inherit reaches them as the producer
+gives them new records.
 
-- **The producer rebuilds the whole tree after any change or event**, so its cost is bounded by building and comparing
-  records, which are plain data, hashed and compared as bits.
-- **Styles are set late.** A reusable component builds a node, and its caller restyles the node afterward (for
-  example, giving a kit's button a border), so a node's style, and its parent's, may change at any point before
-  layout. Inheritance cannot be fixed when a node is created.
-- **Inheritance is by group.** Any group index of a record may be a value that means "the parent's group", which an
-  inherited kind takes by default. A late set replaces a whole group, never one property of it. Layout resolves the
-  values once, in a pass before it lays out, into one record per node, which everything that reads a node's style
-  reads. A node counts as changed if its resolved record changes, whether its own style or an ancestor's style caused
-  the change.
-- **Group boundaries follow what is set together.** A producer that sets a group states all of it, so properties that
-  callers set independently belong in different groups: the faces of a font apart from how text sits on lines, the
-  sizes of a box apart from its edges, and what a box paints apart from what lays it out. A record holds at most 16
-  groups (64 bytes), and the aim is about 8.
-- **Why not by property.** A mask of the fields that a node sets would let a node override one property and inherit
-  the rest of its group, but it tracks properties per node and merges groups to resolve them. It is the next step only
-  if real components are seen restating properties that they do not own, and boundaries that fit better come first.
-
-Two earlier prototypes bracket the design. The first inherited at construction, in tree order, so a style set later
-did not reach the nodes built before it. Tree-order construction was workable but often awkward. The second had two
-groups, one read by layout and one by painting, and no inheritance. It was fast, but every component set every
-property. Group-level inheritance aims at the second's speed without its restating. Once `lib/ui` runs real
-workloads, its cost is measured, and the second prototype's model is the fallback.
+**Group boundaries follow what is set together.** A producer that sets a group states all of it, so properties that
+callers set independently belong in different groups: the faces of a font apart from how text sits on lines, the sizes
+of a box apart from its edges, and what a box paints apart from what lays it out. A record holds at most 16 groups (64
+bytes), and the aim is about 8.
 
 ## Frames (`pr/layout_frame.h`)
 
@@ -298,10 +280,9 @@ since everything it reads is geometry and a few facts of a box's record, so a do
   offset of zero. A record that changes such a value marks its node, and the next layout reads the marks along each
   anchor's path. A layout in a new viewport extent suppresses nothing, since a page that adapts to its width changes
   those values around nearly every anchor as it resizes, and keeping the reader's place is what anchoring is for.
-- **The compositor.** A compositor's own offset wins over the client's until the client takes it, so an adjustment is
-  also a delta. The scene that the adjusting layout paints carries the deltas since the last scene, and a commit that
-  replaces a scene adds them to the offsets that the compositor owns, so the new geometry and the offset arrive in the
-  same frame.
+- **The compositor.** A compositor's own scroll is a delta on top of the client's offset, so an adjustment that the
+  client makes reaches the compositor with the scene that the adjusting layout paints, and the user's scroll that the
+  client has yet to take stays on top of it: the new geometry and the offset arrive in the same frame.
 
 ## Layout
 
@@ -392,6 +373,36 @@ since everything it reads is geometry and a few facts of a box's record, so a do
   box scrolls. A box out of flow sizes its ratio-dependent axis through the ratio instead of stretching, and its
   content grows it as any box's content does. The box's intrinsic sizes are the transferred size if its block size is
   definite. A size that its flex container asks of its content has no ratio.
+
+### Size query containers
+
+- A box whose `containerType` is not normal is a size query container. Its descendants' styles may depend on its
+  content box, in each axis that it is a container in and whose size its size containment holds, which the tree asks
+  its client for as it lays out (`PrLayoutStyler`, `PrLayoutQueryState`). The shell knows that box before the content:
+  the inline size, and a block size that size containment decides without the content. Just before the content is laid
+  out, layout passes that box to the styler (`layoutStyleContents`), which sets the descendants' records and makes,
+  erases and moves their nodes as their styles for that state call for, and does nothing if they are already in those
+  styles. Each layout of the content calls it, so a container measured at one size and laid out at another is styled
+  for each in turn, and the layout ends with the content in the styles of the box that the final layout gave the
+  container. A container broken across fragmentainers is styled for its box unbroken. A scroll container's passes for
+  its scrollbars are each styled for the room that the scrollbars leave.
+- A container whose containment holds no axis, such as a table, to which size containment does not apply, has one
+  state, and the content is styled for it before anything reads the content, its intrinsic sizes included. A box that
+  math layout sizes is sized by its content, and is queried in no axis.
+- The styles of a box's content are a function of the states of the containers around it, which no space that the box
+  is laid out in carries. The styler's changes therefore mark the nodes as any change does, which drops the results
+  that hold the old styles. Their walks go to the root, since the layout under way may have stored results for a box
+  that an earlier change had marked. A layout that keeps no records keys what it finds on the tree's count of changes
+  (`LayoutTree::edits`), and a measurement's layout of a box that a final layout takes (`layoutFinal`) is dropped if any
+  change came between.
+- The styler changes nothing outside the container's content, which its containments keep apart: the container is an
+  independent formatting context, and its size does not depend on its content in the axes that are queried. A box out
+  of flow in the content whose containing block is outside the container is laid out by its holder after the content,
+  in its new style.
+- Layout holds no reference into the tree's tables, which the styler's changes may grow, across a call that can reach a
+  container's content: it holds indices and looks the entry up again. A build with assertions can move every such table
+  as layout reaches each box (`layoutTreeSetRelocatesEachBox`, which the layout tests set), and moves them after each
+  styler call, so that a stale reference reads freed memory, which the address sanitizer reports.
 
 ### Boxes out of flow
 
@@ -705,9 +716,6 @@ where scroll offsets apply, and a scroll still records and lays out nothing.
 - `prLayoutTreeStats` counts what a layout did, and `prLayoutTreeVerify` checks a layout's result against a layout
   from scratch, and that no line of a page crosses an edge of its page area outside a monolithic box, unless the line
   is taller than the page area. Tests assert both: what a change costs, and that what was cached is right.
-- A worker (`pr/layout_worker.h`) is the layout stage of a pipeline: one thread that lays out and records the trees
-  posted to it, in turn. A job holds its tree and the tree's context until the worker is waited for, so a client
-  changes trees between jobs, and one worker serves every tree that its client's thread presents.
 
 ### Math layout
 
@@ -904,6 +912,12 @@ breaks, across lines or at a bidi split, so painting reads no writing mode.
   opportunity that fits, and only if no ordinary opportunity fits. Only the opportunities of `anywhere` count for the
   min-content size. So a context whose text asks only for `break-word` finds its opportunities when a word fits no
   line (`prTextShapingBreakLine`). Text that does not wrap takes none.
+- A line breaks greedily, at the last opportunity that fits, unless its block container's `text-wrap-style` plans its
+  paragraph, the lines from the start of the context or a forced break to the next (layout_wrap.h). Where its first line
+  starts, planning breaks the paragraph greedily, as layout would, beside the floats it meets, and then takes those
+  floats back. From those lines and the room each had, balance narrows every line by the most that keeps their number
+  and breaks them greedily again, and pretty rebreaks the last lines if the last is short. Each line then ends where the
+  plan says if the greedy break reaches that far, so a line that the floats crowd more than planning saw still fits.
 - The first formatted line of a block container is laid out in the records that the producer gives for that line
   (`prLayoutNodeSetFirstLineStyle`). The context then has a second shaping, collected in those records
   (`LayoutInlineShaping::firstLine`). It has the same text and items, and only their font groups differ. The first line
@@ -1041,11 +1055,23 @@ pages of paged media (css-page-3), by the rules of css-break-4. It is an input o
   it in its own token, which it makes if its content ends in the fragmentainer. The root resumes each such float at the
   top of its content in the next fragmentainer, before its content in flow: a float that broke at the line-left offset
   that it had, and a float pushed whole where it is placed again, below the floats that it clears.
+- **Content in parallel flow** (css-break-4/#parallel-flows). A box whose own block size, which its content does not
+  decide, ends in a fragmentainer while its content goes on past the end ends there. A block container resumes the
+  content of such a child in the next fragmentainer beside what follows the child (`LayoutBreakToken::overflowed`). Any
+  other parent, such as a float's formatting context or a flex, grid or table container, resumes the box itself, in
+  fragments that have no block size of their own. Content past the edge at which the box clips its block axis is never
+  seen, and goes on in no fragmentainer.
 - **Widows and orphans.** A break between lines leaves at least `orphans` lines before it, or moves the whole run of
   lines to the next fragmentainer, and at least `widows` after it, by breaking earlier when that still leaves the
   orphans; the lines past the break are laid out as far as the widows need, to count them.
 - **Forced breaks.** A break-before or break-after value that names the context's kind, or `always`, forces a break
-  between siblings, and propagates from a first or last child to its parent's edge (css-break-4/#break-propagation).
+  between siblings, and propagates from a first or last child to its parent's edge (css-break-4/#break-propagation). A
+  float and the sibling in flow before it are siblings that a break falls between (css-break-4/#possible-breaks): the
+  break-after of the one or the break-before of the float forces it, and the float goes on with what follows it, to the
+  side of the spread that the break asks for. A float's break-before forces only a page break, since browsers force no
+  column break before a float. A float with no sibling before it, first in its parent or among lines, goes to the next
+  page alone if its break-before forces a page break, and the content after it stays: no break point falls before it,
+  and this keeps the author's break without one. A float takes no part in page values.
   Nothing propagates out of monolithic content, whose breaks are ignored, and a column-reverse flex container takes the
   values of its last item at its block-start edge. A forced break with nothing before it in its fragmentainer makes no
   empty fragmentainer. A break to a side of the spread adds a blank page if the next page is of the other side.
@@ -1059,16 +1085,22 @@ pages of paged media (css-page-3), by the rules of css-break-4. It is an input o
 - **Unforced breaks** go at the last opportunity that fits. A box that would place none of its content before its break
   goes to the next fragmentainer whole, unless nothing comes before it in this one: a break between its block-start edge
   and its first content is a break before the box (`LayoutBreakToken::atStart`). So a box's edges, or an outside marker
-  without its first line, never end a fragmentainer alone. A block child with no block size and no floats is not
-  content of the fragmentainer, so a break after it alone is a break before its container, and an outside marker stays
-  with the first line after it. A box whose content ends in the fragmentainer but whose block-end padding, border or
-  margin does not breaks after its content (class C), and its block-end edges continue in the next fragmentainer, as do
-  the edges of a box whose size its content does not reach. A break between siblings that their break-before and
-  break-after values avoid moves back to the last earlier break between siblings of the same container that they do not
-  avoid: the container lays its children out again once, and breaks there. If there is none, the break stays. A box
-  whose `break-inside` avoids breaks of the context's kind is laid out as monolithic unless nothing comes before it in
-  its fragmentainer. A block container breaks between its lines no sooner than `orphans` lines into a fragmentainer,
-  unless nothing came before the paragraph there.
+  without its first line, never end a fragmentainer alone. A block child with no block size and no floats is not content
+  of the fragmentainer, so a break after it alone is a break before its container, and an outside marker stays with the
+  first line after it. Block-start and block-end border and padding are monolithic. Block-start edges that cross the
+  fragmentainer's end leave no room for the content after them: the box goes to the next fragmentainer whole if
+  something comes before it, and otherwise holds its edges alone and its content goes on in the next. A box whose
+  content ends in the fragmentainer but whose block-end edges do not breaks before its last block-level child that a
+  break may go before, which goes on with the edges. Failing that, a box with something before it goes to the next
+  fragmentainer whole, and a box at the top breaks before its block-end edges as a last resort
+  (`LayoutBreakToken::lastResort`), for which no break that break values avoid is traded. A box whose size its content
+  does not reach breaks where its content box crosses the end, and its block-end edges go on whole after it. Edges that
+  are all that is left of a box at the top of a fragmentainer overflow it. A break between siblings that their
+  break-before and break-after values avoid moves back to the last earlier break between siblings of the same container
+  that they do not avoid: the container lays its children out again once, and breaks there. If there is none, the break
+  stays. A box whose `break-inside` avoids breaks of the context's kind is laid out as monolithic unless nothing comes
+  before it in its fragmentainer. A block container breaks between its lines no sooner than `orphans` lines into a
+  fragmentainer, unless nothing came before the paragraph there.
 - **Tables** break between their rows (css-tables-3/#fragmentation). A table that its fragmentainer's end crosses is
   laid out again in the fragmentainer at its own width, with the rows of its header group and footer group in every
   fragmentainer, and the body rows from the one it resumes at that fit between them. A row that does not fit goes to the
@@ -1090,13 +1122,45 @@ pages of paged media (css-page-3), by the rules of css-break-4. It is an input o
   is laid out again in each fragmentainer that it reaches, and takes its sized block size again afterward.
 - **Margins at a break** (css-break-4/#break-margins). The content after a break starts at the block-start edge of the
   fragmentainer: the margins that adjoin an unforced break are truncated, and a forced break keeps the margin after it.
+  A box laid out after an unforced break leaves the truncated margins out of its layout as well as its position
+  (`LayoutMarginChain::truncates`), so its content fills the fragmentainer. A box that resumes has no block-start
+  margin. The margins before a break, forced or not, take no room in the fragmentainer it ends: those pending at the
+  end of the content there, and the block-end margins of a box that breaks inside, which go with its last fragment.
+  A line-clamp container's clamp point is not such a break, and its margins keep their room.
 - **Sizes across fragments.** A fixed block size, and a min-height that the content does not reach, apply to a box's
   fragments together: each fragment takes what the fragments before it left (css-break-4/#varying-size-boxes).
 - **Pieces of a box.** Each fragmentainer that a box reaches holds a fragment of it with the sides at which it breaks
-  (`LayoutFragment::broken`). A fragment before the last fills its fragmentainer to the end. Under
-  `box-decoration-break: slice`, a broken side has no border or padding. Under `clone`, each fragment has them, and they
-  take room in each fragmentainer. A fragment after the first is a continuation (`LayoutFragmentFlag_Continuation`).
-  Placements pass through a continuation as through an anonymous box, so a box's placement is its first fragment.
+  (`LayoutFragment::broken`). A fragment before the last fills its fragmentainer to the end, unless the box's own block
+  size ends sooner (content in parallel flow). Under `box-decoration-break: slice`, a broken side has no border or
+  padding. Under `clone`, each fragment has them, and they take room in each fragmentainer. A fragment after the first
+  is a continuation (`LayoutFragmentFlag_Continuation`). Placements pass through a continuation as through an anonymous
+  box, so a box's placement is its first fragment.
+
+### Line clamping
+
+- A block container whose `continue` is collapse is a line-clamp container (css-overflow-4/#line-clamp-containers,
+  `layout_clamp.h`). It establishes an independent block formatting context, and shows its content up to its clamp
+  point: after `max-lines` lines of its context, counting the lines of the block boxes in it but not of independent
+  contexts, or at the last opportunity at which the content fits the block size that its style allows, whichever comes
+  first. The content past the clamp point has no fragments and does not size the container, and neither do floats
+  before it that reach past it. A box out of flow past it still shows unless a box past it holds it: the box that holds
+  it places it at the static position where its content shown ends.
+- **Discard.** A block container whose `continue` is discard is a fragmentation container that captures region breaks
+  (css-overflow-4/#valdef-continue-discard), and renders nothing past its first. That break is its clamp point: a
+  forced region break between in-flow block-level siblings, or the clamp point that a line-clamp container would have,
+  and in a multi-column container, where its content overflows its columns. Its content is cut there as a line-clamp
+  container's is.
+- **Two layouts.** The first is the content's own unclamped layout, which the caches hold, and finds the clamp point
+  among the opportunities in its fragments. The second lays the content out in one fragmentainer of kind clamp that ends
+  at the clamp point. A clamp is a fragmentation context that no break value moves, that keeps no lines together, and
+  that breaks inside neither a float nor an independent context. The line just before the clamp point ends with its
+  block container's block overflow ellipsis (css-overflow-4/#block-ellipsis), which the line makes room for by breaking
+  earlier, and the content ends after it. A text-wrap-style that rebreaks lines rebreaks only the lines before the
+  clamp point, with the room that the ellipsis leaves.
+- **Caching the clamp.** The second layout takes from the caches whatever the clamp leaves as it was: a box that ends
+  before the clamp point, unless it holds the ellipsis line. A box whose lines the clamp changed, by cutting them at the
+  clamp point or ending one with the ellipsis, keeps no result, and neither do the boxes around it up to the container,
+  whose own result is the clamped one. Lines up to a clamp point are laid out afresh.
 
 ### Multi-column layout
 
@@ -1108,7 +1172,9 @@ pages of paged media (css-page-3), by the rules of css-break-4. It is an input o
 - **Column sets.** A set of `column-fill: auto` in a definite height fills each column in turn. A set that balances
   starts at the height that shares its content's unfragmented height among its columns, and grows by what the content
   left over needs, a bounded number of times, so balancing costs a few layouts of the set, each of which takes the boxes
-  inside its columns from the cache. Columns past the count overflow in the inline direction
+  inside its columns from the cache. Content that a break would separate only as a last resort, such as a box's
+  block-start or block-end edges and the content that they hold on to, grows the set as content that avoids breaking
+  inside does. Columns past the count overflow in the inline direction
   (css-multicol-1/#pagination-and-overflow-outside-multicol).
 - **Spanners.** A child of the container in flow with `column-span: all` is laid out across the container's content box
   between the column sets before and after it (css-multicol-1/#column-span).
@@ -1120,7 +1186,9 @@ pages of paged media (css-page-3), by the rules of css-break-4. It is an input o
   spanner is monolithic there. A column counts as the top of its fragmentainer only if nothing comes before the
   container in the outer fragmentainer, so content after other content does not overflow a column: it goes to the next
   column, and past the last to the next outer fragmentainer. A container that places none of its content in the outer
-  fragmentainer goes to the next one whole.
+  fragmentainer goes to the next one whole. A container that the outer fragmentainer's end breaks gives an outer set
+  that balances the least growth that its own set's breaks need, since taller columns of its own follow from more room
+  in the outer fragmentainer.
 - **Fragments.** The container's fragment holds each column as an anonymous box (`LayoutFragmentFlag_Column`) of the
   column width and the set's height, which holds that column's content, and each spanner.
 - **Rules.** `column-rule` paints in the middle of each gap between two columns of a set that both hold content, the
@@ -1169,7 +1237,7 @@ pages of paged media (css-page-3), by the rules of css-break-4. It is an input o
   that holds it included. Its placement is its first page's.
 - **Pieces that paint whole.** A box that paints whole paints each of its pieces from its stacking context's list: the
   first from its placement, and the others, such as its pieces in later fragmentainers and a fixed box's repeats, from
-  the fragments of the fragmentation roots that layout registers (`layoutWholePiecesOf`).
+  the fragments of the fragmentation roots that layout registers (`layoutStackingAddFragmentationRoot`).
 - **Margin boxes** are boxes of the tree (css-page-3/#margin-boxes): children of the paginated root whose display is
   `PrLayoutDisplay_PageMargin`, which take no part in the root's layout. The producer gives each page its margin boxes
   by node (`prLayoutTreeSetPageMargins`), as it gives any content, once the content is laid out into pages, since what
@@ -1227,19 +1295,23 @@ point. The tree keeps each fragment's area while it holds the fragment and the e
 ones that the area was found for.
 
 A background is a color under a list of layers (css-backgrounds-3). The color fills the box that the bottom layer's clip
-names. Each layer is an image -- a decoded image, a draw list, or a gradient -- sized and placed in the box that its
-origin names and repeated within the box that its clip names. The tree interns a box's layers as one entry, as it
-interns a calculation (`layout_background.h`), so the decoration group that names them compares as bits, equal lists are
-one entry, and a layout frees an entry that no group names. A layer paints as one brush over the area that its tiles
-cover: a gradient that one tile covers paints as a gradient brush, and any other image as an image brush whose source
-repeats it, which for a gradient is a list that draws one tile. A gradient's stops resolve against its line or ray for
-each tile's size, and its brush spans the range of its stops, since a brush pads past its range by clamping. A repeating
-conic gradient repeats its stops around the turn. A client may draw a gradient without a tree (`prLayoutGradientDraw`)
-if its lengths are pixels or percentages, as an SVG mask layer does. The root's background paints the canvas: its color,
-and its layers placed by the root's boxes over the whole canvas. Each fragment of an inline box places its layers in its
-own boxes, as `box-decoration-break: clone` does. A scroll container's layers that are attached to its content (`local`)
-are recorded with the content, so they scroll with it. They are placed and painted in the scrollable overflow area. The
-background color goes with them if the bottom layer is attached to the content.
+names. Each layer is an image -- a decoded image, a draw list, a gradient, a painter, or a cross-fade of other images --
+sized and placed in the box that its origin names and repeated within the box that its clip names. A cross-fade draws
+each of its images stretched over its own size, added in at its weight, into a layer that starts transparent, which
+averages them premultiplied (css-images-4/#cross-fade-painting). An unfiltered gradient, which includes a solid color,
+adds in as a fill rather than through a layer of its own, so its colors are not rounded first. The tree interns a box's
+layers as one entry, as it interns a calculation (`layout_background.h`), so the decoration group that names them
+compares as bits, equal lists are one entry, and a layout frees an entry that no group names. A layer paints as one
+brush over the area that its tiles cover: a gradient that one tile covers paints as a gradient brush, and any other
+image as an image brush whose source repeats it, which for a gradient is a list that draws one tile. A gradient's stops
+resolve against its line or ray for each tile's size, and its brush spans the range of its stops, since a brush pads
+past its range by clamping. A repeating conic gradient repeats its stops around the turn. A client may draw a gradient
+without a tree (`prLayoutGradientDraw`) if its lengths are pixels or percentages, as an SVG mask layer does. The root's
+background paints the canvas: its color, and its layers placed by the root's boxes over the whole canvas. Each fragment
+of an inline box places its layers in its own boxes, as `box-decoration-break: clone` does. A scroll container's layers
+that are attached to its content (`local`) are recorded with the content, so they scroll with it. They are placed and
+painted in the scrollable overflow area. The background color goes with them if the bottom layer is attached to the
+content.
 
 A background color or layer clipped to text (css-backgrounds-4/#valdef-background-clip-text) paints within the coverage
 of the text in its box's flow: the glyphs and text decorations of the box and of its in-flow and floated descendants,
@@ -1467,12 +1539,20 @@ from, and the scene plays the layer inside what it resolves to.
   the layer's origin, under its parent's perspective, as a projected group if the result is not affine
   (`prLayoutSceneSampleTracks`). A host that records a scene itself samples the same way, so its list shows what the
   compositor's frame at that time shows.
-- A compositor holds the scene that a client last committed and copies of its tracks. Each frame samples the tracks at
-  the frame's time and plays the scene with their values, on the compositor's thread if it has one, so composited
+- A client commits a frame (`prLayoutCompositorCommit`): a scene for the top level and for each embedded content that
+  changed, each with its tracks and its scroll offsets, and the embedded contents that left. A commit takes effect as
+  one, so the compositor never plays scenes of two commits together. Each of the compositor's frames samples the tracks
+  at the frame's time and plays the scenes with their values, on the compositor's thread if it has one, so composited
   animations run without the client's thread.
-- A compositor holds a scene for each embedded content, committed by its id with its own tracks, and plays each scene
-  in the slots that name it. A user's scroll over a slot scrolls the embedded scene first.
+- A compositor holds a scene for each embedded content, by its id, and plays each scene in the slots that name it. A
+  user's scroll over a slot scrolls the embedded scene first.
 - A compositor scrolls the scene's scroll containers as a user scrolls them, from any thread, and chains any scroll
-  that one container cannot take to the containers around it. It hands the offsets back to the client, which applies
-  them to its tree. A commit says which offsets the client applied before recording its scene, and the compositor shows
-  its own offsets until then.
+  that one container cannot take to the containers around it. It hands back how far it moved each container, which the
+  client adds to its own offset, wherever the client has since moved it. A frame shows the client's committed offset
+  with the movement that no commit has carried yet on top, within the container's range: a commit says which movement
+  the client applied before recording its scene.
+- A compositor moves no container that the client names as dependent (`prLayoutTreeSetDependentScrolls`): one whose
+  offset drives what the compositor cannot compute from the scene. A frame shows such a container at the client's
+  committed offset, which the rest of the scene was drawn at. What it takes of a user's scroll, or of a smooth scroll
+  that ran as it became dependent, waits for the client to take it (`PrLayoutScroll`), as the compositor's own
+  movement of other containers does.

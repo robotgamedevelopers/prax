@@ -523,6 +523,21 @@ uint32_t canonicalRepeat(const CssValuePool* pool, const CssMatchEdit* run) {
     return starts[count - 1] + values[starts[count - 1]].next - run->start;
 }
 
+// Returns the omissions of the trailing repetitions of a value of `property`, or null if it may omit none. Sets `*node`
+// to the node that repeats, and `*most` to the most times that it repeats. A custom property (PrCssProperty_Count),
+// whose value a registered syntax types, has no grammar and omits none.
+const CssGrammarOmission* PR_NULLABLE repetitionsOf(PrCssProperty property, CssGrammarIndex* node, uint32_t* most) {
+    if (property == PrCssProperty_Count)
+        return nullptr;
+    *node = kCssPropertyGrammarRoot[kCssPropertyAlias[property]];
+    const CssGrammarOmission* omission = omissionOf(*node);
+    if (omission == nullptr || omission->whole.count != 0)
+        return nullptr;
+    uint32_t max = cssGrammarModifier(kCssGrammarNodes[*node])->max;
+    *most = max < kCssGrammarOmissionMaxRepeats ? max : kCssGrammarOmissionMaxRepeats;
+    return omission;
+}
+
 // Returns true if a one-component <position> is on the vertical or inline axis, which the two-component forms write
 // second.
 bool isSecondAxis(const CssValueNode* one) {
@@ -1292,12 +1307,14 @@ bool checkMediaType(const CssMatcher* m, const CssMatchFrame& f) {
 // Checks an <mf-name>, which names a descriptor of the at-rule whose features the query tests. The ident stores that
 // PrCssDescriptor in `aux`, or PrCssDescriptor_None for an unknown name. Inside an <mf-plain>, a range feature may be
 // written with a min- or max- prefix (mediaqueries-5/#mq-min-max), which the ident's flags record. The name is part of
-// the query either way, and the match stands.
+// the query either way, and the match stands. A query that no at-rule's prelude holds, such as the argument of an
+// if()'s media() (css-values-5/#typedef-if-test), tests media features.
 bool checkFeatureName(CssMatcher* m, const CssMatchFrame& f) {
     static_assert(uint32_t(PrCssDescriptor_None) <= uint32_t(CssValueAuxFlag_Feature));
     CssValueNode* name = &m->pool->values.data[f.anchor + 1];
     PrStringView text = cssValuePoolText(m->pool, name);
-    PrCssDescriptor descriptor = cssDescriptorFromText(m->features, text);
+    CssAtRule features = m->features != CssAtRule_None ? m->features : CssAtRule_Media;
+    PrCssDescriptor descriptor = cssDescriptorFromText(features, text);
     CssValueAuxFlags prefix = 0;
     if (descriptor == PrCssDescriptor_None && isProduction(enclosing(m, f.outer), CssValueDef_MfPlain)) {
         if (prAsciiStartsWithFold(text, "min-"))
@@ -1305,7 +1322,7 @@ bool checkFeatureName(CssMatcher* m, const CssMatchFrame& f) {
         else if (prAsciiStartsWithFold(text, "max-"))
             prefix = CssValueAuxFlag_FeatureMax;
         if (prefix != 0)
-            descriptor = cssDescriptorFromText(m->features, prStringFrom(text, 4));
+            descriptor = cssDescriptorFromText(features, prStringFrom(text, 4));
         if (descriptor != PrCssDescriptor_None && !bitsetTest(kCssDescriptorRange, descriptor))
             descriptor = PrCssDescriptor_None;
     }
@@ -1327,9 +1344,22 @@ PrCssDescriptor featureOf(const CssValuePool* pool, uint32_t first, uint32_t end
     return cssValueFeature(&pool->values.data[*name]);
 }
 
+// Returns what the values of a query's features belong to: a container query's to the query container
+// (css-conditional-5/#size-container), and any other query's to no element.
+CssValueOwner featureOwner(const CssMatcher* m) {
+    return m->features == CssAtRule_Container ? CssValueOwner_Element : CssValueOwner_None;
+}
+
+// Returns true if the <mf-value> at `index` is an <mf-substitution>, which its feature's grammar checks only once it is
+// substituted.
+bool substitutes(const CssValuePool* pool, uint32_t index) {
+    const CssValueNode* value = &pool->values.data[index + 1];
+    return value->kind == PrCssValueKind_Tokens && (value->aux & CssValueAuxFlag_Substitutes) != 0;
+}
+
 // Checks an <mf-plain> or <mf-range>. Its values must be values that its feature accepts, and a range must use a
 // feature that queries compare (mediaqueries-5/#mq-range-context). If not, the name's ident gets PrCssDescriptor_None,
-// and the match stands unchanged.
+// and the match stands unchanged. A value that holds a substitution is left to the feature's evaluation.
 bool checkFeatureValues(const CssMatcher* m, const CssMatchFrame& f, bool range) {
     CssValuePool* pool = m->pool;
     uint32_t end = pool->values.count;
@@ -1344,11 +1374,11 @@ bool checkFeatureValues(const CssMatcher* m, const CssMatchFrame& f, bool range)
     }
     for (uint32_t i = f.anchor + 1; i < end; i += pool->values.data[i].next) {
         CssValueNode value = pool->values.data[i];
-        if (!cssValueIsProduction(&value, CssValueDef_MfValue))
+        if (!cssValueIsProduction(&value, CssValueDef_MfValue) || substitutes(pool, i))
             continue;
         CssTokenStream tokens = cssSubStream(m->ts, CssTokenSpan{value.tokens.start, value.tokens.count});
         CssValueSpan matched;
-        bool takes = cssParseDescriptorValue(descriptor, &tokens, pool, m->match, &matched);
+        bool takes = cssParseDescriptorValue(descriptor, featureOwner(m), &tokens, pool, m->match, &matched);
         pool->values.count = end;
         pool->text.count = text;
         if (!takes) {
@@ -1373,7 +1403,7 @@ void holdFeatureValues(CssMatcher* m, uint32_t later, uint32_t root, const CssMa
     pool->values.push(production);
     for (uint32_t i = run->start + 1; i < run->end; i += pool->values.data[i].next) {
         CssValueNode value = pool->values.data[i];
-        if (!cssValueIsProduction(&value, CssValueDef_MfValue)) {
+        if (!cssValueIsProduction(&value, CssValueDef_MfValue) || substitutes(pool, i)) {
             for (uint32_t j = i; j < i + value.next; ++j) {
                 CssValueNode copy = pool->values.data[j];
                 pool->values.push(copy);
@@ -1384,7 +1414,7 @@ void holdFeatureValues(CssMatcher* m, uint32_t later, uint32_t root, const CssMa
         pool->values.push(value);
         CssTokenStream tokens = cssSubStream(m->ts, CssTokenSpan{value.tokens.start, value.tokens.count});
         CssValueSpan matched;
-        if (!cssParseDescriptorValue(descriptor, &tokens, pool, m->match, &matched)) {
+        if (!cssParseDescriptorValue(descriptor, featureOwner(m), &tokens, pool, m->match, &matched)) {
             pool->values.count = built;
             return;
         }
@@ -1914,7 +1944,7 @@ void omitImpliedShape(RawArray<CssValueNode>* values, uint32_t at) {
 
 // Folds a gradient at `at` into the form that css-images-4/#serialization writes. A radial gradient's shape is removed
 // if its size implies it. Its color interpolation method, which is the last item before its stops, is removed if it is
-// the default: srgb for legacy stops and oklab otherwise (css-images-4/#color-interpolation).
+// the default: srgb for legacy stops and oklab otherwise (css-images-4/#color-interpolation), in either color scheme.
 void foldGradient(CssValuePool* pool, uint32_t at) {
     RawArray<CssValueNode>* values = &pool->values;
     PrCssKeyword keyword = cssValueKeyword(&values->data[at]);
@@ -1929,12 +1959,43 @@ void foldGradient(CssValuePool* pool, uint32_t at) {
     if (method != values->count) {
         PrCssKeyword space;
         uint32_t length = foldInterpolationMethod(values, method, &space);
-        bool legacy = cssColorsAreLegacy(values->data, method + length, values->count);
-        if (space == (legacy ? PrCssKeyword_Srgb : PrCssKeyword_Oklab)) {
+        bool light = cssColorsAreLegacy(values->data, method + length, values->count, false, CssLegacyMissing_Modern);
+        bool dark = cssColorsAreLegacy(values->data, method + length, values->count, true, CssLegacyMissing_Modern);
+        bool implied = light == dark && space == (light ? PrCssKeyword_Srgb : PrCssKeyword_Oklab);
+        if (implied) {
             values->erase(method, length);
             if (method == at + 1)
                 values->erase(method);
         }
+    }
+    values->data[at].next = values->count - at;
+}
+
+// Folds an image-set() at `at` into the form that css-images-4/#image-set-notation gives it. -webkit-image-set() is
+// image-set() (css-images-4/#funcdef--webkit-image-set). An image written as a string is the url() of that string, and
+// an option that gives no resolution has 1x: "If no <resolution> is given, it defaults to 1x".
+void foldImageSet(CssValuePool* pool, uint32_t at) {
+    RawArray<CssValueNode>* values = &pool->values;
+    values->data[at].aux = CssValueAuxFlags(PrCssKeyword_ImageSet);
+    uint32_t i = at + 1;
+    while (i < values->count) {
+        if (values->data[i].kind == PrCssValueKind_String)
+            values->data[i].kind = PrCssValueKind_Url;
+        // After the image, a resolution and a type() in either order.
+        uint32_t end = i + values->data[i].next;
+        uint32_t type = kArrayMissing;
+        bool resolution = false;
+        for (; end < values->count && !cssValueIsLiteral(&values->data[end], ','); end += values->data[end].next) {
+            if (cssValueIsFunction(&values->data[end], PrCssKeyword_Type))
+                type = end;
+            else
+                resolution = true;
+        }
+        if (!resolution) {
+            values->insert(type != kArrayMissing ? type : end, cssNumberValue(PrCssValueKind_Dimension, PrCssUnit_X, 1));
+            ++end;
+        }
+        i = end + 1;
     }
     values->data[at].next = values->count - at;
 }
@@ -1955,6 +2016,8 @@ bool folds(const CssValueNode* values, uint32_t at) {
         case PrCssKeyword_RepeatingConicGradient:
         case PrCssKeyword_ColorLayers:
         case PrCssKeyword_Alpha:
+        case PrCssKeyword_ImageSet:
+        case PrCssKeyword_WebkitImageSet:
             return true;
         case PrCssKeyword_Color:
             return cssValueIsKeyword(argument, PrCssKeyword_From) || (argument->kind == PrCssValueKind_Keyword &&
@@ -1979,6 +2042,10 @@ void foldFunction(CssValuePool* pool, uint32_t at) {
         case PrCssKeyword_ConicGradient:
         case PrCssKeyword_RepeatingConicGradient:
             foldGradient(pool, at);
+            return;
+        case PrCssKeyword_ImageSet:
+        case PrCssKeyword_WebkitImageSet:
+            foldImageSet(pool, at);
             return;
         case PrCssKeyword_ColorLayers:
             // css-color-6/#color-layers: the blend mode is normal if none is given.
@@ -2056,8 +2123,10 @@ CssMatcher cssMatchNested(const CssMatcher* m, CssTokenStream* ts) {
     nested.features = m->features;
     nested.anchors = m->anchors;
     nested.property = m->property;
+    nested.owner = m->owner;
     nested.start = m->start;
     nested.depth = m->depth;
+    nested.sizes = m->sizes;
     return nested;
 }
 
@@ -2076,6 +2145,7 @@ bool cssMatchQuery(const CssMatcher* m, CssTokenSpan span, CssValueDef productio
     CssTokenStream ts = cssSubStream(m->ts, span);
     CssMatcher nested = cssMatchNested(m, &ts);
     nested.features = features;
+    nested.owner = featureOwner(&nested);
     return cssMatchWhole(&nested, CssGrammarRoot_None, production, true);
 }
 
@@ -2117,6 +2187,60 @@ const PrCssKeyword* PR_NULLABLE cssMatchRelativeComponents(const CssMatcher* m) 
 
 void cssMixFold(CssValuePool* pool, uint32_t at) {
     foldMix(pool, at);
+}
+
+bool cssOmitsRepetitions(PrCssProperty property) {
+    CssGrammarIndex node;
+    uint32_t most;
+    return repetitionsOf(property, &node, &most) != nullptr;
+}
+
+void cssAddAllRepetitions(CssValuePool* out, PrCssProperty property, CssValueRun run) {
+    CssValueSpan added = cssValuePoolAddRun(out, run);
+    CssGrammarIndex node;
+    uint32_t most = 0;
+    const CssGrammarOmission* omission = repetitionsOf(property, &node, &most);
+    if (omission == nullptr || run.count == 0 || run.count >= most)
+        return;
+    for (uint32_t i = 0; i < run.count; ++i) {
+        if (run.values[i].next != 1)
+            return;
+    }
+    for (uint32_t k = run.count; k < most; ++k) {
+        const CssGrammarImplied& implied = omission->repetitions[k - 1];
+        CssValueNode value{};
+        if (implied.copies != kCssGrammarImpliedOwn) {
+            value = out->values.data[added.start + implied.copies];
+        } else if (implied.count != 0) {
+            const CssGrammarImpliedValue& own = kCssGrammarImpliedValues[implied.first];
+            switch (own.kind) {
+                case CssGrammarImpliedKind_Keyword:
+                    value = cssKeywordValue(own.keyword);
+                    break;
+                case CssGrammarImpliedKind_Number:
+                    value = cssNumberValue(PrCssValueKind_Number, PrCssUnit_Number, own.number);
+                    break;
+                case CssGrammarImpliedKind_Percentage:
+                    value = cssNumberValue(PrCssValueKind_Percentage, PrCssUnit_Percent, own.number);
+                    break;
+                default:
+                    out->values.count = added.start + added.count;
+                    return;
+            }
+        } else {
+            return;
+        }
+        cssValuePoolAdd(out, value);
+    }
+}
+
+void cssOmitRepetitions(PrCssProperty property, CssValuePool* pool, uint32_t start) {
+    CssGrammarIndex node;
+    uint32_t most;
+    if (repetitionsOf(property, &node, &most) == nullptr || start == pool->values.count)
+        return;
+    CssMatchEdit run{start, pool->values.count, node, 0};
+    pool->values.count = start + canonicalRepeat(pool, &run);
 }
 
 } // namespace pr_impl

@@ -14,7 +14,9 @@
 #include "pr/app.h"
 #include "pr/app_keymap.h"
 #include "pr/base.h"
+#include "pr/clock.h"
 #include "pr/command.h"
+#include "pr/file.h"
 #include "pr/layout_style.h"
 #include "pr/layout_tree.h"
 #include "pr/process.h"
@@ -42,6 +44,10 @@ extern "C" {
 // The documents of an application's editor, the one of them that shows, and the language servers that they use.
 typedef struct PrTextEditor PrTextEditor;
 
+// The keymap context (pr/app_keymap.h) for the editor's key bindings that move the cursor and edit text. The editor
+// sets it on its own node, so these bindings apply only while focus is in the editor.
+PR_CONSTANT char kPrTextEditorKeyContext[] = "textEditor";
+
 // What an editor draws with and registers into.
 typedef struct PrTextEditorDesc {
     PrUi* ui;                                   // the context that the editor builds in
@@ -50,6 +56,14 @@ typedef struct PrTextEditorDesc {
     // The application, which gives the clipboard and wakes for language servers, or null for none.
     PrApp* PR_NULLABLE app;
 
+    // The clock that times the editor's work in turns, as a long file loads, and its waits for language servers to
+    // exit. It must outlive the editor.
+    const PrClock* clock;
+
+    // The file system of the documents' files, which outlives the editor, or null for an editor only of texts of no
+    // file, which opens and saves no file.
+    PrFileSystem* PR_NULLABLE fs;
+
     // What runs language servers and debug adapters, which outlives the editor, or null to run none, so that they fail
     // to start.
     PrProcessLauncher* PR_NULLABLE launcher;
@@ -57,7 +71,9 @@ typedef struct PrTextEditorDesc {
     // The languages that color documents, which outlive the editor, or null for none.
     PrSyntaxRegistry* PR_NULLABLE languages;
 
-    // Where the editor adds its commands, in the category "Editor", and binds their default chords.
+    // Where the editor registers its commands, in the category "Editor", and binds their default chords. Keys that move
+    // the cursor and edit text are bound in kPrTextEditorKeyContext, so they apply only while focus is in the editor;
+    // the rest are bound in the application's context.
     PrCommandRegistry* commands;
     PrAppKeymap* keymap;
 } PrTextEditorDesc;
@@ -109,8 +125,8 @@ void prTextEditorAddServer(PrTextEditor* editor, const PrTextEditorServerDesc* d
 // parses what changed.
 void prTextEditorFrame(PrTextEditor* editor, PrLayoutNode parent, PrVec2 extent, const PrUiPalette* palette);
 
-// Gives the shown document the layout of the frame, and improves the estimates of the heights of its lines for the time
-// that a frame can spare. Returns true if another frame would show something different, as while a document loads.
+// Gives the shown document the layout of the frame. Returns true if another frame would show something different, as
+// while a document loads.
 bool prTextEditorLaidOut(PrTextEditor* editor);
 
 // The element that shows the text of the shown document, in the last frame, or kPrLayoutNodeNone. It takes focus.
@@ -140,9 +156,9 @@ typedef struct PrTextEditorDocumentDesc {
     bool readOnly;                              // the document refuses its user's edits
 } PrTextEditorDocumentDesc;
 
-// Creates a document, which shows if the editor shows none, and writes it to `*out`. Returns NotFound if the file
-// cannot be read, and Limit if it is past what a buffer holds. On failure, `*out` is null. Destroying a document shows
-// another if it showed.
+// Creates a document, which shows if the editor shows none, and writes it to `*out`. Returns NotSupported for a file in
+// an editor without a file system, NotFound if the file cannot be read, and Limit if it is past what a buffer holds. On
+// failure, `*out` is null. Destroying a document shows another if it showed.
 PrStatus prTextEditorDocumentCreate(PrTextEditor* editor, const PrTextEditorDocumentDesc* desc,
     PrTextEditorDocument* PR_NULLABLE* PR_NONNULL out);
 void prTextEditorDocumentDestroy(PrTextEditorDocument* PR_NULLABLE document);

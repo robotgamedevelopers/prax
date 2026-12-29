@@ -1,6 +1,7 @@
 #include "pr/locale.h"
 #include "pr/unicode.h"
 #include "pr/unicode_grapheme.h"
+#include "pr/utf8.h"
 
 #include "tools/harness/test.h"
 
@@ -13,7 +14,49 @@ TEST_CASE("a printable ASCII character begins a cluster in the state of all zero
         CHECK(state.before == PrUnicodeGraphemeBreak_Other);
         CHECK(!state.pictographic);
         CHECK(!state.pictographicZwj);
-        CHECK(state.conjunct == 0);
+        CHECK(!state.linked);
+    }
+}
+
+TEST_CASE("a cluster starts at a byte as it does when every cluster is found in turn") {
+    // Flags, a joined emoji, conjuncts, with and without a consonant before them or an extending linker, a carriage
+    // return with its line feed, jamo and ill-formed bytes.
+    const char* const texts[] = {
+        "a\xcc\x81" "b\r\nc", "\U0001F1EB\U0001F1F7\U0001F1E9\U0001F1EA\U0001F1EF", "\U0001F469\u200D\U0001F52Cx",
+        "\u0915\u094D\u0937\u093F\u0915", "a\u094D\u0308\u0915\u0915", "\u1B05\u1B44\u1B33",
+        "\u1100\u1161\u11A8\uAC00", "a\x80\xe0\xa4z", "\u0915\u1CF5\u0915",
+    };
+    for (const char* bytes : texts) {
+        PrStringView text(bytes);
+        CAPTURE(bytes);
+        size_t next = 0;
+        PrUnicodeGraphemeCursor cursor{};
+        for (size_t at = 0; at < text.size;) {
+            bool starts = at == next;
+            if (starts)
+                next = prUnicodeGraphemeNext(text, at);
+            CAPTURE(at);
+            CHECK(prUnicodeGraphemeStartsAt(text, at, &cursor) == starts);
+            uint32_t codePoint = 0;
+            at += prWtf8Decode(text, at, &codePoint);
+        }
+        CHECK(prUnicodeGraphemeStartsAt(text, text.size, &cursor));
+        // A caller may pass over code points, as it does those that joined a cluster of glyphs.
+        for (uint32_t passed = 0; passed < 3; ++passed) {
+            PrUnicodeGraphemeCursor other{};
+            uint32_t k = 0;
+            next = 0;
+            for (size_t at = 0; at < text.size; ++k) {
+                bool starts = at == next;
+                if (starts)
+                    next = prUnicodeGraphemeNext(text, at);
+                CAPTURE(at);
+                if (k % 3 != passed)
+                    CHECK(prUnicodeGraphemeStartsAt(text, at, &other) == starts);
+                uint32_t codePoint = 0;
+                at += prWtf8Decode(text, at, &codePoint);
+            }
+        }
     }
 }
 

@@ -7,6 +7,7 @@
 #include "pr/base64.h"
 #include "pr/charset.h"
 #include "pr/memory.h"
+#include "pr/mime.h"
 #include "pr/string_ops.h"
 #include "pr/text_buffer.h"
 
@@ -18,6 +19,7 @@ namespace {
 
 void fireProgress(PrXhrFileReader* reader, PrStringView type, uint64_t loaded, uint64_t total) {
     PrXhrProgressEventInit init = prXhrProgressEventInitDefault();
+    init.event.timeStamp = reader->client.now(reader->client.context);
     init.lengthComputable = true;
     init.loaded = double(loaded);
     init.total = double(total);
@@ -32,7 +34,7 @@ void fireProgress(PrXhrFileReader* reader, PrStringView type, uint64_t loaded, u
 void decodeText(PrXhrFileReader* reader, PrByteView bytes) {
     PrCharset charset = prCharsetFromLabel(prRawStringView(&reader->encoding));
     if (charset == PrCharset_None)
-        charset = prCharsetFromMimeType(prFetchBlobType(reader->blob));
+        charset = prMimeTypeCharsetFromString(prFetchBlobType(reader->blob));
     if (charset == PrCharset_None)
         charset = PrCharset_Utf8;
     PrCharsetDecoder decoder = prCharsetDecoderMake(charset, 0);

@@ -2,6 +2,8 @@
 
 #include "pr/core_windows_thread.h"
 
+#include "pr/perf.h"
+
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -25,6 +27,7 @@ unsigned __stdcall begin(void* PR_NULLABLE argument) {
     Start copy = *static_cast<Start*>(argument);
     free(argument);
     copy.run(copy.context);
+    prPerfThreadEnded();
     return 0;
 }
 
@@ -69,6 +72,10 @@ bool prCoreWindowsThreadStart(PrThread* thread, PrThreadRunFn run, void* PR_NULL
 
 void prCoreWindowsThreadJoin(PrThread* thread) {
     WaitForSingleObject(*nativeOf(thread), INFINITE);
+    CloseHandle(*nativeOf(thread));
+}
+
+void prCoreWindowsThreadDetach(PrThread* thread) {
     CloseHandle(*nativeOf(thread));
 }
 

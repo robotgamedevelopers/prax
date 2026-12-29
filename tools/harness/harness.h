@@ -65,7 +65,7 @@ struct HarnessCounters {
     double performanceInstructions; // the part of `instructions` retired on performance cores
     double performanceCycles;
     double energy;                  // millijoules
-    double millis;                  // on the monotonic clock
+    double millis;                  // on the system's clock, from the process's first reading
     double gpu;                     // milliseconds that a device spent executing, if the caller counts them
     double cpu;                     // milliseconds that the process's threads ran on cores, summed over the threads
     double collections;             // a collector's collections, if the caller counts them (HarnessCollectedFn)
@@ -83,6 +83,9 @@ typedef HarnessCollections (*HarnessCollectedFn)(void* PR_NULLABLE context);
 
 // Returns the current counters.
 HarnessCounters harnessCounters();
+
+// Returns the memory that the process holds now, in bytes, or zero if the system does not say (processMemory).
+uint64_t harnessMemory();
 
 // Return what was spent between two readings, the sum of two spends, and one spend divided among `count` calls.
 HarnessCounters harnessSpent(const HarnessCounters& from, const HarnessCounters& to);

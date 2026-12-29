@@ -1,15 +1,20 @@
 // The windowed view of a text buffer: a document of any size, shown as layout rows for the lines near the viewport.
 //
 // A row is a block for one logical line, and it may wrap to several visual lines. The rows in the window have exact
-// heights, and the height of every other line is an estimate. The scroll position is anchored to a line of the text, so
-// that a correction of an estimate does not move what the reader sees, and the cost of a frame follows the window and
-// not the document. The view decides nothing about how the text looks: the caller gives it the records of its rows.
+// heights, and the height of every other line is an estimate (pr/layout_virtual_list.h). The scroll position is
+// anchored to a line of the text, so that a correction of an estimate does not move what the reader sees, and the cost
+// of a frame follows the window and not the document. The view decides nothing about how the text looks: the caller
+// gives it the records of its rows.
+//
+// The rows' scroll container is a window of the whole document along the block axis (prLayoutNodeSetVirtualScroll), so
+// that its scrollbars, a scroller's wheels, keys and smooth scrolls, and a compositor go over all of it as over any
+// other container. The view takes up the offset that they give the container, and places its own in each frame.
 //
 // Rows stack along the block axis of the rows' writing mode, and lines run along its inline axis. So a height, a scroll
 // offset and the port's size below are along the block axis, which is horizontal in a vertical writing mode.
 //
-// A frame calls prTextViewFrame while it builds its tree, prTextViewLaidOut once the tree is laid out, and
-// prTextViewRefine with the time that it can spare. One thread uses a view at a time.
+// A frame calls prTextViewFrame while it builds its tree, and prTextViewLaidOut once the tree is laid out. One thread
+// uses a view at a time.
 
 #pragma once
 
@@ -21,7 +26,6 @@
 #include "pr/string_view.h"
 #include "pr/text_edit.h"
 #include "pr/text_edit_command.h"
-#include "pr/text_edit_motion.h"
 #include "pr/vec.h"
 
 PR_ASSUME_NONNULL_BEGIN
@@ -33,7 +37,7 @@ extern "C" {
 // A view of a buffer.
 typedef struct PrTextView PrTextView;
 
-// Creates a view of `buffer`, which must outlive the view, or frees one.
+// Creates a view of `buffer`, which must outlive it, or frees one.
 PrTextView* prTextViewCreate(PrTextEditBuffer* buffer);
 void prTextViewDestroy(PrTextView* PR_NULLABLE view);
 
@@ -79,8 +83,9 @@ typedef PrColor16 (*PrTextViewLineColorFn)(void* PR_NULLABLE context, uint32_t l
 typedef struct PrTextViewFrameDesc {
     PrLayoutTree* tree;
 
-    // The element that shows the rows, a scroll container whose scroll offset the view sets. Its size is `extent` in
-    // px, and its writing mode and direction are those of the rows.
+    // The element that shows the rows, a scroll container without padding, whose border box is `extent` in px. Its
+    // writing mode and direction are those of the rows. It scrolls along the block axis, and along the inline axis if
+    // lines do not wrap; the view takes the room that its scrollbars take from the last layout.
     PrLayoutNode parent;
     PrVec2 extent;
 
@@ -129,11 +134,6 @@ void prTextViewFrame(PrTextView* view, const PrTextViewFrameDesc* desc);
 // Returns true if another frame would show something different, because a row entered the window or an estimate moved.
 bool prTextViewLaidOut(PrTextView* view);
 
-// Improves the estimates of the heights of lines outside the window from their text, for about `milliseconds`. The
-// scroll position holds its text. Returns true if more is left to improve, or if the estimates changed, so that a
-// scrollbar has something new to show. A change of the width or the font starts the work again.
-bool prTextViewRefine(PrTextView* view, double milliseconds);
-
 // The scroll state along the block axis, in px, from estimates outside the window.
 typedef struct PrTextViewInfo {
     double offset;                  // from the block start of the document to that of the viewport
@@ -149,8 +149,7 @@ typedef struct PrTextViewInfo {
 PrTextViewInfo prTextViewInfo(const PrTextView* view);
 
 // Scrolls to the offset `offset` along the block axis, or by a physical distance along both axes. Each is clamped to
-// the document. The inline axis scrolls only if lines do not wrap. If lines wrap in a vertical writing mode, the y
-// distance also moves forward through the document.
+// the document. The inline axis scrolls only if lines do not wrap.
 void prTextViewScrollTo(PrTextView* view, double offset);
 void prTextViewScrollBy(PrTextView* view, PrVec2 delta);
 
@@ -164,7 +163,7 @@ void prTextViewReveal(PrTextView* view);
 // Carries out a command of a key at every selection: a motion, whose `kind` says what happens to the anchor, a
 // deletion, a line break or selecting all. Selections that meet join. The arrows run as the frame's arrow motion says.
 // Returns false if the view does not carry out such a command, as with the clipboard and undo.
-bool prTextViewRun(PrTextView* view, PrTextEditCommand command, PrTextEditSelectionMove kind);
+bool prTextViewRun(PrTextView* view, PrTextEditCommand command, PrTextSelectionMove kind);
 
 // Moves each caret a viewport's size back, or forward, with the page's scroll, and keeps its goal along the line. Up is
 // toward the start of the document.
@@ -175,7 +174,7 @@ enum {
 typedef uint8_t PrTextViewPage;
 
 // Carries out `page`, with the anchor as `kind` says.
-void prTextViewRunPage(PrTextView* view, PrTextViewPage page, PrTextEditSelectionMove kind);
+void prTextViewRunPage(PrTextView* view, PrTextViewPage page, PrTextSelectionMove kind);
 
 // Replaces each selection with `text`, whose line endings the caller has normalized, as a local transaction.
 void prTextViewInsert(PrTextView* view, PrStringView text, PrTextEditMerge merge);
@@ -188,21 +187,21 @@ void prTextViewEraseSelection(PrTextView* view);
 PrRawString prTextViewSelectedText(const PrTextView* view);
 
 // Adds a caret on the visual line after or before the primary caret, at its goal along the line, which becomes the
-// primary selection. Does nothing if there is no such line, or for PrTextEditLineStep_Same.
-void prTextViewAddCaretOnLine(PrTextView* view, PrTextEditLineStep step);
+// primary selection. Does nothing if there is no such line, or for PrTextStep_Same.
+void prTextViewAddCaretOnLine(PrTextView* view, PrTextStep step);
 
 // Adds a caret at `offset`, which becomes the primary selection, and joins any selection that holds it.
-void prTextViewAddCaret(PrTextView* view, uint32_t offset, PrTextEditAffinity affinity);
+void prTextViewAddCaret(PrTextView* view, uint32_t offset, PrTextAffinity affinity);
 
 // Drops every selection but the primary.
 void prTextViewKeepPrimary(PrTextView* view);
 
 // Writes the offset in the document nearest `point`, in viewport px, and the affinity that puts a caret on the visual
 // line under it. Returns false if the last layout placed no row.
-bool prTextViewOffsetFromPoint(PrTextView* view, PrVec2 point, uint32_t* offset, PrTextEditAffinity* affinity);
+bool prTextViewOffsetFromPoint(PrTextView* view, PrVec2 point, uint32_t* offset, PrTextAffinity* affinity);
 
 // Writes the bytes of the document of `unit` around `offset`.
-void prTextViewUnitAround(PrTextView* view, uint32_t offset, PrTextEditUnit unit, uint32_t* low, uint32_t* high);
+void prTextViewUnitAround(PrTextView* view, uint32_t offset, PrTextUnit unit, uint32_t* low, uint32_t* high);
 
 // Writes the primary caret in viewport px. Returns false if its row is not in the last layout.
 bool prTextViewCaretRect(PrTextView* view, PrRect* out);

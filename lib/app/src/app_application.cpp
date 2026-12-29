@@ -80,8 +80,8 @@ void prAppWake(PrApp* app) {
     app->wakeFn(app);
 }
 
-double prAppNow(const PrApp* app) {
-    return app->nowFn(app);
+PrClock* prAppClock(const PrApp* app) {
+    return app->clock;
 }
 
 void prAppCancel(PrApp* app, void* PR_NULLABLE context) {
@@ -109,6 +109,13 @@ void prAppTimeZone(const PrApp* app, PrTextBuffer* out) {
 void prAppQuitCancel(PrApp* app) {
     if (app->quitCancelFn != nullptr)
         app->quitCancelFn(app);
+}
+
+void prAppRequestQuit(PrApp* app) {
+    if (app->requestQuitFn != nullptr)
+        app->requestQuitFn(app);
+    else
+        app->stopFn(app);
 }
 
 PrStatus prAppImmersiveOpen(PrApp* app) {

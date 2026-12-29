@@ -17,9 +17,11 @@
 #include "pr/span.h"
 #include "pr/string.h"
 #include "pr/string_view.h"
-#include "pr/text_harfbuzz.h"
+#include "pr/text_builtin.h"
 
+#include "layout/src/layout_tree.h"
 #include "tools/harness/harness_textures.h"
+#include "tools/harness/test_files.h"
 
 #include "tools/harness/test.h"
 
@@ -51,11 +53,12 @@ inline Fixture* PR_NULLABLE& currentFixture() {
     return current;
 }
 
-// A tree over Arimo, the default family. Arimo is aliased (prFontIsAliased) if `aliased` is set.
+// A tree over Arimo, the default family, which styles the content of size query containers with `styler`. Arimo is
+// aliased (prFontIsAliased) if `aliased` is set.
 struct Fixture {
     Fixture* PR_NULLABLE previous = currentFixture();
     PrFontSet* fonts = prFontSetCreate(nullptr);
-    PrTextShaper* shaper = prTextHarfBuzzCreate();
+    PrTextShaper* shaper = prTextBuiltinCreate();
     PrLayoutTree* PR_NULLABLE tree = nullptr;
     PrLayoutNode root = kPrLayoutNodeNone;  // the last element created with no parent, which layout lays out
 
@@ -66,7 +69,7 @@ struct Fixture {
     };
     Array<Made> made;
 
-    explicit Fixture(bool aliased = false) {
+    explicit Fixture(bool aliased = false, PrLayoutStyler styler = {}) {
         PrStringView path = PR_FONTS_DIR "/Arimo-Regular.ttf";
         const PrFont* PR_NULLABLE font = nullptr;
         PrFontDerivation derivation = prFontDerivationDefault();
@@ -79,8 +82,12 @@ struct Fixture {
         prFontSetSetDefaultFamily(fonts, prFontFamilyFromName("Arimo"));
         PrTextFontDesc defaultFontDesc{.set = fonts, .style = prFontStyleDefault()};
         PrTextFont* defaultFont = prTextFontCreate(&defaultFontDesc);
-        PrLayoutTreeDesc desc{.font = defaultFont, .shaper = shaper, .targetPixelRatio = 1};
+        PrLayoutTreeDesc desc{.font = defaultFont, .shaper = shaper, .targetPixelRatio = 1, .styler = styler};
         tree = prLayoutTreeCreate(&desc);
+#if PR_ASSERTIONS
+        // Every layout path is checked for references that a styler's changes would leave stale.
+        layoutTreeSetRelocatesEachBox(tree, true);
+#endif
         // The default font is textFont's font of its size and nothing else, so that text in the default style is set in
         // one font.
         made.push(Made{keyOf(defaultFontDesc.style.size, {}, 0, kPrFontWeightNormal), defaultFont});
@@ -167,11 +174,11 @@ struct Fixture {
 
     // Lays out the root in a viewport of `extent`.
     void layout(PrLayoutVec extent) {
-        PrLayoutRoot viewport{root, extent};
-        prLayoutTreeLayout(tree, &viewport, 1);
+        PrLayoutViewport viewport{.root = root, .extent = extent};
+        prLayoutTreeLayout(tree, &viewport, nullptr, 0);
     }
 
-    PrLayoutNode text(PrLayoutNode parent, const char* value) {
+    PrLayoutNode text(PrLayoutNode parent, PrStringView value) {
         return prLayoutNodeCreateText(tree, parent, value);
     }
 
@@ -235,6 +242,16 @@ inline PrLayoutVec px(float x, float y) {
     return prLayoutVecFromPx(PrVec2{x, y});
 }
 
+// Returns a scroll offset of pixels in units.
+inline PrLayoutScrollVec scrollPx(float x, float y) {
+    return prLayoutScrollVecFromVec(px(x, y));
+}
+
+// Returns the scroll offset of `element` in pixels.
+inline PrVec2 scrollOf(const PrLayoutTree* tree, PrLayoutNode element) {
+    return prLayoutScrollVecToPxFloat(prLayoutNodeScroll(tree, element));
+}
+
 // Returns natural dimensions in pixels, each negative for none.
 inline PrLayoutNaturalSize natural(float width, float height, float ratio = 0) {
     PrLayoutNaturalSize size = prLayoutNaturalSizeNone();
@@ -278,6 +295,7 @@ struct DrawnGlyph {
     double x;
     double y;
     float size;
+    const PrFont* font;
 };
 
 // Appends the glyphs that `list` draws under `transform`, in the order it draws them, including through the lists it
@@ -304,7 +322,7 @@ inline void appendGlyphs(const PrDrawList* list, PrDrawTransform transform, Arra
                     double y = double(p.y);
                     out.push(DrawnGlyph{
                         command.glyphs->glyphs[g].id, t.a * x + t.c * y + t.e,
-                        t.b * x + t.d * y + t.f, command.glyphs->size,
+                        t.b * x + t.d * y + t.f, command.glyphs->size, command.glyphs->font,
                     });
                 }
                 break;
@@ -313,14 +331,20 @@ inline void appendGlyphs(const PrDrawList* list, PrDrawTransform transform, Arra
     }
 }
 
-// Returns the ids of the glyphs that the tree paints, in visual order: by line from the top, and from the left along
-// each line. A line paints its fragments in tree order, so on a bidi line the painting order is not the visual order.
-inline Array<uint16_t> paintedGlyphs(PrLayoutTree* tree) {
+// Returns the glyphs that the tree paints, in the order it paints them.
+inline Array<DrawnGlyph> drawnGlyphs(PrLayoutTree* tree) {
     PrDrawList* list = prDrawListCreate();
     prLayoutTreePaint(tree, list);
     Array<DrawnGlyph> drawn;
     appendGlyphs(list, prDrawTransformFromDAffine2(PrDAffine2{1, 0, 0, 1, 0, 0}), drawn);
     prDrawListRelease(list);
+    return drawn;
+}
+
+// Returns the ids of the glyphs that the tree paints, in visual order: by line from the top, and from the left along
+// each line. A line paints its fragments in tree order, so on a bidi line the painting order is not the visual order.
+inline Array<uint16_t> paintedGlyphs(PrLayoutTree* tree) {
+    Array<DrawnGlyph> drawn = drawnGlyphs(tree);
     // Glyphs at the same point keep their painting order: the sort orders by index after position.
     Array<uint32_t> order(drawn.count());
     for (uint32_t i = 0; i < order.count(); ++i)
@@ -338,6 +362,35 @@ inline Array<uint16_t> paintedGlyphs(PrLayoutTree* tree) {
     for (uint32_t i : order)
         ids.push(drawn[i].id);
     return ids;
+}
+
+// A line that the tree paints: the left of its leftmost glyph, and the width from there to the right of its rightmost.
+struct PaintedLine {
+    double left;
+    double width;
+};
+
+// Returns the lines that the tree paints in `font`, a font whose every glyph is a square of its size, such as Ahem,
+// from the top. Spaces are left out.
+inline Array<PaintedLine> paintedLines(PrLayoutTree* tree, const PrLayoutFontStyle& font) {
+    uint16_t space = prFontCodePointGlyph(prTextFontMatchedFont(font.font, 0), ' ');
+    Array<DrawnGlyph> drawn;
+    for (const DrawnGlyph& glyph : drawnGlyphs(tree))
+        if (glyph.id != space)
+            drawn.push(glyph);
+    sortItems(drawn.span(), [](const DrawnGlyph& a, const DrawnGlyph& b) {
+        return a.y != b.y ? a.y < b.y : a.x < b.x;
+    });
+    Array<PaintedLine> lines;
+    for (uint32_t i = 0; i < drawn.count();) {
+        uint32_t end = i;
+        while (end < drawn.count() && drawn[end].y == drawn[i].y)
+            ++end;
+        double right = drawn[end - 1].x + double(drawn[end - 1].size);
+        lines.push(PaintedLine{drawn[i].x, right - drawn[i].x});
+        i = end;
+    }
+    return lines;
 }
 
 // Returns the tree's offsets for the scroll containers of its scene.

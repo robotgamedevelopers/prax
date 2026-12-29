@@ -1,3 +1,4 @@
+#include "pr/alloc.h"
 #include "pr/array.h"
 #include "pr/color_space.h"
 #include "pr/float16.h"
@@ -127,7 +128,7 @@ struct FakeFormat {
     }
 
     PrTextureFormat* entry() const {
-        Record* record = static_cast<Record*>(prMemoryAllocZeroed(sizeof(Record)));
+        Record* record = allocZeroed<Record>();
         record->destroyFn = [](PrTextureFormat* made) { prMemoryFree(made); };
         record->supportsTypeFn = supportsType;
         record->createFn = create;
@@ -436,13 +437,13 @@ TEST_CASE("an upload reads a chain's bits once, makes the levels on the device, 
     struct Uploaded {
         uint32_t calls = 0;
         PrStatus status = PrStatus_InvalidData;
-        PrTexture texture{};
+        PrTextureView texture{};
     };
-    auto done = [](void* PR_NULLABLE context, PrStatus status, PrTexture texture) {
+    auto done = [](void* PR_NULLABLE context, PrStatus status, const PrTextureView* texture) {
         Uploaded* uploaded = static_cast<Uploaded*>(context);
         ++uploaded->calls;
         uploaded->status = status;
-        uploaded->texture = texture;
+        uploaded->texture = *texture;
     };
     for (uint32_t round = 0; round < 2; ++round) {
         PrGpuDevice* device = prGpuMemoryCreate(nullptr);
@@ -455,6 +456,7 @@ TEST_CASE("an upload reads a chain's bits once, makes the levels on the device, 
         REQUIRE(uploaded.calls == 1);
         REQUIRE(uploaded.status == PrStatus_Ok);
         CHECK(uploaded.texture.alpha == PrTextureAlpha_Premultiplied);
+        CHECK(uploaded.texture.levelCount == 2);
         CHECK(bits.reads == round + 1);
         PrGpuTextureDesc gpu = prGpuTextureDesc(device, uploaded.texture.texture);
         CHECK(gpu.levels == 2);
@@ -484,8 +486,8 @@ TEST_CASE("a format set opens bytes with the first format of their media type th
     PrTextureFormatSet* opener = prTextureFormatSetCreate(formats, 3);
     CHECK(prTextureFormatSetSupportsType(opener, "image/png"));
     CHECK(!prTextureFormatSetSupportsType(opener, "image/jpeg"));
-    PrBlob* blob = prBlobCopy(PrByteView{kPngSignature, sizeof(kPngSignature)});
-    PrBlobSource* bytes = prBlobSourceCreateBlob(blob);
+    const PrBlob* blob = prBlobCopy(PrByteView{kPngSignature, sizeof(kPngSignature)});
+    const PrBlobSource* bytes = prBlobSourceCreateBlob(blob);
     prBlobRelease(blob);
     const PrTextureSource* source = nullptr;
     CHECK(textureOpenAwait(opener, bytes, "a.png", nullptr, &source) == PrStatus_InvalidData);

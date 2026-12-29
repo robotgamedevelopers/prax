@@ -566,7 +566,7 @@ TEST_CASE("a box out of order is clipped by the clips around it as in flow") {
         s.layout();
         CHECK(s.hit(20, 30) == tall);
         CHECK(s.hit(20, 50) == high);
-        prLayoutNodeSetScroll(s.f.tree, container, px(0, 20));
+        prLayoutNodeSetScroll(s.f.tree, container, scrollPx(0, 20));
         CHECK(s.hit(20, 25) == high);
         CHECK(s.hit(20, 55) == tall);
         // Out of the scrollport, clipped.
@@ -1164,6 +1164,77 @@ TEST_CASE("boxes held outside a declined container hit in the painting order of 
     CHECK(hits(110) == Array<PrLayoutNode>({inNested, s.stage, s.root}));
 }
 
+TEST_CASE("a long list is hit and searched for text near a point through the boxes near it, after a move and an effect") {
+    // The stage holds 60 rows of 40px, each a relative block holding text, except that every tenth from the fifth is a
+    // static block holding a relative span, and the thirtieth is translated 50px right.
+    Stage s;
+    constexpr uint32_t kRows = 60;
+    PrLayoutNode rows[kRows];
+    PrLayoutNode texts[kRows];
+    PrLayoutEffectStyle moved = prLayoutEffectStyleDefault();
+    moved.transform = prLayoutTransformFromAffine2(prAffine2Translate(PrVec2{50, 0}));
+    PrLayoutBoxStyle transformed = positioned(sized(block(), 200, 40));
+    transformed.transformed = 1;
+    for (uint32_t i = 0; i < kRows; ++i) {
+        if (i % 10 == 5) {
+            PrLayoutNode line = s.add(s.stage, sized(block(), 200, 40));
+            rows[i] = s.add(line, positioned(inlineBox()));
+        } else if (i == 30) {
+            rows[i] = s.add(s.stage, transformed, &moved);
+        } else {
+            rows[i] = s.add(s.stage, positioned(sized(block(), 200, 40)));
+        }
+        texts[i] = s.text(rows[i], "ab");
+    }
+    s.layout();
+    PrRect o = s.stageBounds();
+    auto hits = [&](float x, float y) {
+        PrLayoutNode out[8];
+        uint32_t count = prLayoutTreeHitTest(s.f.tree, prLayoutVecFromPx(PrVec2{o.left + x, o.top + y}), out, 8);
+        Array<PrLayoutNode> nodes;
+        for (uint32_t i = 0; i < count && i < 8; ++i) {
+            if (prLayoutNodeKind(s.f.tree, out[i]) != PrLayoutNodeKind_Text)
+                nodes.push(out[i]);
+        }
+        return nodes;
+    };
+    auto nearest = [&](float x, float y) {
+        PrLayoutTextPosition position{};
+        REQUIRE(prLayoutTextPositionFromPoint(s.f.tree, s.root, prLayoutVecFromPx(PrVec2{o.left + x, o.top + y}),
+            PrLayoutCoordinates_Viewport, nullptr, &position));
+        return position.node;
+    };
+    for (uint32_t i = 0; i < kRows; ++i) {
+        CAPTURE(i);
+        float y = float(i) * 40 + 20;
+        float x = i == 30 ? 55.0f : 5.0f;
+        CHECK(hits(x, y).data()[0] == rows[i]);
+        // Right of the stage, the text on the line across from the point is the nearest.
+        CHECK(nearest(390 - o.left, y) == texts[i]);
+    }
+    // The text of the translated row is where it paints.
+    CHECK(nearest(50, 30 * 40 + 20) == texts[30]);
+    CHECK(hits(25, 30 * 40 + 20).count() == 2);
+
+    // An effect moves the translated row past the last, out of the stage.
+    moved.transform = prLayoutTransformFromAffine2(prAffine2Translate(PrVec2{0, kRows * 40}));
+    s.set(rows[30], transformed, &moved);
+    s.layout();
+    CHECK(hits(100, (kRows + 30) * 40 + 20) == Array<PrLayoutNode>({rows[30]}));
+    CHECK(nearest(5, (kRows + 30) * 40 + 20) == texts[30]);
+    CHECK(hits(100, 30 * 40 + 20) == Array<PrLayoutNode>({s.stage, s.root}));
+
+    // A layout moves the first row down past the last, out of the stage.
+    PrLayoutBoxStyle lowered = positioned(sized(block(), 200, 40));
+    lowered.inset[PrRectSide_Top] = prLayoutLengthPx(kRows * 40);
+    s.set(rows[0], lowered);
+    s.layout();
+    CHECK(hits(100, kRows * 40 + 20) == Array<PrLayoutNode>({rows[0]}));
+    CHECK(nearest(5, kRows * 40 + 20) == texts[0]);
+    CHECK(hits(100, 20) == Array<PrLayoutNode>({s.stage, s.root}));
+    CHECK(nearest(5, 20) == texts[1]);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Painting
 
@@ -1710,6 +1781,24 @@ TEST_CASE("nested boxes of opacity divided by a scroll container composite each 
     s.layout();
     // The inner group is blue at half over the outer group's red, and the whole is at half.
     CHECK(s.color(s.pixels(), 50, 20) == "64 0 64 128");
+    CHECK(verified(s.f.tree));
+}
+
+TEST_CASE("a transformed box of opacity fades as one group inside its transform") {
+    // A faded blue box moved down by its transform lies over a red box, with no other effect to group it.
+    Stage s(100);
+    PrLayoutDecorationStyle color = blue();
+    PrLayoutDecorationStyle under = red();
+    PrLayoutBoxStyle moved = sized(block(), 100, 40);
+    moved.transformed = 1;
+    PrLayoutEffectStyle effects = faded(0.5f);
+    effects.transform = prLayoutTransformFromAffine2(prAffine2Translate(PrVec2{0, 40}));
+    s.f.element(s.stage, moved, &color, &effects, &s.style);
+    s.f.element(s.stage, sized(block(), 100, 40), &under, nullptr, &s.style);
+    s.layout();
+    // The blue box at half lies over the red box, and nothing is above its old place.
+    CHECK(s.color(s.pixels(), 50, 60) == "127 0 128 255");
+    CHECK(s.color(s.pixels(), 50, 20) == "0 0 0 0");
     CHECK(verified(s.f.tree));
 }
 

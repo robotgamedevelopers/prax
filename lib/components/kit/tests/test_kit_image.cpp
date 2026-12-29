@@ -92,10 +92,12 @@ TEST_CASE("a texture on the device draws fitted to its box and clipped by the pa
     PrGpuNativeTexture native{.kind = PrGpuNativeTextureKind_Pixels, .pixels = {held, PrGpuFormat_Rgba8}};
     PrGpuTextureDesc desc = prGpuTextureDesc2d(PrGpuFormat_Rgba8, held.extent, PrGpuTextureUsageFlag_Sampled);
     REQUIRE(prGpuTextureAdopt(device, &native, &desc, nullptr, nullptr, &texture) == PrStatus_Ok);
+    PrTextureView view = prTextureViewWhole(device, texture, PrTextureAlpha_None);
+    PrTexture* shown = prTextureCreate(device, &view, PrTextureFlag_Animates);
+    prGpuTextureRelease(device, texture);
 
     // A texture stretched over 200 by 100 px, in a box that clips it to 120 px.
     KitFixture f;
-    uint64_t revision = 1;
     PrLayoutNode node = kPrLayoutNodeNone;
     f.build = [&](PrLayoutNode root) {
         PrKitBoxStyle clip{
@@ -103,11 +105,7 @@ TEST_CASE("a texture on the device draws fitted to its box and clipped by the pa
             .place = {.width = prKitPx(120), .height = prKitPx(100), .flex = PrKitFlex_Fixed},
         };
         PrLayoutNode box = prKitBox(f.kit, root, {}, clip);
-        PrKitTexture content{
-            .texture = PrTexture{.texture = texture, .alpha = PrTextureAlpha_None},
-            .extent = {4, 4},
-            .revision = revision,
-        };
+        PrKitTexture content{.texture = shown};
         PrKitImageStyle fill{
             .fit = PrKitImageFit_Fill,
             .place = {.width = prKitPx(200), .height = prKitPx(100), .flex = PrKitFlex_Fixed},
@@ -146,13 +144,139 @@ TEST_CASE("a texture on the device draws fitted to its box and clipped by the pa
         texels[i * 4] = 255;
         texels[i * 4 + 1] = 0;
     }
-    revision = 2;
     f.frame();
     PrColor red = render(uint32_t(box.left + 60), uint32_t(box.top + 50));
     CHECK(red.r == doctest::Approx(1.0));
     CHECK(red.g == doctest::Approx(0.0));
     CHECK(kitVerified(f.tree));
     prDrawRendererDestroy(renderer);
-    prGpuTextureRelease(device, texture);
+    // The tree's list holds the texture past the device, so the texture lets go of the device's first.
+    PrTextureView none{};
+    prTextureSet(shown, nullptr, &none, 0);
+    prTextureRelease(shown);
     prGpuDeviceDestroy(device);
+}
+
+TEST_CASE("a drawing is fitted to its box as an image of its extent, and is made again only for another list") {
+    // A drawing of 100 by 200: blue over its top half, red over its bottom half.
+    auto drawing = [](PrColor top) {
+        PrDrawList* list = prDrawListCreate();
+        prDrawListRect(list, PrRect{0, 0, 100, 100}, {.color = prColor16FromColor(top)});
+        prDrawListRect(list, PrRect{0, 100, 100, 200}, {.color = prColor16FromColor(PrColor{1, 0, 0, 1})});
+        prDrawListFreeze(list);
+        return list;
+    };
+    PrDrawList* list = drawing(PrColor{0, 0, 1, 1});
+    KitFixture f;
+    PrLayoutNode natural = kPrLayoutNodeNone;
+    PrLayoutNode fitted = kPrLayoutNodeNone;
+    f.build = [&](PrLayoutNode root) {
+        PrKitBoxStyle line{.direction = PrKitDirection_Row, .align = PrKitAlign_Start};
+        PrLayoutNode row = prKitBox(f.kit, root, {}, line);
+        natural = prKitDrawing(f.kit, row, {.list = list, .extent = {100, 200}}, {});
+        PrKitImageStyle contain{
+            .fit = PrKitImageFit_Contain,
+            .place = {.width = prKitPx(40), .height = prKitPx(40), .flex = PrKitFlex_Fixed},
+        };
+        fitted = prKitDrawing(f.kit, row, {.list = list, .extent = {100, 200}}, contain);
+    };
+    f.frame();
+    CHECK(prRectWidth(f.bounds(natural)) == 100.0f);
+    CHECK(prRectHeight(f.bounds(natural)) == 200.0f);
+    CHECK(prRectWidth(f.bounds(fitted)) == 40.0f);
+
+    PrGpuDevice* device = nullptr;
+    REQUIRE(gpuDeviceCreate(PrGpuBackend_Memory, nullptr, &device) == PrStatus_Ok);
+    PrDrawCpuOptions options = prDrawCpuOptionsDefault();
+    PrDrawRenderer* renderer = prDrawCpuCreate(device, &options);
+    REQUIRE(renderer != nullptr);
+    auto render = [&](float x, float y) {
+        PrDrawList* painted = prDrawListCreate();
+        prLayoutTreePaint(f.tree, painted);
+        Array<uint8_t> rgba(KitFixture::kRenderWidth * KitFixture::kRenderHeight * 4);
+        PrPixels pixels{
+            rgba.data(), size_t(KitFixture::kRenderWidth) * 4,
+            {KitFixture::kRenderWidth, KitFixture::kRenderHeight},
+        };
+        REQUIRE(prDrawRendererRenderPixels(renderer, painted, pixels, PrPixelFormat_Rgba8) == PrStatus_Ok);
+        prDrawListRelease(painted);
+        const uint8_t* at = &rgba[(uint32_t(y) * KitFixture::kRenderWidth + uint32_t(x)) * 4];
+        return PrColor{float(at[0]) / 255, float(at[1]) / 255, float(at[2]) / 255, float(at[3]) / 255};
+    };
+    // Contained in 40 px, the drawing is 20 px wide and 40 tall, centered: blue above, red below.
+    PrRect box = f.bounds(fitted);
+    PrColor above = render(box.left + 20, box.top + 10);
+    CHECK(above.b == doctest::Approx(1.0));
+    PrColor below = render(box.left + 20, box.top + 30);
+    CHECK(below.r == doctest::Approx(1.0));
+    CHECK(render(box.left + 5, box.top + 10).b < 0.2f);
+
+    // The same list keeps the content; another list replaces it.
+    uint64_t revision = prLayoutNodeContent(f.tree, fitted).revision;
+    f.frame();
+    CHECK(prLayoutNodeContent(f.tree, fitted).revision == revision);
+    prDrawListRelease(list);
+    list = drawing(PrColor{0, 1, 0, 1});
+    f.frame();
+    CHECK(prLayoutNodeContent(f.tree, fitted).revision != revision);
+    CHECK(render(box.left + 20, box.top + 10).g == doctest::Approx(1.0));
+    CHECK(kitVerified(f.tree));
+    prDrawRendererDestroy(renderer);
+    prGpuDeviceDestroy(device);
+    prDrawListRelease(list);
+}
+
+TEST_CASE("an avatar is a circle of its size, colored by its seed, with the initials of its name or its picture") {
+    KitFixture f;
+    const PrTextureSource* image = whiteImage(64, 64);
+    PrLayoutNode first = kPrLayoutNodeNone;
+    PrLayoutNode again = kPrLayoutNodeNone;
+    PrLayoutNode pictured = kPrLayoutNodeNone;
+    PrLayoutNode named = kPrLayoutNodeNone;
+    PrLayoutNode lone = kPrLayoutNodeNone;
+    PrLayoutNode tabbed = kPrLayoutNodeNone;
+    PrLayoutNode stray = kPrLayoutNodeNone;
+    f.build = [&](PrLayoutNode root) {
+        PrLayoutNode row = prKitBox(f.kit, root, {}, {.direction = PrKitDirection_Row, .align = PrKitAlign_Start});
+        first = prKitAvatar(f.kit, row, {.key = 1, .name = "Ann Example", .seed = 7}, {.size = 40});
+        again = prKitAvatar(f.kit, row, {.key = 2, .name = " jean-luc  picard ", .seed = 7}, {});
+        pictured = prKitAvatar(f.kit, row, {.key = 3, .name = "Ann Example", .seed = 7, .image = image}, {.size = 24});
+        named = prKitAvatar(f.kit, row, {.key = 4, .name = "\xC3\x89mile Zola", .seed = 7}, {});
+        lone = prKitAvatar(f.kit, row, {.key = 5, .name = "ann@example.com", .seed = 7}, {});
+        tabbed = prKitAvatar(f.kit, row, {.key = 6, .name = "Ann\tExample", .seed = 7}, {});
+        stray = prKitAvatar(f.kit, row, {.key = 7, .name = "\x80nn Example", .seed = 7}, {});
+    };
+    f.frame();
+    CHECK(prRectWidth(f.bounds(first)) == 40.0f);
+    CHECK(prRectHeight(f.bounds(first)) == 40.0f);
+    CHECK(prRectWidth(f.bounds(again)) == 32.0f);
+    CHECK(prRectWidth(f.bounds(pictured)) == 24.0f);
+    auto decoration = [&](PrLayoutNode node) {
+        PrLayoutStyle record = prLayoutStyleRecord(f.tree, prLayoutNodeStyle(f.tree, node));
+        return prLayoutDecorationStyleRecord(f.tree, record.groups[PrLayoutGroup_Decoration]);
+    };
+    // The avatar is a circle, and the same seed always gives the same color.
+    PrLayoutDecorationStyle look = decoration(first);
+    for (PrLayoutLength radius : look.radii)
+        CHECK(radius.bits == prLayoutLengthPercent(50).bits);
+    PrLayoutDecorationStyle same = decoration(again);
+    CHECK(prMemEquals(&look.background, &same.background, sizeof look.background));
+    // The initials are the first letters of the first and last words; a non-ASCII letter is kept whole.
+    auto initials = [&](PrLayoutNode node) {
+        PrLayoutNode text = prLayoutNodeFirstChild(f.tree, node);
+        return text != kPrLayoutNodeNone ? String(prLayoutNodeText(f.tree, text)) : String();
+    };
+    CHECK(initials(first) == "AE");
+    CHECK(initials(again) == "JP");
+    CHECK(initials(named) == "\xC3\x89Z");
+    CHECK(initials(lone) == "A");
+    // Any white space separates words, and a word that starts with an ill-formed sequence gives no initial.
+    CHECK(initials(tabbed) == "AE");
+    CHECK(initials(stray) == "E");
+    // An image replaces the initials.
+    PrLayoutNode child = prLayoutNodeFirstChild(f.tree, pictured);
+    REQUIRE(child != kPrLayoutNodeNone);
+    CHECK(prLayoutNodeContent(f.tree, child).image == image);
+    prTextureSourceRelease(image);
+    CHECK(kitVerified(f.tree));
 }

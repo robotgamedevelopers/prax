@@ -300,6 +300,12 @@ PrDMatrix4 interpolate2D(const PrDMatrix4& from, const PrDMatrix4& to, double pr
         x.scaleY = -x.scaleY;
         x.angle += x.angle < 0 ? kPrF64Pi : -kPrF64Pi;
     }
+    // An angle of zero is taken as a whole turn, as css-transforms-1/#interpolation-of-decomposed-2d-matrix-values
+    // does, so that a half turn from it goes through three quarters.
+    if (x.angle == 0)
+        x.angle = 2 * kPrF64Pi;
+    if (y.angle == 0)
+        y.angle = 2 * kPrF64Pi;
     if (prF64Abs(x.angle - y.angle) > kPrF64Pi) {
         if (x.angle > y.angle)
             x.angle -= 2 * kPrF64Pi;
@@ -609,7 +615,8 @@ PrLayoutEffectTiming prLayoutEffectTimingDefault(void) {
     return timing;
 }
 
-PrLayoutComputedTiming prLayoutEffectTimingCompute(const PrLayoutEffectTiming* timing, double localTime, double rate) {
+PrLayoutComputedTiming prLayoutEffectTimingCompute(const PrLayoutEffectTiming* timing, double localTime, double rate,
+        bool atTimelineBoundary) {
     const PrLayoutEffectTiming& t = *timing;
     PrLayoutComputedTiming c{};
     // web-animations-1/#calculating-the-active-duration: zero iterations or a zero duration are no active interval,
@@ -631,9 +638,9 @@ PrLayoutComputedTiming prLayoutEffectTimingCompute(const PrLayoutEffectTiming* t
     double beforeActive = prF64Max(prF64Min(t.delay, c.endTime), 0);
     double activeAfter = prF64Max(prF64Min(t.delay + c.activeDuration, c.endTime), 0);
     bool backwards = rate < 0;
-    if (localTime < beforeActive || (backwards && localTime == beforeActive))
+    if (localTime < beforeActive || (backwards && localTime == beforeActive && !atTimelineBoundary))
         c.phase = PrLayoutEffectPhase_Before;
-    else if (localTime > activeAfter || (!backwards && localTime == activeAfter))
+    else if (localTime > activeAfter || (!backwards && localTime == activeAfter && !atTimelineBoundary))
         c.phase = PrLayoutEffectPhase_After;
     else
         c.phase = PrLayoutEffectPhase_Active;
@@ -788,9 +795,45 @@ bool prLayoutTransformListInterpolates(const PrLayoutTransformList* from, const 
     return true;
 }
 
-bool prLayoutTrackSample(const PrLayoutTrack* track, double time, PrVec2 extent, float* opacity, PrMatrix4* transform) {
-    double local = prLayoutPlaybackCurrentTime(&track->playback, time);
-    PrLayoutComputedTiming computed = prLayoutEffectTimingCompute(&track->timing, local, track->playback.rate);
+double prLayoutTrackScrollTime(const PrLayoutTrackScroll* scroll, PrLayoutVec offset, bool* atLimit) {
+    double along = prLayoutUnitToPxDouble(scroll->vertical ? offset.y : offset.x);
+    double position = scroll->flipped ? -along : along;
+    *atLimit = position <= 0 || position >= scroll->limit;
+    if (!(scroll->start < scroll->end))
+        return kPrF64Nan;
+    return (position - scroll->start) / (scroll->end - scroll->start) * 100;
+}
+
+double prLayoutTrackTime(const PrLayoutTrack* track, double time) {
+    if (track->scrolled || track->frameRate <= 0)
+        return time;
+    double period = 1000 / double(track->frameRate);
+    return prF64Floor(time / period) * period;
+}
+
+double prLayoutTrackNextTick(const PrLayoutTrack* track, double time) {
+    if (track->scrolled || track->frameRate <= 0 || !prLayoutPlaybackMoves(&track->playback))
+        return kPrF64Nan;
+    // The effect changes at the next tick unless it reached the end that the playback moves toward at this one.
+    double at = prLayoutTrackTime(track, time);
+    double local = prLayoutPlaybackCurrentTime(&track->playback, at);
+    PrLayoutComputedTiming computed = prLayoutEffectTimingCompute(&track->timing, local, track->playback.rate, false);
+    bool moves = track->playback.rate > 0 ? local < computed.endTime : local > 0;
+    return moves ? at + 1000 / double(track->frameRate) : kPrF64Nan;
+}
+
+bool prLayoutTrackSample(const PrLayoutTrack* track, double time, bool atLimit, PrVec2 extent, float* opacity,
+        PrMatrix4* transform) {
+    double sampled = prLayoutTrackTime(track, time);
+    double local = prLayoutPlaybackCurrentTime(&track->playback, sampled);
+    // The effect is at the boundary where its timeline is, as long as its time follows the timeline's there.
+    bool boundary = false;
+    if (track->scrolled && atLimit) {
+        PrLayoutPlayback unheld = track->playback;
+        unheld.holdTime = kPrF64Nan;
+        boundary = prLayoutPlaybackCurrentTime(&unheld, sampled) == local;
+    }
+    PrLayoutComputedTiming computed = prLayoutEffectTimingCompute(&track->timing, local, track->playback.rate, boundary);
     double progress = computed.progress;
     if (prF64IsNan(progress) || track->keyframeCount == 0)
         return false;

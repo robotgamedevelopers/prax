@@ -24,14 +24,17 @@ namespace pr_impl {
 
 // The place where a math function appears (css-values-4/#calc-type-checking).
 struct CssMathSlot {
-    // The type that the function's value resolves to. CssUnitCategory_Number also stands for an <integer>, and
-    // CssUnitCategory_Percent for a <percentage>. CssUnitCategory_Unknown accepts any type, and a percentage is then
-    // its own type (css-typed-om-1/#dom-cssnumericvalue-parse).
+    // The type that the function's value resolves to. CssUnitCategory_Number also stands for an <integer> (`integer`),
+    // and CssUnitCategory_Percent for a <percentage>. CssUnitCategory_Unknown accepts any type, and a percentage is
+    // then its own type (css-typed-om-1/#dom-cssnumericvalue-parse).
     CssUnitCategory category;
 
     // What a percentage in the function resolves against: a dimension's category, CssUnitCategory_Percent if it stays a
     // percentage, or CssUnitCategory_Unknown if no percentage may appear.
     CssUnitCategory percentages;
+
+    // True for an <integer>, whose value rounds to the nearest integer (css-values-4/#integers).
+    bool integer;
 };
 
 // One node of a calculation tree while it is built and simplified.
@@ -130,10 +133,71 @@ PrCssNumericType cssNumericTypeInvert(const PrCssNumericType& type);
 // if the value cannot be converted.
 bool cssMathTo(CssValueRun run, uint32_t index, PrCssUnit unit, double* out);
 
+// Returns the integer that a calculation that resolves to `number` gives an <integer>: the nearest, with a tie toward
+// positive infinity (css-values-4/#integers), clamped to the range of 32 bits that the engine supports
+// (css-values-4/#numeric-ranges). NaN gives 0 (css-values-4/#calc-ieee).
+double cssIntegerOf(double number);
+
+// Converts the calculation at `index`, of lengths and percentages, to px, each percentage resolving to that percentage
+// of `basis` px. Unlike cssMathTo, the percentages may be anywhere in the calculation, such as in min() or random().
+// Returns false if the value is not such a calculation, or does not simplify to one length.
+bool cssMathToPx(CssValueRun run, uint32_t index, double basis, double* out);
+
 // Adds a PrCssValueKind_Math value over a Sum of numeric values in `units`, or in the value's own units if `count` is
 // zero (css-typed-om-1/#dom-cssnumericvalue-tosum). Returns false, adding nothing, if the value at `index` cannot be
 // expressed in those units.
 bool cssMathToSum(CssValueRun run, uint32_t index, const PrCssUnit* PR_NULLABLE units, uint32_t count, CssValuePool* out);
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Tree-counting functions (css-values-5/#tree-counting)
+
+// What the tree-counting functions of a value give for the element whose value is computed: `count` returns its
+// sibling-index() or its sibling-count(), by `function`. Where the value cannot see the element's tree, it returns 0.
+struct CssTreeCounting {
+    uint32_t (*count)(void* PR_NULLABLE state, PrCssKeyword function);
+    void* PR_NULLABLE state;
+};
+
+// Returns true if `run` holds a tree-counting function.
+bool cssHoldsTreeCounting(CssValueRun run);
+
+// Appends `run` to `out` with each tree-counting function replaced by the integer that `counting` gives for it. Each
+// container is given the size of its copy, and each calculation that held one is simplified again, in the place where
+// it was parsed.
+void cssResolveTreeCounting(CssValuePool* out, CssValueRun run, const CssTreeCounting& counting);
+
+// ---------------------------------------------------------------------------------------------------------------------
+// calc-size() (css-values-5/#calc-size)
+//
+// A computed calc-size() is a PrCssValueKind_Function value over its basis, a comma and its calculation. Its basis is a
+// <size-keyword>, `any`, a calc-size() or a PrCssValueKind_Math value, and its calculation is a PrCssValueKind_Math
+// value. A prepared calc-size() (css-values-5/#simplifying-calc-size) has a basis of a <size-keyword>, `any` or 100%,
+// into whose calculation what the basis was is substituted: its calculation is the size that it resolves to, as a
+// length of `size`, the size that its basis gives.
+
+// The places in the run of a prepared calc-size() of its basis, which is one value, and of its calculation, after the
+// comma that follows the basis.
+constexpr uint32_t kCssCalcSizeBasis = 1;
+constexpr uint32_t kCssCalcSizeCalculation = 3;
+
+// The most values that a prepared calc-size() may have. Each nesting of calc-size() in a basis can multiply the values
+// of its calculation, so the limit guards against an exponential value, as the limit on variable substitution does
+// (css-values-5/#substitute-into-a-calc-size-calculation).
+constexpr uint32_t kCssCalcSizeValuesMax = 4096;
+
+// Appends `value`, one computed value of a property that takes calc-size(), as a prepared calc-size(): a calc-size() in
+// its simplified form (css-values-5/#simplifying-calc-size), a <size-keyword> as calc-size(keyword, size), and a
+// <length-percentage> as calc-size(any, value) (css-values-5/#interpolate-calc-size). Returns false, appending nothing,
+// if `value` is none of those, or its preparation fails: it would have more than kCssCalcSizeValuesMax values, or its
+// calculation would nest deeper than kCssMathMaxDepth.
+bool cssCalcSizeOf(CssValuePool* out, CssValueRun value, CssMathScratch* scratch);
+
+// Appends the prepared calc-size() whose calculation is the sum of the calculations of the prepared calc-size()s `a`
+// and `b`, each multiplied by its weight in `weights` if given, which interpolates them, or else as they are, which
+// adds them. Its basis is the basis that they share, or that of one if the other's is `any`
+// (css-values-5/#interpolate-calc-size). Returns false, appending nothing, if their bases differ otherwise.
+bool cssCalcSizeCombine(CssValuePool* out, CssValueRun a, CssValueRun b, const double* PR_NULLABLE weights,
+    CssMathScratch* scratch);
 
 } // namespace pr_impl
 

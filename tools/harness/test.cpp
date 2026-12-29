@@ -4,7 +4,6 @@
 #include "tools/harness/test.h"
 
 #include "pr/environment.h"
-#include "pr/file.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -17,6 +16,8 @@
 #include <emscripten/em_asm.h>
 #include <unistd.h>
 #else
+#include <signal.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -37,6 +38,12 @@ struct Folder {
 };
 
 Folder gFolder;
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+// The limit on files' sizes and the handler of the signal past it before limitWrites, which endWriteLimit restores.
+struct rlimit gHeldLimit{};
+void (*gHeldSignal)(int) = nullptr;
+#endif
 
 } // namespace
 
@@ -90,25 +97,33 @@ String testFolder() {
     return String(gFolder.path.generic_string().c_str());
 }
 
-Array<uint8_t> readFile(PrStringView path) {
-    PrBlob* blob = prFileOpen(path);
-    REQUIRE_MESSAGE(blob != nullptr, "cannot read ", String(path));
-    PrByteView read = prBlobBytes(blob);
-    Array<uint8_t> bytes;
-    bytes.append(read.data, uint32_t(read.size));
-    prBlobRelease(blob);
-    return bytes;
+bool writeLimits() {
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+    return false;
+#else
+    return true;
+#endif
 }
 
-BlobRef openFile(PrStringView path) {
-    BlobRef file = BlobRef::adopt(prFileOpen(path));
-    REQUIRE_MESSAGE(file.get() != nullptr, "cannot open ", String(path));
-    return file;
+void limitWrites(uint64_t bytes) {
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+    (void)bytes;
+    FAIL("this platform cannot limit writes");
+#else
+    REQUIRE(getrlimit(RLIMIT_FSIZE, &gHeldLimit) == 0);
+    // A write past the limit fails with EFBIG once the signal that would otherwise end the process is ignored.
+    gHeldSignal = signal(SIGXFSZ, SIG_IGN);
+    struct rlimit limited = gHeldLimit;
+    limited.rlim_cur = rlim_t(bytes);
+    REQUIRE(setrlimit(RLIMIT_FSIZE, &limited) == 0);
+#endif
 }
 
-String readText(PrStringView path) {
-    Array<uint8_t> bytes = readFile(path);
-    return String(PrStringView{reinterpret_cast<const char*>(bytes.begin()), bytes.count()});
+void endWriteLimit() {
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    REQUIRE(setrlimit(RLIMIT_FSIZE, &gHeldLimit) == 0);
+    signal(SIGXFSZ, gHeldSignal);
+#endif
 }
 
 } // namespace harness

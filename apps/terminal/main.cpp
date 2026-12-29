@@ -30,6 +30,7 @@
 #include "pr/draw_list.h"
 #include "pr/draw_renderer.h"
 #include "pr/draw_select.h"
+#include "pr/file_select.h"
 #include "pr/font_bundle.h"
 #include "pr/font_select.h"
 #include "pr/gpu.h"
@@ -44,6 +45,7 @@
 #include "pr/layout_tree.h"
 #include "pr/net_select.h"
 #include "pr/print.h"
+#include "pr/resource_select.h"
 #include "pr/string_ops.h"
 #include "pr/svg_glyph.h"
 #include "pr/task.h"
@@ -77,9 +79,8 @@ struct Gpu {
 
 struct Terminal;
 
-// A window of the app and the objects it renders with. `chrome` holds what the last frame reported, for prKitWindow.
-// `framed` is true if the window began a frame since the texture cache's last trim. reapWindows destroys a window
-// marked `closing` after the callback that closed it returns.
+// A window of the app and the objects it renders with. `framed` is true if the window began a frame since the texture
+// cache's last trim. reapWindows destroys a window marked `closing` after the callback that closed it returns.
 struct Window {
     Terminal* terminal = nullptr;
     TerminalWindow model;
@@ -90,7 +91,6 @@ struct Window {
     PrUi* ui = nullptr;
     PrKit* kit = nullptr;
     PrDrawPresenter* PR_NULLABLE presenter = nullptr;
-    PrKitWindow chrome{};
     PrVec2 extent{};                // the viewport extent of the last frame, in px
     bool framed = false;
     bool closing = false;
@@ -105,6 +105,9 @@ struct Terminal {
     PrCommandRegistry* commands = nullptr;      // the app's own, which the host serves
     PrNet* PR_NULLABLE net = nullptr;           // only while automation is asked for
     PrAppHost* host = nullptr;
+    PrFileSystem* PR_NULLABLE files = nullptr;
+    PrClock* PR_NULLABLE clock = nullptr;
+    PrResources* PR_NULLABLE resources = nullptr;
     PrTaskPool* PR_NULLABLE pool = nullptr;
     PrCompressCodecSet* PR_NULLABLE compress = nullptr;
     PrImageCodecSet* PR_NULLABLE images = nullptr;
@@ -234,7 +237,7 @@ void reapWindows(Terminal& t) {
 // Sets the texture cache's time. If this window has already begun a frame since the last trim, trims the cache and
 // starts a new period for every window. If the trim cancelled a realization that was waiting, a window that has not
 // drawn since the last trim may have asked for it, and is asked for a frame.
-void beginWindowFrame(Terminal& t, Window& w, double time) {
+void beginWindowFrame(Terminal& t, Window& w, PrClockTime time) {
     prTextureCacheSetTime(t.textures, time);
     if (w.framed) {
         bool anyCancelled = prTextureCacheTrim(t.textures);
@@ -250,12 +253,12 @@ void beginWindowFrame(Terminal& t, Window& w, double time) {
 // Declares a round: the window's root, and the window's tabs in its content.
 void build(void* context, PrUi*, const PrUiRound*) {
     Window& w = windowOf(context);
-    buildWindow(w.model, prKitWindow(w.kit, &w.chrome).content, w.extent);
+    buildWindow(w.model, prKitWindow(w.kit, {}).content, w.extent);
 }
 
 // Runs the UI's rounds, records the compositor's frame at the display's pixel ratio, and renders it into the window
 // cleared to the scene's canvas color. Then destroys the windows that the frame closed.
-PrAppOutput frame(void* context, PrAppWindow* window, const PrAppFrame* f) {
+PrAppOutput frame(void* context, PrAppWindow*, const PrAppFrame* f) {
     Window& w = windowOf(context);
     Terminal& t = *w.terminal;
     // Until its device is ready, the window shows nothing of the application.
@@ -265,7 +268,6 @@ PrAppOutput frame(void* context, PrAppWindow* window, const PrAppFrame* f) {
     prDrawPresenterWait(w.presenter);
     beginWindowFrame(t, w, f->time);
     prKitSetStudioPalette(w.kit, f->preferences.colorScheme);
-    w.chrome = prKitWindowFromAppFrame(f, window, PrAppWindowDecoration_System);
     w.extent = f->extent;
     PrUiFrameDesc desc = prUiFrameDescFromAppFrame(f);
     prUiFrame(w.ui, &desc, build, &w);
@@ -281,9 +283,7 @@ PrAppOutput frame(void* context, PrAppWindow* window, const PrAppFrame* f) {
     prDrawPresenterPresent(w.presenter, &present);
     PrAppOutput output = prUiOutput(w.ui);
     // An animated image changes at a known time, so the window requests a frame for then.
-    double next = prTextureCacheNextFrame(t.textures);
-    if (next != 0 && (output.frameTime == 0 || next < output.frameTime))
-        output.frameTime = next;
+    output.frameTime = prClockTimeEarliest(output.frameTime, prTextureCacheNextFrame(t.textures));
     reapWindows(t);
     return output;
 }
@@ -323,8 +323,8 @@ TerminalWindow* PR_NULLABLE openTerminalWindow(void* PR_NULLABLE context,
     w->terminal = &t;
     PrLayoutTreeDesc treeDesc{.shaper = t.shaper};
     w->tree = prLayoutTreeCreate(&treeDesc);
-    // The compositor's clock is the monotonic clock in milliseconds, the clock that PrAppFrame::time counts in seconds.
-    PrLayoutCompositorDesc compositorDesc{.canvasFilled = true};
+    // The compositor runs on the application's clock, whose time PrAppFrame::time carries.
+    PrLayoutCompositorDesc compositorDesc{.clock = t.clock, .canvasFilled = true};
     w->compositor = prLayoutCompositorCreate(&compositorDesc);
     w->list = prDrawListCreate();
     PrUiDesc uiDesc{.tree = w->tree, .compositor = w->compositor};
@@ -373,11 +373,25 @@ void closeTerminalWindow(void* PR_NULLABLE context, TerminalWindow& model) {
     }
 }
 
-// Creates the pool, the texture cache, the codecs and the decoder of SVG and bitmap glyphs, the host, the fonts, the
-// shaper and the model, and opens the first window with one tab. The window's first frame creates the GPU device.
+// Creates the file system and the resources, the pool, the texture cache, the codecs and the decoder of SVG and bitmap
+// glyphs, the host, the fonts, the shaper and the model, and opens the first window with one tab. The window's first
+// frame creates the GPU device.
 bool start(void* context, PrApp* app) {
     Terminal& t = terminalOf(context);
     t.app = app;
+    t.files = prFileSystemCreate(PrFileBackend_Default);
+    if (t.files == nullptr) {
+        printError("terminal: the build has no file system\n");
+        prAppExit(app, 1);
+        return false;
+    }
+    t.clock = prAppClock(app);
+    t.resources = prResourcesCreate(PrResourceBackend_Default);
+    if (t.resources == nullptr) {
+        printError("terminal: the program has no resources\n");
+        prAppExit(app, 1);
+        return false;
+    }
     t.pool = prTaskPoolCreate(PrTaskPoolBackend_Default, 1);
     // If an image arrives after a frame was drawn without it, the cache wakes the application, and the Wake event
     // requests a frame of every window.
@@ -393,12 +407,14 @@ bool start(void* context, PrApp* app) {
     t.images = prImageCodecSetCreate(&png, 1);
     t.glyphs = prSvgGlyphDecoderCreate(t.images, t.compress, t.textures);
     t.commands = prCommandRegistryCreate();
-    t.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default) : nullptr;
+    t.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default, t.clock) : nullptr;
     PrAppHostDesc hostDesc{
         .app = app,
+        .clock = t.clock,
         .name = "terminal",
         .commands = t.commands,
         .net = t.net,
+        .files = t.files,
         .compress = t.compress,
     };
     t.host = prAppHostCreate(&hostDesc);
@@ -406,19 +422,21 @@ bool start(void* context, PrApp* app) {
     // fonts.
     t.fonts = prFontSetCreate(nullptr);
     const PrFontBundle bundles[] = {PrFontBundle_NotoMono, PrFontBundle_NerdFontSymbols};
-    if (prFontBundleInstall(t.fonts, bundles, uint32_t(countOf(bundles))) == 0) {
+    if (prFontBundleInstall(t.fonts, t.resources, bundles, uint32_t(countOf(bundles))) == 0) {
         printError("terminal: the font bundles among its resources could not be installed\n");
         prAppExit(app, 1);
         return false;
     }
-    t.system = prFontSystemCreate(PrFontSystemBackend_Default);
+    t.system = prFontSystemCreate(PrFontSystemBackend_Default, t.files);
     prFontSetSetSystem(t.fonts, t.system);
     t.shaper = prTextShaperCreate(PrTextShaperBackend_Default);
     TerminalApp& model = t.model;
     model.app = t.app;
+    model.clock = t.clock;
     model.host = TerminalHost{.open = openTerminalWindow, .close = closeTerminalWindow, .context = &t};
     model.fonts = t.fonts;
     model.shaper = t.shaper;
+    model.fs = t.files;
     model.compress = t.compress;
     model.images = t.images;
     openApp(model);
@@ -469,6 +487,8 @@ void shutdown(void* context, PrApp*) {
     prImageCodecSetDestroy(t.images);
     prCompressCodecSetDestroy(t.compress);
     prTaskPoolDestroy(t.pool);
+    prResourcesDestroy(t.resources);
+    prFileSystemDestroy(t.files);
 }
 
 // Parses a decimal number in the range [`least`, `most`] into `out`. Returns false if the text is not such a number.

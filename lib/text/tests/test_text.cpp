@@ -18,6 +18,9 @@
 #include "pr/text_coretext.h"
 #endif
 
+#include "tools/harness/harness_files.h"
+#include "tools/harness/test_files.h"
+
 #include "tools/harness/test.h"
 
 using namespace harness;
@@ -756,7 +759,7 @@ TEST_CASE("a superscript the font lacks is scaled and raised as its metrics say"
     PrTextShaper* hb = prTextHarfBuzzCreate();
     PrTextRun run = runOf(flex, "x2");
     Array<PrTextGlyph> plain = shape(hb, run);
-    run.position = PrTextPosition_Superscript;
+    run.position = PrTextVariantPosition_Superscript;
     run.synthesis = PrTextSynthesisFlag_Position;
     Array<PrTextGlyph> raised = shape(hb, run);
     PrFontMetrics m = prFontMetrics(flex);
@@ -1136,8 +1139,8 @@ TEST_CASE("a text layout breaks lines where text may break, the spaces a line en
     desc.width = whole - 1;
     prTextLayoutSet(layout, &desc);
     REQUIRE(prTextLayoutLineCount(layout) == 2);
-    PrTextLine first = prTextLayoutLine(layout, 0);
-    PrTextLine second = prTextLayoutLine(layout, 1);
+    PrTextLayoutLine first = prTextLayoutLine(layout, 0);
+    PrTextLayoutLine second = prTextLayoutLine(layout, 1);
     CHECK(first.start == 0);
     CHECK(first.end == 8);
     CHECK(second.start == 8);
@@ -1168,6 +1171,42 @@ TEST_CASE("a text layout breaks lines where text may break, the spaces a line en
     CHECK(prTextLayoutNextCaret(layout, 0) == 3);
     CHECK(prTextLayoutNextCaret(layout, 3) == 4);
     CHECK(prTextLayoutNextCaret(layout, 4) == 4);
+    prTextLayoutDestroy(layout);
+    prTextShaperDestroy(hb);
+    prTextFontRelease(font);
+    prFontSetDestroy(set);
+}
+
+TEST_CASE("a text layout ends a line that breaks at a hyphenation opportunity with a hyphen") {
+    const SetFace faces[] = {{"NotoSans[wdth,wght].ttf"}};
+    PrFontSet* set = setOf(faces);
+    const char* const names[] = {"Noto Sans"};
+    PrTextFont* font = fontOf(set, names);
+    PrTextShaper* hb = prTextHarfBuzzCreate();
+    PrTextLayout* layout = prTextLayoutCreate();
+    // `hy` U+00AD `phen`, in a width that holds `hy` and its hyphen but not the word.
+    PrTextLayoutDesc desc{.text = "hy\xc2\xadphen", .font = font, .shaper = hb};
+    prTextLayoutSet(layout, &desc);
+    float whole = prTextLayoutLine(layout, 0).width;
+    desc.width = whole - 1;
+    prTextLayoutSet(layout, &desc);
+    REQUIRE(prTextLayoutLineCount(layout) == 2);
+    PrTextLayoutLine first = prTextLayoutLine(layout, 0);
+    CHECK(first.end == 4);
+    // The hyphen is a run of its own, after the text's.
+    REQUIRE(first.runCount == 2);
+    PrFontGlyphRun text = prTextLayoutRun(layout, first.runStart);
+    PrFontGlyphRun run = prTextLayoutRun(layout, first.runStart + 1);
+    REQUIRE(text.glyphCount >= 2);
+    REQUIRE(run.glyphCount == 1);
+    const PrFontGlyph& hyphen = run.glyphs[0];
+    CHECK(hyphen.id == prFontCodePointGlyph(run.font, 0x2010));
+    CHECK(hyphen.position.x > text.glyphs[1].position.x);
+    CHECK(first.width > hyphen.position.x);
+    // With hyphens none, the soft hyphen is no opportunity, and the word overflows its line.
+    desc.hyphens = PrTextHyphens_None;
+    prTextLayoutSet(layout, &desc);
+    CHECK(prTextLayoutLineCount(layout) == 1);
     prTextLayoutDestroy(layout);
     prTextShaperDestroy(hb);
     prTextFontRelease(font);
@@ -1214,7 +1253,7 @@ TEST_CASE("a text layout orders a line's runs for display, and puts carets at th
     PrTextLayoutDesc desc{.text = text, .font = font, .shaper = hb, .direction = PrTextDirection_Rtl};
     prTextLayoutSet(layout, &desc);
     REQUIRE(prTextLayoutLineCount(layout) == 1);
-    PrTextLine line = prTextLayoutLine(layout, 0);
+    PrTextLayoutLine line = prTextLayoutLine(layout, 0);
     REQUIRE(line.runCount >= 2);
     CHECK(prTextLayoutRunStart(layout, line.runStart) >= 4);
     CHECK(prTextLayoutRunStart(layout, line.runStart + line.runCount - 1) == 0);
@@ -1358,7 +1397,7 @@ TEST_CASE("a text font whose record passed its bound gives up its answers at the
 }
 
 TEST_CASE("a text font sets what its families and the fallback families lack in the font that the system gives") {
-    PrFontSystem* system = prFontSystemCreate(PrFontSystemBackend_Default);
+    PrFontSystem* system = prFontSystemCreate(PrFontSystemBackend_Default, systemFiles());
     if (system == nullptr) {
         MESSAGE("the build has no system's fonts");
         return;
@@ -1384,7 +1423,7 @@ TEST_CASE("a text font sets what its families and the fallback families lack in 
 }
 
 TEST_CASE("a text font falls back to the font that the system gives for its own locale, whatever text came first") {
-    PrFontSystem* system = prFontSystemCreate(PrFontSystemBackend_Default);
+    PrFontSystem* system = prFontSystemCreate(PrFontSystemBackend_Default, systemFiles());
     if (system == nullptr) {
         MESSAGE("the build has no system's fonts");
         return;
@@ -1462,12 +1501,12 @@ TEST_CASE("a cluster that the list's faces lack falls back past the default fami
 
 TEST_CASE("a feature set gives a run its forms, kerning, synthesis and features, and null gives the defaults") {
     PrTextFeature features[] = {{PR_FONT_TAG('l', 'i', 'g', 'a'), 0, 0, UINT32_MAX}};
-    PrTextFeatureSetDesc desc{PrTextCaps_Small, PrTextPosition_Superscript, PrTextKerning_None, 0, features, 1};
+    PrTextFeatureSetDesc desc{PrTextCaps_Small, PrTextVariantPosition_Superscript, PrTextKerning_None, 0, features, 1};
     PrTextFeatureSet* set = prTextFeatureSetCreate(&desc);
     PrTextRun run{};
     prTextFeatureSetApply(set, &run);
     CHECK(run.caps == PrTextCaps_Small);
-    CHECK(run.position == PrTextPosition_Superscript);
+    CHECK(run.position == PrTextVariantPosition_Superscript);
     CHECK(run.kerning == PrTextKerning_None);
     CHECK(run.synthesis == 0);
     REQUIRE(run.featureCount == 1);

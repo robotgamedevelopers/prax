@@ -206,10 +206,9 @@ depends on the other. A producer that shapes runs itself places a glyph buffer a
 
 ## Shaping (`pr/text.h`)
 
-`lib/text` is a backend interface. Its backends wrap kb_text_shape (`kb`), HarfBuzz (`harfbuzz`, the reference) and
-CoreText (`coretext`), and a host may implement its own. The simple backend (`simple`) needs no library: it gives each
-character its glyph and kerns pairs by GPOS or the kern table, which is all that Latin, Greek and Cyrillic text without
-ligatures needs. It places such text as HarfBuzz does.
+`lib/text` is a backend interface. The built-in backend (`builtin`) is Prax's own, needs no library, and is the default
+of a build that has it. The others wrap HarfBuzz (`harfbuzz`, the reference), kb_text_shape (`kb`) and CoreText
+(`coretext`), and a host may implement its own.
 
 - A run carries its script and its locale (`pr/locale.h`), and each backend converts them at its boundary. HarfBuzz
   and CoreText take the locale's BCP 47 tag, and kb takes its OpenType tags.
@@ -237,10 +236,38 @@ ligatures needs. It places such text as HarfBuzz does.
 - Fallback happens before shaping, by cluster, in a text font, and a run is in one face. Each run is shaped in its font
   with its surrounding context. A default ignorable code point that a face draws as nothing produces no glyph.
 - A backend sets a variation sequence that the font lists in the sequence's glyph. HarfBuzz and CoreText read the
-  font's sequences themselves, and the simple shaper reads them from `lib/font`. kb maps each code point on its own. A
+  font's sequences themselves, and the built-in shaper reads them from `lib/font`. kb maps each code point on its own. A
   selector that the font does not list for its base is ignored, as any default ignorable code point is.
 
 Tests compare every backend with HarfBuzz. Known differences are separate tests marked to fail.
+
+### The built-in shaper
+
+The built-in shaper sets the text of every script that OpenType has shaping rules for as HarfBuzz does, in less time. It
+reads fonts through `lib/font`, as the rest of Prax does. The `harfbuzz` suite holds it to HarfBuzz's own shaping tests,
+`./dev.sh stress text` compares its glyphs with HarfBuzz's over random text, and `./dev.sh bench shape` compares the
+time of each backend.
+
+- It is driven by the font's data: every lookup type of GSUB and GPOS, GDEF, variations, and the kern table. The rules
+  that a font cannot state come from the Unicode data and the OpenType script specifications: joining, normalization,
+  the composition of Hangul, the order of marks, and the order of the letters and vowel signs of a syllable. It does not
+  read Graphite's tables.
+- Apple's tables take the place of OpenType's in a font that has them, as in Core Text: morx or mort for GSUB, kerx for
+  GPOS, with the anchors of ankr, and trak for the spacing of a size (`PrTextRun::size`). The tables decide, font by
+  font, inside the one shaper. OpenType features map to Apple's settings.
+- A font that leaves a script's shaping to the shaper gets it. Marks without anchors are placed by the bounds of their
+  glyphs, and Arabic letters without lookups take the glyphs of Unicode's presentation forms.
+- The scripts whose syllables are drawn in another order than they are written in take the rules of one of four
+  specifications: those of the Universal Shaping Engine, of the Indic scripts, of Khmer and of Myanmar. Each has a
+  grammar of syllables and a class for each character, which `tools/gen/gen_shaping.py` makes into an automaton. The
+  shaper finds the syllables, and reorders the glyphs of each between the lookups that make the forms of its letters. A
+  syllable that breaks the grammar takes a dotted circle.
+- A face holds what does not depend on the run: the glyph and traits of each character, and its lookups, read when first
+  used. A font holds plans, each the lookups that a script, a language, a direction and a set of features apply. A plan
+  knows which lookups may start at each glyph, so a run applies only the lookups that some glyph of it may start.
+- Each step runs only if a character of the run calls for it, by the traits of the run's characters together.
+- The bytes of a font are untrusted. A read past the end of a table is zero, and a run has a budget of work and of glyphs
+  in proportion to its length.
 
 ## Breaks within words (`pr/text_break.h`)
 
@@ -256,6 +283,67 @@ and SVG text break words alike.
 - `prTextFirstLetter` finds the initial letter of a block's text: its first letter, number or symbol cluster with the
   punctuation around it. Every producer that sets the letter apart, as a box or as a styled part of its text, finds
   the same extent.
+
+## Shown text (`pr/text_geometry.h`)
+
+Motion, selection, hit testing, highlighting and copying work over an interface to the geometry of shown text
+(`PrTextGeometry`), so that every source of shown text shares one set of rules, and tables of cases run without a
+window. A geometry's text is a sequence of nodes, and a position is a node, a byte offset in its text, and an affinity,
+the side that a caret takes where one offset has two places, as at a soft wrap or a change of direction. A geometry
+answers:
+
+- **Lines**: the line that holds a position, or the one before or after it, as its stops, the places where a caret can
+  stand, in order along the line. `along` is a coordinate of the geometry's space on the line's axis (x, y, or -y for a
+  line that runs upward), so a goal between lines and a point hit on a line need no other mapping. Where two parts of
+  the text meet, at a change of direction or between two nodes, the line has a stop for each, and the text between two
+  stops of one node is what lies between them. A line has its flow, its paragraph's direction, its first and last stops
+  in the order of the text, and its box.
+- **Nodes**: each node's text, the node before or after it, and what separates the two: nothing within a paragraph, so
+  that a word spans them, a line, or a paragraph. A copy puts nothing, a line feed or an empty line between them, so the
+  source decides where its blocks break.
+- **The line nearest a point**, if the geometry has points to hit.
+
+On top of it, `lib/text` gives:
+
+- **Units** (`pr/text_unit.h`): code points, grapheme clusters, words and paragraphs of a text's bytes. Words are the
+  word segments of UAX #29 that hold a letter or a number, and a run of Han or of Hiragana is one word, since the report
+  ends a word at each of those characters.
+- **Motion** (`pr/text_motion.h`), by cluster, word, line, line boundary and the whole text, in the order of the text or
+  along the line as it shows. Words and the ends of a line go by the paragraph's direction and the order of the text, so
+  the end of a line is its last offset, wherever that shows. No motion stops twice at one place, and a press past a soft
+  wrap moves past the offset. Text that is not shown as it stands moves through its own paragraphs.
+- **Selection** (`pr/text_selection.h`): an anchor and a focus, which motion moves or extends. A collapsing motion goes to
+  the end of the selection on its side, by the paragraph's direction, and between lines moves on from there. A press
+  selects the character, word, line, paragraph or all of the text under a point, and a drag keeps that unit whole as it
+  reaches the unit at the point.
+- **Hit testing**: the caret nearest a point is on the nearest line, at its nearest stop. Of two stops at one place, the
+  side of the point chooses, so a click beside a change of direction lands in the run that it is over.
+- **A range's rectangles**, the highlight of a selection: on each line, a rectangle for each run of the range that shows
+  unbroken along it, across the line's box, so bidi text has several on one line. A range that ends inside a cluster,
+  such as a ligature, covers the part of it that its bytes make.
+- **A range's text**, the text that a copy takes, with what separates its nodes between them.
+
+`pr/layout_text_geometry.h` answers the interface from a layout tree, in layout coordinates, for a tree of nodes or for
+flat text that one node or a run of styled nodes shows. Text that no layout shows as it stands, such as masked text,
+uses its bytes' paragraphs as lines (`prTextGeometryFromText`). `lib/pdf` answers it for a page.
+
+## Hyphenation (`pr/text_hyphen.h`)
+
+A hyphenator finds where a word may hyphenate by the rules of one language: Liang's patterns and the words they get
+wrong. A word breaks without changing its spelling, so a libhyphen dictionary that respells a word at a break is not
+supported.
+
+- The rules are compiled into tables in code when the library is built (`tools/gen/hyphen_rules.py`), from hyph-utf8's
+  TeX patterns and libhyphen's dictionaries. `PR_TEXT_HYPHEN_LANGUAGES` chooses the languages that are built in.
+  Nothing is loaded at run time.
+- `prTextHyphenatorFromLocale` finds the rules of a locale's language, those of its region and then its script first.
+- A shaping finds the opportunities of text whose hyphens are auto in the language of its font, and those of its soft
+  hyphens. It shapes each opportunity's hyphen, so that a line that ends there breaks and measures with it. The host
+  says when a line may not end at one (`PrTextShapingLine::noHyphen`, `hyphenZone`).
+- Layout sets a hyphen at the end of its line, as glyphs of its own, after the text it ends in that text's direction,
+  and applies CSS's limits: `hyphenate-limit-chars` to the text, and `hyphenate-limit-lines`, `-last` and `-zone` to the
+  lines of a block container.
+- `./dev.sh suite hyphen` checks the compiler and the hyphenator against libhyphen's own tests.
 
 ## Text editing (`pr/text_edit.h`)
 
@@ -281,16 +369,20 @@ A text control in a document holds its value in a buffer for its life, and its s
 bytes. Script reads and sets the selection in UTF-16 code units, and the binding converts. `beforeinput` runs ahead of an
 edit, outside the transaction, because a listener may change the control. Its `::field-content` shows the value.
 
-### Commands and units (`pr/text_edit_command.h`)
+### Commands (`pr/text_edit_command.h`)
 
-Every editor shares what a key press asks for and what it moves by, so that keys and motions mean one thing everywhere. A
-key press names a command by the platform's bindings (`prTextEditCommandFromKey`), and the editor decides how to carry it
-out: a text field in lib/ui by its own edit, and a form control by way of `beforeinput`.
+Every editor shares what a key press asks for, so that keys mean one thing everywhere. A key press names a command by
+the platform's bindings (`prTextEditCommandFromKey`), and the editor decides how to carry it out: a text field in lib/ui
+by its own edit, and a form control by way of `beforeinput`. A key names an arrow as it lies on the screen, and the flow
+of the caret's line says whether that arrow runs along the line or between lines (`prTextEditMotionFromCommand`).
 
-Words are the word segments of UAX #29 that hold a letter or a number, and a run of Han or of Hiragana is one word,
-since the report ends a word at each of those characters. Backspace removes one code point of a grapheme cluster, so
-that a writer can correct a mark or a vowel, and takes whole a cluster that means one thing only as a whole: an emoji
-sequence, a flag, a keycap, or a character with a variation selector. Forward Delete and motion take the cluster.
+- **The arrows along a line** have three behaviors in bidi text (`PrTextEditArrowMotion`), which differ only at a change
+  of direction. Logical, the default, runs through the text in order, and the arrow that points the way the paragraph
+  runs goes forward, so the caret jumps at the change. LogicalStops adds a stop there, which reaches both of the places
+  that the offset has. Visual walks the line's stops in order of their place along it.
+- **Backspace** removes one code point of a grapheme cluster, so that a writer can correct a mark or a vowel, and takes
+  whole a cluster that means one thing only as a whole: an emoji sequence, a flag, a keycap, or a character with a
+  variation selector. Forward Delete and motion take the cluster.
 
 ### Styles
 
@@ -301,39 +393,17 @@ back, and a style change is a step of its own that makes no version of the text.
 
 `prUiTextEdit` shows each run of a caller's buffer as an inline box with a text node in it. A run's value indexes a table
 of records that the caller interns in each round, because a record that no node names is freed, and a buffer's values
-outlive it. Offsets stay in the flat text, and `prTextEditGeometryFromLayoutRuns` maps them to the nodes, so that the
+outlive it. Offsets stay in the flat text, and `prLayoutTextGeometryFromRuns` maps them to the nodes, so that the
 place where two runs meet is one place for a caret. Kit's text area gives its styles as roles and tones, and the studio
 gallery's controls section has one to try.
-
-### Motion (`pr/text_edit_motion.h`)
-
-A key names an arrow as it lies on the screen, and the flow of the caret's line says whether that arrow runs along the
-line or between lines. Motion works in positions, a node and an offset, over an interface to geometry
-(`PrTextEditGeometry`), so that flat text and a tree of nodes share one set of rules, and tables of cases run without a
-window.
-
-- **The arrows along a line** have three behaviors in bidi text (`PrTextEditArrowMotion`), which differ only at a change
-  of direction. Logical, the default, runs through the text in order, and the arrow that points the way the paragraph
-  runs goes forward, so the caret jumps at the change. LogicalStops adds a stop there, which reaches both of the places
-  that the offset has. Visual walks the line's stops in order of their place along it. No motion stops twice at one
-  place, and a press past a soft wrap moves past the offset.
-- **Words and the ends of a line** go by the paragraph's direction and the order of the text, so the end of a line is
-  its last offset, wherever that shows. Words span the nodes of a paragraph.
-- **A collapsing motion** goes to the end of the selection on its side, by the paragraph's direction. Between lines, it
-  moves on from there.
-- **Between lines**, the goal is a position along the line in layout coordinates (`prLayoutLineStops`), so it holds under
-  transforms and in every writing mode.
-
-`pr/text_edit_layout.h` answers the interface from a layout tree. Text that no layout shows as it stands, such as masked
-text, uses its bytes' lines (`prTextEditGeometryFromText`).
 
 ### The windowed view (`pr/text_view.h`)
 
 A document of any size shows through a window of rows near the viewport, each a block for one logical line, so that the
-cost of a frame follows the window. The height index is a sum tree of two levels over the lines. Rows in the window are
-exact. Every other line starts as an estimate from its length, and `prTextViewRefine` improves it in slices of time from
-its text, through an estimator of advances (`pr/text_estimate.h`) that never shapes. A row's measurement outlives
-refinement until the line's text or the width changes. The scroll position is an anchor in the text with a distance into
+cost of a frame follows the window. The heights of the lines are a virtual list (`pr/layout_virtual_list.h`). Rows in
+the window are exact. Every other line keeps the height that its row last measured, or else an estimate from its length
+and the font's average advance (`pr/text_estimate.h`), and a change of the width estimates every line again. The scroll
+position is an anchor in the text with a distance into
 its line, so a correction of an estimate does not move what the reader sees.
 
 Rows stack along the block axis of their writing mode, so a vertical view is the same index and window, with a scroll
@@ -343,7 +413,7 @@ place where two runs meet is one place for a caret. Colored spans, such as the c
 highlights of the rows' text nodes under the selection's, so they cost no node and no layout, and a frame that sets the
 same spans again records nothing.
 
-To motion, each logical line is a node (`PrTextEditGeometry`), so a motion reads one line's text and the window's rows,
+To motion, each logical line is a node (`PrTextGeometry`), so a motion reads one line's text and the window's rows,
 and never the whole document. A line outside the window answers from its own bytes until a row shows it. Commands act at
 every selection, as one transaction for an edit, and selections that meet join. `prUiTextView` connects a view to
 immediate-mode frames, and `apps/scribe` is an editor over it, whose operations are commands (`lib/command`).
@@ -476,7 +546,8 @@ empty value means unknown, and stops the walk.
   with that script or region, and comes before the others. A system for a variant (polytonic Greek) is left out.
 - **Case mapping**: SpecialCasing's language conditions (`tr`, `az`, `lt`), and Greek uppercasing.
 - **Quotes**: CLDR's quotation delimiters, for `quotes: auto` when generated content lands.
-- Later: line-break strictness (`line-break` with `ja` and `zh`), and hyphenation dictionaries.
+- **Hyphenation**: the rules of the language, closest region and script first (`pr/text_hyphen.h`).
+- Later: line-break strictness (`line-break` with `ja` and `zh`).
 
 ### The generator
 

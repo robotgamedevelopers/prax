@@ -58,7 +58,7 @@ Array<uint8_t> ktxFile(uint32_t vkFormat, PrUVec2 extent, uint32_t levelCount, c
 struct CountedBytes {
     Array<uint8_t> file;
     uint32_t reads = 0;
-    PrBlobSource* source = nullptr;
+    const PrBlobSource* source = nullptr;
 
     explicit CountedBytes(Array<uint8_t> bytes) : file(static_cast<Array<uint8_t>&&>(bytes)) {
         PrBlobSourceDesc desc{.start = start, .context = this, .size = kPrBlobSizeUnknown};
@@ -277,11 +277,11 @@ TEST_CASE("a KTX source reads the bytes from its provider again for each read, a
         PrGpuDevice* device = prGpuMemoryCreate(nullptr);
         struct Uploaded {
             PrStatus status = PrStatus_InvalidData;
-            PrTexture texture{};
+            PrTextureView texture{};
         } uploaded;
-        prTextureUpload(device, source, 0, "ktx", [](void* PR_NULLABLE context, PrStatus status, PrTexture texture) {
+        prTextureUpload(device, source, 0, "ktx", [](void* PR_NULLABLE context, PrStatus status, const PrTextureView* texture) {
             static_cast<Uploaded*>(context)->status = status;
-            static_cast<Uploaded*>(context)->texture = texture;
+            static_cast<Uploaded*>(context)->texture = *texture;
         }, &uploaded);
         REQUIRE(uploaded.status == PrStatus_Ok);
         CHECK(bytes.reads == round + 2);

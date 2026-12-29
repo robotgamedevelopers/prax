@@ -21,9 +21,10 @@
 #include "pr/layout_tree.h"
 #include "pr/string_ops.h"
 #include "pr/text_buffer.h"
-#include "pr/text_harfbuzz.h"
+#include "pr/text_builtin.h"
 
 #include "tools/harness/harness.h"
+#include "tools/harness/harness_files.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -201,9 +202,10 @@ void declare(Work* w) {
 
 // Lays out and paints the frame that the tree declared.
 void finish(Work* w, bool paint) {
-    PrLayoutRoot viewport{kPrLayoutNodeNone, prLayoutVecFromPx(PrVec2{kViewportWidth, kViewportHeight})};
-    prLayoutTreeFrameRoots(w->tree, &viewport.node, 1);
-    prLayoutTreeLayout(w->tree, &viewport, 1);
+    PrLayoutVec extent = prLayoutVecFromPx(PrVec2{kViewportWidth, kViewportHeight});
+    PrLayoutViewport viewport{.root = kPrLayoutNodeNone, .extent = extent};
+    prLayoutTreeFrameRoots(w->tree, &viewport.root, 1);
+    prLayoutTreeLayout(w->tree, &viewport, nullptr, 0);
     if (paint) {
         prLayoutSceneRelease(w->scene);
         w->scene = prLayoutTreeScene(w->tree);
@@ -216,7 +218,7 @@ PrTextFont* makeFont(PrFontSet** fonts, PrTextShaper** shaper) {
     PrTextBuffer path = {};
     prTextBufferAppend(&path, PR_FONTS_DIR "/Arimo.ttf");
     const PrFont* font = nullptr;
-    BlobRef opened = BlobRef::adopt(prFileOpen(prTextBufferView(&path)));
+    BlobRef opened = BlobRef::adopt(prFileOpen(systemFiles(), prTextBufferView(&path)));
     if (opened && prFontCreate(opened, 0, nullptr, &font) == PrStatus_Ok) {
         PrFontFaceDescriptor descriptor = prFontFaceDescriptorDefault();
         prFontSetAdd(*fonts, &descriptor, font);
@@ -224,7 +226,7 @@ PrTextFont* makeFont(PrFontSet** fonts, PrTextShaper** shaper) {
     }
     prTextBufferReset(&path);
     prFontSetSetDefaultFamily(*fonts, prFontFamilyFromName("Arimo"));
-    *shaper = prTextHarfBuzzCreate();
+    *shaper = prTextBuiltinCreate();
     PrFontStyle style = prFontStyleDefault();
     style.size = 12;
     PrTextFontDesc desc{.set = *fonts, .style = style};

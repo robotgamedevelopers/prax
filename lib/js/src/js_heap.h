@@ -583,7 +583,11 @@ struct JsHashTable {
 
     void reset();
     void clear();
+
+    // Returns the slot of `key`, or kArrayMissing if the table does not hold it.
     uint32_t find(uint64_t key) const;
+
+    bool contains(uint64_t key) const { return find(key) != kArrayMissing; }
     uint32_t* findOrInsert(uint64_t key, uint32_t initial);
     void remove(uint64_t key);
 };
@@ -1177,8 +1181,7 @@ struct JsRealm {
     RawArray<uint32_t> importsFree;       // the requests that are finished, whose places new ones take
     PrJsModuleHost moduleHost;            // prJsRealmSetModuleHost
     PrRandom random;                      // the generator of Math.random (ecma262/#sec-math.random)
-    PrJsClockFn PR_NULLABLE clockFn;      // the clock that dates read, or null for the system's (PrJsRealmDesc)
-    void* PR_NULLABLE clockContext;
+    const PrClock* clock;                 // the realm's own, or the heap's (PrJsRealmDesc)
     void* PR_NULLABLE hostContext;        // PrJsRealmDesc
     PrJsRealmFreedFn PR_NULLABLE freedFn;
     RawArray<JsClassRecord> classes;      // the classes that hosts define, made or not
@@ -1249,16 +1252,21 @@ struct JsWeak : JsCell {
     bool cleanupQueued;
 };
 
-// A job of the queue that runs after the script that queued it, a microtask: a native function, or a host's.
+// A job of the queue that runs after the script that queued it, a microtask: a native function, or a host's. The heap
+// links each queued job, oldest first, to mark what it reads, and the job's queue holds it (PrJsJob).
 struct JsJob;
 typedef bool (*JsJobFn)(JsRealm* realm, const JsJob* job);
 struct JsJob {
+    JsHeap* PR_NULLABLE heap;           // null once the heap is destroyed
+    JsJob* PR_NULLABLE previous;
+    JsJob* PR_NULLABLE next;
     JsRealm* realm;
     JsJobFn PR_NULLABLE fn;
     PrJsJobFn PR_NULLABLE hostFn;
     PrJsJobFn PR_NULLABLE hostDrop;     // what a host's job that never runs calls in its place
     void* PR_NULLABLE data;
-    PrJsValue values[3];                // what the job reads, which the queue keeps alive
+    PrJsValue values[3];                // what the job reads, which the heap keeps alive
+    PrJsJobKind kind;
 };
 
 // Where a size class's allocation takes cells: its current page's free cells, and then, for a page that was new or
@@ -1471,8 +1479,13 @@ struct JsHeap {
     uint32_t wrappersOld;
     RawArray<JsCell*> kept;                 // the targets that weak references keep alive until the job ends
     bool hostClearsKept;                    // the host clears the kept objects, and the heap's jobs and calls do not
-    RawArray<JsJob> jobs;                   // the queued jobs, oldest first, from jobsHead
-    uint32_t jobsHead;                      // the jobs at the front of `jobs` that have run
+
+    // The queued jobs, oldest first, which the host's queue holds if the heap has one, and the heap otherwise.
+    JsJob* PR_NULLABLE jobsFirst;
+    JsJob* PR_NULLABLE jobsLast;
+    PrJsEnqueueJobFn PR_NULLABLE enqueueJobFn;
+    void* PR_NULLABLE enqueueJobContext;
+    bool destroying;                        // the heap is being destroyed, and drops a job that is queued at once
     JsJobFn PR_NULLABLE registryCleanup;    // the job that gives a registry's callback its held values
     JsShape* PR_NULLABLE emptyShape;
 
@@ -1481,6 +1494,7 @@ struct JsHeap {
     RawArray<JsWeak*> weakLive;          // the marked JsWeak cells of a collection
     JsHashTable liveRoots;               // the opaque roots of marked wrappers
     PrJsHeapStats stats;
+    const PrClock* clock;                // times the collections, and is the realms' unless they have their own
 
     // The execution of script that a native call entered last, or null while none runs. Stack traces walk from it, or
     // from the activation that runs innermost in its chain.
@@ -1658,6 +1672,9 @@ JsObject* PR_NULLABLE jsHostPrototype(const JsRealm* realm, const PrJsHostClass*
 
 // Queues a job, a microtask, which runs after the script that queued it.
 void jsEnqueueJob(JsHeap* heap, const JsJob& job);
+
+// Unlinks a queued job from its heap's jobs, after which the heap no longer keeps what it reads.
+void jsUnlinkJob(JsJob* job);
 
 // AddToKeptObjects (ecma262/#sec-addtokeptobjects) and ClearKeptObjects: a weak reference's target lives until the job
 // that read it ends.

@@ -33,7 +33,7 @@ void fireLinkEvent(void* data) {
     HtmlLinkEvent pending = element->state != nullptr ? element->state->linkEvent : HtmlLinkEvent_None;
     if (pending != HtmlLinkEvent_None) {
         element->state->linkEvent = HtmlLinkEvent_None;
-        domEventFire(element, pending == HtmlLinkEvent_Load ? "load" : "error");
+        domEventFire(element, pending == HtmlLinkEvent_Load ? "load" : "error", domDocumentNow(element->document));
     }
     domNodeUnhold(element);
 }
@@ -90,7 +90,9 @@ bool preloadDestination(const PrDomElement* element, DomFetchDestination* out) {
         *out = DomFetchDestination_Font;
     else if (prAsciiEqualsFold(as, "audio") || prAsciiEqualsFold(as, "video") || prAsciiEqualsFold(as, "track"))
         *out = DomFetchDestination_Media;
-    else if (prAsciiEqualsFold(as, "fetch") || prAsciiEqualsFold(as, "document"))
+    else if (prAsciiEqualsFold(as, "fetch"))
+        *out = DomFetchDestination_Empty;
+    else if (prAsciiEqualsFold(as, "document"))
         *out = DomFetchDestination_Document;
     else
         return false;

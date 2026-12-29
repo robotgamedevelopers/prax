@@ -416,6 +416,10 @@ struct LayoutIntrinsicSizes {
     // if its percentage columns ask for more than the whole table. The max-content size stays what the content needs,
     // and is what the box contributes to its container.
     bool fillsAvailable;
+
+    // True if the sizes are the size that the box's preferred aspect ratio transfers from its definite block size,
+    // which its automatic minimum already floors (css-sizing-4/#aspect-ratio-automatic).
+    bool transferred;
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -436,22 +440,28 @@ struct LayoutInlineBlock {
 };
 
 // A layout of a box that a measurement made during the running layout. The box's final layout takes it if its space is
-// the same (layoutFinal). It holds a reference to the result's fragment.
+// the same and the tree's layout inputs are as they were (layoutFinal): a styler's change since may have styled the
+// content of a container in the box for another state (LayoutTree::edits). It holds a reference to the result's
+// fragment.
 struct LayoutHandoff {
     LayoutNodeIndex node;
     LayoutStoredSpace space;
     LayoutRequests requests;
     LayoutResult result;
+    uint64_t edits;                 // LayoutTree::edits when it was made
 };
 
 // A measurement made by a layout that keeps no records (LayoutState::reuse). The layout gives it again for the same
-// request while it runs: nothing changes during a layout, so a box asked the same question again gives the same answer.
+// request while it runs and while the tree's layout inputs are as they were (LayoutTree::edits): a styler's change
+// since may have styled the box's content for another state of a container around it, which the request does not
+// decide.
 struct LayoutMemo {
     LayoutNodeIndex node;
     LayoutStoredSpace space;
     LayoutRequests requests;
     LayoutMeasureKind kind;
     LayoutMeasurement answer;
+    uint64_t edits;                 // LayoutTree::edits when it was made
 };
 
 // Intrinsic sizes found by a layout that keeps no records. The layout gives them again for the same input while it
@@ -460,6 +470,7 @@ struct LayoutIntrinsicMemo {
     LayoutNodeIndex node;
     LayoutIntrinsicInput input;
     LayoutIntrinsicSizes sizes;
+    uint64_t edits;                 // LayoutTree::edits when it was made
 };
 
 // The scratch memory a tree keeps between layouts.
@@ -515,15 +526,32 @@ struct LayoutState {
     // least over the breaks since a balancing column set last reset it, or INT32_MAX if none pushed anything.
     PrLayoutUnit fragmentShortage = PrLayoutUnit{INT32_MAX};
 
+    // The block size of the tallest fragmentainer that content which avoids breaking inside, and broke at the top of
+    // one because it did not fit, would need to fit whole, over the breaks since a balancing column set last reset it.
+    // Balancing treats such content as it does monolithic content (css-break-3/#unforced-breaks).
+    PrLayoutUnit fragmentUnbreakable = kLayoutUnitZero;
+
     // Whether anything laid out or measured since the innermost box that clears this flag read the fallback of the
     // space or input it was given (LayoutSpace::fallback). A box clears the flag before its content, and sets it again
     // afterward if it was set before, so that each box learns of its own subtree's reads.
     bool readsFallback;
 
+    // Whether anything laid out since the innermost box in a context that clears this flag laid its lines out
+    // differently for the clamp of its line-clamp container (LayoutClamp): its lines that planning saw ended at the
+    // clamp point, one of them ended with the block overflow ellipsis, or it broke balanced lines as stable. Such a
+    // result holds only for that clamp, and is not kept. A line-clamp container keeps the flag from escaping it.
+    bool readsClamp;
+
     // Results are taken from the boxes' caches if they hold, and written to them. A layout from scratch neither reads
     // nor writes the caches, and does not read what has changed.
     bool reuse;
 };
+
+// Records in `state` that content which avoids breaking inside breaks at the top of `fragmentainer`, past whose end it
+// reaches by `over` (LayoutState::fragmentUnbreakable).
+inline void layoutUnbreakableBreaks(LayoutState& state, const LayoutFragmentainer& fragmentainer, PrLayoutUnit over) {
+    state.fragmentUnbreakable = layoutUnitMax(state.fragmentUnbreakable, fragmentainer.blockSize + over);
+}
 
 } // namespace pr_impl
 

@@ -13,9 +13,12 @@
 #include "pr/layout_tree.h"
 #include "pr/layout_value.h"
 #include "pr/string.h"
+#include "pr/text_builtin.h"
 #include "pr/text_font.h"
-#include "pr/text_harfbuzz.h"
 #include "pr/text_transform.h"
+
+#include "tools/harness/harness_clock.h"
+#include "tools/harness/test_files.h"
 
 #include "tools/harness/test.h"
 
@@ -38,7 +41,7 @@ const PrFont* load(const char* name) {
 // `mathFont`.
 struct Page {
     PrFontSet* fonts = prFontSetCreate(nullptr);
-    PrTextShaper* shaper = prTextHarfBuzzCreate();
+    PrTextShaper* shaper = prTextBuiltinCreate();
     PrTextFont* defaultFont = nullptr;
     PrDomAgent* agent = nullptr;
     PrDomDocument* document = nullptr;
@@ -57,8 +60,7 @@ struct Page {
         PrTextFontDesc defaultFontDesc{.set = fonts, .style = prFontStyleDefault()};
         defaultFont = prTextFontCreate(&defaultFontDesc);
         document = prHtmlDomParserParseFromString(nullptr, html, PrHtmlDomParserSupportedType_TextHtml);
-        PrDomAgentOptions agentOptions = prDomAgentOptionsDefault();
-        agent = prDomAgentCreate(&agentOptions);
+        agent = prDomAgentCreate(manualClock(), nullptr);
         uint32_t count = 0;
         const PrCssUserAgentSheet* sheets = prHtmlUserAgentSheets(&count);
         PrCssPresentationDesc desc{

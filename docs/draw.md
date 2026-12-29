@@ -73,34 +73,34 @@ with no private fast path. A `const` list may be rendered by several backends at
 
 ## Images
 
-A drawn image is a Texture source (`prDrawSourceTexture`): a GPU texture and the rect of the texture's texels that the
-image occupies. The texture is either the realization of a texture source (`PrTextureSource`, [texture.md](texture.md))
-in the host's texture cache, or a texture that the host owns, such as the color texture of a 3D view.
+A drawn image is a Texture source (`prDrawSourceTexture`): a texture (`PrTexture`, [texture.md](texture.md)) and the
+rect of the picture that it holds, in the texels of the picture's source. The texture is either the answer of the
+host's texture cache for a texture source (`PrTextureSource`), which the cache keeps current, or a texture that the host
+wraps around a GPU texture of its own, such as the color texture of a 3D view (`prTextureCreate`), and which animates
+if the host renders into it again.
 
 - **A producer asks the cache as it records.** A layout tree, an SVG drawing, a Lottie frame and a canvas each ask the
-  cache to realize an image's source when they record a command that draws the image (`prTextureCacheRealize`). Each
-  makes the command's source from the region that the cache returns (`prDrawSourceRegion`). lib/draw never opens,
-  decodes or schedules an image, and it implements no cache.
-- **A region may hold a preview.** The cache returns a smaller version of an image if the producer shows the image no
-  larger than that version, or while the full image has not arrived. `prDrawSourceRegion` takes a rect in the texels of
-  the image's source and scales the rect to the version that the region holds. The drawing is therefore the same for
-  every version.
-- **An image that has not arrived draws nothing.** The producer leaves the command out, or draws a smaller version,
-  and the list awaits the image (`prDrawListRealize`, `prDrawListAwaited`). The cache calls the host's `arrived`
-  function when the image arrives, and the host records and draws again. A holder that keeps a list asks again for
-  what it awaits in each frame. The libraries never wait for an image. A render that must be complete, such as a
-  capture or a test, drives the cache until its images arrive (tools/harness/texture_await.h). The one consumer that
-  waits is a canvas, whose drawImage a script reads back in the same turn (`prTextureCacheWait`), until a rolling draw
-  list of its bitmap replaces the wait.
-- **A list holds the sources of its images** (`prDrawListHoldSource`). The cache keeps a region while anything holds the
-  region's source, so a list that the host keeps can be drawn again.
-- **The host keeps a texture that it owns alive and unchanged** until the frames that draw the texture are done
-  (`prDrawListHold`).
-- **A list of still pictures is settled.** A region's texels do not change while a list holds its source, so a source
-  made from a region is settled, unless the region is of a picture that plays, whose next picture brings a new list. A
-  texture that the host owns is not settled. A frozen list that draws only settled sources and settled lists, awaits
-  no ask and draws into no texture of the host's renders the same in every frame (`prDrawListIsSettled`), so a
-  renderer may keep its rendering from one frame to the next.
+  cache to realize an image's source when they record a command that draws the image (`prTextureCacheRealize`), and
+  make the command's source from the texture that the cache returns. lib/draw never opens, decodes or schedules an
+  image, and it implements no cache.
+- **A backend draws what the texture holds when it draws** (`prDrawSourceSampled`). The texture may hold a preview, a
+  smaller version of the image, while the full image has not arrived or where the producer shows the image no larger.
+  The source's rect is mapped to the texels of the version that the texture holds, so the drawing is the same for
+  every version, and a list that the host keeps draws a picture that changes, as a video's does, without being
+  recorded again.
+- **An image that has not arrived draws nothing.** Its texture holds nothing until the image arrives. A producer may
+  leave the command out instead, and the list awaits the image (`prDrawListRealize`, `prDrawListAwaited`). The cache
+  calls the host's `arrived` function when the image arrives, and the host draws again. The libraries never wait for
+  an image. A render that must be complete, such as a capture or a test, drives the cache until its images arrive
+  (tools/harness/texture_await.h). The one consumer that waits is a canvas, whose drawImage a script reads back in the
+  same turn (`prTextureCacheWait`), until a rolling draw list of its bitmap replaces the wait.
+- **A list holds the textures of its images.** The cache keeps a realization while anything holds a texture that holds
+  it, so a list that the host keeps can be drawn again.
+- **What a texture holds is its owner's.** A list samples what the texture holds when it renders, and depends on
+  nothing else of it. The owner that changes a texture asks for a frame: the cache counts an arrival, and a host draws
+  again. A texture whose picture changes without an ask, as a picture that plays or a texture that a host renders into
+  does, animates (`PrTextureFlag_Animates`), and a list that samples one, however deeply, is not settled
+  (`prDrawListIsSettled`). A renderer may keep the rendering of a settled list from one frame to the next.
 - **Atlases belong to the cache.** A renderer packs no images and copies no texture. The cache decides which images
   share a page. lib/draw samples only the rect of a region, whether the rect spans the whole texture or is a slot of a
   page.
@@ -347,6 +347,7 @@ reference path. A host never takes a reference path.
   moved by whole target pixels within the clip, copies them instead of walking the list.
 - **Kept layers.** The layer of an area of a settled list (`prDrawListIsSettled`) that a paint, a mask or a filter
   samples is kept, keyed on the list's id, the area, the layer's extent and precision, and whether it has mip levels.
+  A settled list samples no texture that animates, so what a kept layer shows never changes.
   A kept layer belongs to the frame object that drew it: its later builds read it, and no other frame object finds it.
   A frame object is prepared again only once the command buffer of its last build was submitted or cancelled, and it
   learns of a cancel through the command buffer's done functions, so a build reads only kept layers whose work ran or
@@ -368,7 +369,10 @@ reference path. A host never takes a reference path.
   in the shader instead. Straight-alpha textures are premultiplied after filtering, so the colors of their transparent
   texels bleed into their edges. A texture is sampled through the plain form of its format, and a texture of floats is
   encoded in the shader.
-- Blends that the API does not support read the destination through framebuffer fetch or a snapshot of the layer.
+- Source-over and lighter composite by the pipeline's blending, lighter as one and one, so drawing with them reads
+  nothing and an 8-bit target's format clips the sums. Plus-lighter blends as lighter into a layer of 8 bits, whose
+  clipping is plus-lighter's. Other operators and blend modes read the destination through
+  framebuffer fetch or a snapshot of the layer.
 - A projected group composites as one quad that samples its layer through the projection.
 - On a device without bindless, each kind of texture that an instance reads has a slot of its own, an image's slot
   holds its sampler, and a run of instances takes a new draw where the texture or the sampler in a slot changes.
@@ -465,9 +469,33 @@ switch on each command's kind, and keep their complexity in the libraries.
   soft mask for alpha, compressed the same way. A writer without a codec writes them as they are. With a codec, a
   PDF's objects that are not streams, such as its structure elements and annotations, are compressed in object
   streams, which a cross-reference stream finds (ISO 32000-2, 7.5.7 and 7.5.8). A writer given a task pool
-  (`PrDrawWriterOptions::tasks`) compresses several streams at once on its threads, and writes them in order.
+  (`PrDrawWriterOptions::tasks`) compresses several streams at once on its threads, and writes them in order, so the
+  file is the same with or without one. The file's syntax and structure are `lib/pdf`'s writer's ([pdf.md](pdf.md)).
 - **A PDF has an identifier**, which PDF 2.0 requires: a hash of the bytes before its trailer, so the same pages make
-  the same file. Its XMP metadata gives its title and language, and a tagged PDF claims PDF/UA-2 there.
+  the same file. Its XMP metadata gives its title and language.
+- **A tagged PDF is accessible** as PDF/UA-2 (ISO 14289-2) defines it, where the writer can make it so. Content that no
+  node names is an artifact. A destination within the document leads to the structure element as well as to the page.
+  Every glyph maps to Unicode, through its cluster's text or the font's character map when the run gives it none. A
+  heading without a level is written as `H2`, and a note as `FENote`, since PDF/UA-2 allows neither `H` nor `Note`. A
+  table's cells are placed on its grid, their spans cut where they would overlap, and short rows padded with empty
+  cells, so that it is regular. A description list has `Description` numbering. A form field's element holds the
+  content within it, since a `Form` element holds no element that content could be in, with `PrintField` attributes
+  that give its kind, its checked state and its name. What only the document's producer knows the writer does not make
+  up: it claims PDF/UA-2 in the metadata only if the document has a title and a language, every figure and formula has
+  alternate or replacement text, and every table has at most one caption, at its start or its end. A document without
+  them is tagged all the same, without the claim. An HTML document gets these from its `title`, its `lang` and its
+  images' `alt` (HTML-AAM): the writer reads an image without `alt` as content that lacks its description, not as
+  decoration.
+- **An archival PDF is PDF/A-4** (ISO 19005-4), which a writer writes when it is asked to
+  (`PrDrawWriterOptions::archival`), and claims in its metadata. Its device colors are sRGB, the space that every color
+  of the writer is in, which the document's output intent gives as an ICC profile that `lib/color` writes
+  (`prColorProfileWrite`). Its images do not ask the reader to smooth them, as PDF/A requires. Everything else that
+  PDF/A requires every PDF of the writer already is: fonts embedded with their widths, every glyph mapped to Unicode,
+  no encryption, nothing external, links as the only annotations, and an identifier. The level is plain PDF/A-4, not
+  4f or 4e, since the writer embeds no files and no 3D content. A tagged archival document claims PDF/UA-2 as well when
+  it meets it. Archiving is a choice and not the default, since a reader then scales images without smoothing: a
+  user asks for it, as `--archival` of `pr_shell`, the browser's Print for Archiving, and the viewer's Prax → PDF/A
+  do.
 
 ### Native, lowered and rasterized
 
@@ -508,10 +536,19 @@ content means: nodes in reading order, each with a role and children. A node's r
 HTML maps its elements to and the platforms' accessibility interfaces map from. A node also has a structure type, one
 of ISO 32000's standard types (14.8.4), which it takes from its role unless its producer names one that says more, as
 for ruby. A child is a node or a key, which stands for every mark of that key, in paint order. A node also holds what a
-reader needs beyond the content: a name, a description, the value, range, states and actions of a control, replacement
-text, the expansion of an abbreviation, its language, a title, and for a link its URI or the key whose marks it leads
-to. The tree knows nothing of the web. Its producer decides reading order, and the tree's order is reading order,
-whatever the paint order was.
+reader needs beyond the content: a name, a description (a table's summary), the value, range, states and actions of a
+control, replacement text, the expansion of an abbreviation, its language, a title, a cell's header cells, and for a
+link its URI or its destination. A heading's type is `Hn` with its level, any level from 1, or `H` when its nesting
+gives its level, and a producer's own name for a type that maps to a standard one stays beside it. The tree knows
+nothing of the web. Its producer decides reading order, and the tree's order is reading order, whatever the paint order
+was.
+
+A paged tree's content lies on pages. A key child and a node's bounds name their page, and bounds are in that page's
+space. A destination is the key whose marks it leads to, a page and a point on it, or both, and may keep the name that
+the document gave it. The structure of a paged tree comes first and costs no page's content: each key's text and bounds
+fill in when its page is read, which the tree asks its producer for as a reader needs it, and the tree's revision
+counts the changes, so a reader that keeps what it learnt knows when to ask again. A tree that embeds a paged tree
+places each of its pages where it shows, with an offset, a scale and a clip.
 
 The tree serves more than PDF. Accessibility and automation read the same tree, joined to the marks of a window's frame
 in place of a document's pages. A node that embeds another producer's tree, as a browser's chrome embeds its page,
@@ -531,6 +568,10 @@ its marked content, and its bounds on the page. At the end it resolves the tree.
 - A link's annotations are the bounds of its content's marks, one rectangle for each mark, and an annotation for each
   page that they fall on, each a child of the link's node.
 - A link to a key goes to the first mark of that key: its page, and the top left of its bounds.
+- A link to a page goes to its point on that page, which keeps the reader's place in a coordinate that it leaves
+  out.
+- A table's description is its summary, and a cell's header cells are its headers, by the IDs that the writer gives
+  them.
 - The outline (bookmarks) follows the headings, nested by level, each going to its first mark.
 - A key without a mark, or a destination that has none, leaves out the reference. Nothing fails.
 
@@ -587,6 +628,15 @@ This table shows how producers' features map to commands.
 | precomps, time remap | their commands in place, clipped; the importer evaluates time |
 | layer blend modes (hard mix included), effects | group blend mode, filter graph |
 | text and its animators | a `Glyphs` run a letter, under the letter's transform |
+| **PDF** | |
+| axial and radial shadings | Linear and Radial brushes, Pad, with a hard stop to transparent at an end that is not extended |
+| function-based shadings | an image brush of the function sampled at the list's resolution |
+| free-form, lattice, Coons and tensor-product mesh shadings | mesh brushes |
+| tiling patterns | an image brush of a list's tile, repeated |
+| stencil masks | an image brush in the fill's color, or a pattern's fill in a group that the mask masks |
+| soft masks | a group mask from a list, Luminance or Alpha |
+| transparency groups, the page group, a fill and stroke in one operator | groups: isolated, knockout |
+| marked content | marks |
 | **XAML** | |
 | brushes (`MappingMode`, `SpreadMethod`, `ColorInterpolationMode`) | brushes: `ObjectBounds` or `User` space, extend, `srgb-linear` interpolation |
 | `ImageBrush`, `VisualBrush`, `DrawingBrush`, `TileBrush` flips | image brushes over images and lists, Reflect tiles |

@@ -237,9 +237,10 @@ PrAudioFormat formatOf(const PrAudioOutput* output) {
 
 using namespace pr_impl;
 
-PrAudioOutput* PR_NULLABLE prAudioAAudioCreate(PrAudioFormat format) {
+PrAudioOutput* PR_NULLABLE prAudioAAudioCreate(PrAudioFormat format, const PrClock* clock) {
     AAudioOutput* output = allocZeroed<AAudioOutput>();
     output->requested = format;
+    output->clock = clock;
     output->destroyFn = destroy;
     output->formatFn = formatOf;
     output->startFn = start;

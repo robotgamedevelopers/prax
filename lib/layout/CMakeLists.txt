@@ -8,6 +8,7 @@ pr_library(layout INCLUDE include
     src/layout_block.cpp
     src/layout_box.cpp
     src/layout_cache.cpp
+    src/layout_clamp.cpp
     src/layout_effects.cpp
     src/layout_compositor.cpp
     src/layout_exclusion.cpp
@@ -42,15 +43,17 @@ pr_library(layout INCLUDE include
     src/layout_stacking.cpp
     src/layout_sticky.cpp
     src/layout_table.cpp
+    src/layout_text_geometry.cpp
     src/layout_text_position.cpp
     src/layout_tree.cpp
     src/layout_unit.cpp
     src/layout_value.cpp
+    src/layout_virtual_list.cpp
     src/layout_walk.cpp
     src/layout_wheel.cpp
-    src/layout_worker.cpp
+    src/layout_wrap.cpp
 )
-target_link_libraries(pr_layout PUBLIC prax::texture prax::draw prax::text prax::geom prax::font prax::unicode
+target_link_libraries(pr_layout PUBLIC prax::clock prax::texture prax::draw prax::text prax::geom prax::font prax::unicode
                                        prax::path prax::color
                                        prax::locale PRIVATE prax::core_cpp)
 
@@ -62,6 +65,7 @@ if (PR_DEVELOP)
         tests/test_layout_animation.cpp
         tests/test_layout_bidi.cpp
         tests/test_layout_box_model.cpp
+        tests/test_layout_clamp.cpp
         tests/test_layout_effects.cpp
         tests/test_layout_faces.cpp
         tests/test_layout_fallback.cpp
@@ -82,12 +86,16 @@ if (PR_DEVELOP)
         tests/test_layout_position.cpp
         tests/test_layout_stacking.cpp
         tests/test_layout_sticky.cpp
+        tests/test_layout_styler.cpp
         tests/test_layout_split.cpp
         tests/test_layout_table.cpp
         tests/test_layout_text.cpp
+        tests/test_layout_text_geometry.cpp
         tests/test_layout_text_position.cpp
         tests/test_layout_scroller.cpp
         tests/test_layout_tree.cpp
+        tests/test_layout_virtual_list.cpp
+        tests/test_layout_wrap.cpp
         tests/test_layout_writing_mode.cpp
     )
     target_compile_definitions(layout_tests PRIVATE PR_FONTS_DIR="${PR_TEST_FONTS_DIR}")
@@ -95,7 +103,8 @@ if (PR_DEVELOP)
                                                prax::locale prax::path
                                               )
     target_link_libraries(layout_tests PRIVATE prax::font_freetype)
-    target_link_libraries(layout_tests PRIVATE prax::text_harfbuzz)
+    target_link_libraries(layout_tests PRIVATE prax::text prax::text_builtin)
     target_link_libraries(layout_tests PRIVATE harness_textures)
     target_link_libraries(layout_tests PRIVATE prax::draw_cpu)
+    target_link_libraries(layout_tests PRIVATE test_files)
 endif()

@@ -296,9 +296,13 @@ MIXED_PERCENTAGES = {"<length-percentage>", "<angle-percentage>", "<time-percent
 # percentages, and <font-family-name>. css-fonts-4/#font-family-name-syntax restricts the latter's
 # identifiers by what the surrounding font-family grammar could read instead, and its value is the
 # string they join to. They also include <opentype-tag>, a <string> of four characters in U+20-7E
-# (css-fonts-4/#typedef-opentype-tag). Finally, <a-n-plus-b>, whose grammar is written in the
+# (css-fonts-4/#typedef-opentype-tag). Then <a-n-plus-b>, whose grammar is written in the
 # tokens' flags and units (css-syntax-3/#the-anb-type), is parsed by css-syntax-3/#anb-microsyntax.
-PROSE_PRODUCTIONS = MIXED_PERCENTAGES | {"<font-family-name>", "<opentype-tag>", "<a-n-plus-b>"}
+# Finally, <random-ua-ident> is a <custom-ident> that starts with ua-
+# (css-values-5/#typedef-random-ua-ident), so that an identifier such as a calculation's NaN is the
+# random function's first calculation instead.
+PROSE_PRODUCTIONS = MIXED_PERCENTAGES | {"<font-family-name>", "<opentype-tag>", "<a-n-plus-b>",
+                                         "<random-ua-ident>"}
 
 # A production that a spec defines in prose is a terminal, a parser in css_parse_terminal.cpp, only
 # if its prose says something a grammar cannot. Prose that is a grammar in words is written here as
@@ -309,13 +313,17 @@ PROSE_GRAMMARS = {
     # css-ui-4/#typedef-target-name: a <string>. A string that starts with "_" is still a target, as
     # the error handling reads it.
     "<target-name>": "<string>",
-    # css-ui-4/#typedef-cursor-url-set: image-set() with its <image> restricted to <url>.
-    "<url-set>": "image-set( [ [ <url> | <string> ] [ <resolution> || type( <string> ) ]? ]# )",
+    # css-ui-4/#typedef-cursor-url-set: image-set() with its <image> restricted to <url>, and its resolution, as
+    # <image-set-option>'s, not negative. -webkit-image-set() is its alias (css-images-4/#funcdef--webkit-image-set).
+    "<url-set>": "image-set( [ [ <url> | <string> ] [ <resolution [0,∞]> || type( <string> ) ]? ]# ) | "
+                 "-webkit-image-set( [ [ <url> | <string> ] [ <resolution [0,∞]> || type( <string> ) ]? ]# )",
+    # css-images-4/#funcdef--webkit-image-set: "a parse-time alias of image-set()", with identical arguments.
+    "-webkit-image-set()": "-webkit-image-set( <image-set-option># )",
     # css-speech-1/#typedef-voice-family-age, css-speech-1/#typedef-voice-family-gender
     "<age>": "child | young | old",
     "<gender>": "male | female | neutral",
     # scroll-animations-1/#typedef-timeline-range-name
-    "<timeline-range-name>": "cover | contain | entry | exit | entry-crossing | exit-crossing",
+    "<timeline-range-name>": "cover | contain | entry | exit | entry-crossing | exit-crossing | scroll",
     # css-page-3/#typedef-page-size-page-size
     "<page-size>": "a5 | a4 | a3 | b5 | b4 | jis-b5 | jis-b4 | letter | legal | ledger",
     # css-fonts-4/#typedef-font-palette-palette-identifier,
@@ -342,6 +350,21 @@ GENERIC_PRODUCTIONS = {"<boolean-expr>": ("<test>", ["<boolean-expr-group>"])}
 PROPERTY_GRAMMARS = {
     "stop-color": "<color>",
     "stop-opacity": "<'opacity'>",
+    # compat/#css-property-mappings names the legacy box model's properties, which content relies on, and gives them no
+    # grammars of their own. These are the grammars that every engine parses.
+    "-webkit-box-orient": "horizontal | vertical | inline-axis | block-axis",
+    "-webkit-box-pack": "start | end | center | justify",
+    "-webkit-box-align": "start | end | center | baseline | stretch",
+    "-webkit-box-flex": "<number [0,∞]>",
+    "-webkit-box-ordinal-group": "<integer [1,∞]>",
+}
+
+# The properties that no spec in webref defines and content relies on, by name: the spec that names their behavior, and
+# their grammar and initial value. None inherits. compat/#css-property-mappings maps the legacy box model onto flex
+# layout, and -webkit-box-direction, which reverses a legacy box's direction, is one of its properties that the
+# standard leaves out.
+ENGINE_PROPERTIES = {
+    "-webkit-box-direction": ("compat", "normal | reverse", "normal"),
 }
 
 # The engine's private keywords, which parse only in text that the engine writes: user agent sheets, presentational
@@ -358,10 +381,24 @@ PRIVATE_KEYWORDS = ["-pr-math-" + variant for variant in MATH_VARIANTS]
 # grammar with the amendment. Where a grammar takes a <number> beside a length, the <number> comes first, since a 0
 # that could be either parses as a <number> (css-values-4/#lengths).
 PROPERTY_AMENDMENTS = {
+    # css-overflow-4's editor's draft gives line-clamp and its longhands the grammars that the corpus tests
+    # (css/css-overflow/parsing), and webref's snapshot of the draft is older: max-lines takes auto beside an integer,
+    # block-ellipsis spells its default ellipsis, and continue is normal by default and has no fragments values.
+    "max-lines": ("none | <integer [1,∞]>", "<integer [1,∞]> || auto"),
+    "block-ellipsis": ("no-ellipsis | auto | <string>", "no-ellipsis | ellipsis | <string>"),
+    "continue": ("auto | discard | collapse | -webkit-legacy | overflow | paginate | fragments",
+                 "normal | discard | collapse | -webkit-legacy"),
+    # line-clamp's auto stands beside its integer, as max-lines writes them, so that `3 ellipsis auto` is invalid
+    # (css/css-overflow/parsing/line-clamp-invalid.html).
+    "line-clamp": ("none | [<integer [1,∞]> || <'block-ellipsis'>] -webkit-legacy?",
+                   "none | [ [ <integer [1,∞]> || auto ] || <'block-ellipsis'> ] -webkit-legacy?"),
     # SVG 2 makes a negative radius or stroke width an error (svg2-draft/geometry.html#R, svg2-draft/geometry.html#RX,
     # svg2-draft/painting.html#StrokeWidthProperty), which the corpus tests as invalid (svg/geometry/parsing,
     # svg/painting/parsing).
     "r": ("<length-percentage>", "<length-percentage [0,∞]>"),
+    # scroll-animations-1/#propdef-view-timeline-inset: a list of the insets that view() takes one of
+    # (ENGINE_DEFINITIONS).
+    "view-timeline-inset": ("[ [ auto | <length-percentage> ]{1,2} ]#", "<single-view-timeline-inset>#"),
     "rx": ("<length-percentage> | auto", "<length-percentage [0,∞]> | auto"),
     "ry": ("<length-percentage> | auto", "<length-percentage [0,∞]> | auto"),
     "stroke-width": ("<length-percentage> | <number>", "<number [0,∞]> | <length-percentage [0,∞]>"),
@@ -432,6 +469,21 @@ MISSING_DEFINITIONS = {
     ("css-values-5", "<boolean-expr-group>"),
     # css-anchor-position-2/#container-rule-anchored: anchored( <anchored-query> ) in @container.
     ("css-anchor-position-2", "<query-in-parens>"),
+}
+
+# Productions that no spec names, which the engine defines so that the grammars that write the same component share
+# it, with the spec that writes them. scroll-animations-1/#view-notation takes one <'view-timeline-inset'> in view(), as
+# implementations do, which is an item of the property's list.
+ENGINE_DEFINITIONS = {
+    "<single-view-timeline-inset>": ("scroll-animations-1", "[ auto | <length-percentage> ]{1,2}"),
+}
+
+# The productions that the engine defines in prose, which no spec names, each a terminal in css_parse_terminal.cpp,
+# keyed by name, with the spec whose prose it follows. <mf-substitution> is a value of a container feature that holds an
+# arbitrary substitution function, which the feature's grammar checks once it is substituted against the query
+# container (css-conditional-5/#size-container).
+ENGINE_TERMINALS = {
+    "<mf-substitution>": "css-conditional-5",
 }
 
 # The math functions (css-values-4/#math, css-values-5/#progress, css-values-5/#random). Each can
@@ -534,7 +586,7 @@ PROSE_TOKENS = {
     # css-values-4/#identifier-value, css-values-4/#custom-idents, css-values-4/#dashed-idents,
     # css-values-4/#strings
     "<ident>": ["Ident"], "<custom-ident>": ["Ident"], "<dashed-ident>": ["Ident"],
-    "<property-name>": ["Ident"],
+    "<property-name>": ["Ident"], "<random-ua-ident>": ["Ident"],
     "<string>": ["String"],
     # css-color-4/#hex-notation, css-color-4/#named-colors, css-color-4/#css-system-colors
     "<hex-color>": ["Hash"], "<named-color>": ["Ident"], "<system-color>": ["Ident"],
@@ -592,6 +644,18 @@ CUSTOM_IDENT_TERMINALS = ("<custom-ident>", "<property-name>")
 
 # Grammars that a spec amends in prose, as the value definition the amendment produces.
 GRAMMAR_AMENDMENTS = {
+    # scroll-animations-1/#view-notation: one inset (ENGINE_DEFINITIONS).
+    "view()": "view( [ <axis> || <single-view-timeline-inset> ]? )",
+    # The animation shorthand takes no <single-animation-timeline>, as implementations parse it and WPT tests
+    # (scroll-animations/css/animation-shorthand.html), and leaves animation-timeline to reset-only: a timeline name
+    # would be ambiguous with the keyframes name.
+    "<single-animation>": ("<'animation-duration'> || <easing-function> || <'animation-delay-start'> || "
+                           "<single-animation-iteration-count> || <single-animation-direction> || "
+                           "<single-animation-fill-mode> || <single-animation-play-state> || "
+                           "[ none | <keyframes-name> ]"),
+    # css-env-1/#env-function: env() names its variable by a <custom-ident>, with the indices of an indexed variable
+    # after it, and its fallback is the rest.
+    "<env-args>": "env( <custom-ident> <integer [0,∞]>* , <declaration-value>? )",
     # css-transitions-1/#single-transition-property: the <custom-ident> names a property, and "unrecognized properties
     # must be kept in the list".
     "<single-transition-property>": "all | <property-name>",
@@ -599,8 +663,8 @@ GRAMMAR_AMENDMENTS = {
     # property is allowed.
     "<animateable-feature>": "scroll-position | contents | <property-name>",
     # css-nesting-1/#nest-selector: `&` is a simple selector allowed anywhere in a compound
-    # selector, even before a type selector.
-    "<compound-selector>": "[ '&'* <type-selector>? [ <subclass-selector> | '&' ]* ]!",
+    # selector after its type selector, which comes first as in any compound (`div&`, not `&div`).
+    "<compound-selector>": "[ <type-selector>? [ <subclass-selector> | '&' ]* ]!",
     # selectors-4/#forgiving-selector: the argument of :is() and :where() is <any-value>?, so a
     # functional pseudo-class may be written with nothing between its parentheses.
     "<pseudo-class-selector>": ": <ident-token> | : <function-token> <any-value>? )",
@@ -614,11 +678,17 @@ GRAMMAR_AMENDMENTS = {
     # functions (css-values-4/#functional-numeric) as its operands. In a relative color, a
     # component keyword is a <number> that a math function may accept (css-color-5/#component-keyword).
     # Outside a relative color, its terminal matches nothing.
+    # In a calc-size() calculation, `size` is a <length> (css-values-5/#calc-size).
     "<calc-value>": "<number-token> | <dimension-token> | <percentage-token> | <calc-keyword> "
-                    "| <color-component-keyword> | ( <calc-sum> ) | <numeric-function>",
+                    "| <color-component-keyword> | <calc-size-keyword> | ( <calc-sum> ) | <numeric-function>",
+    # css-values-5/#calc-size: each <calc-sum> of calc-size() is a calculation, stored as its tree. The calculation may
+    # use the `size` keyword unless the basis is `any`.
+    "calc-size()": "calc-size( [ any , <calc-size-sum> | [ <size-keyword> | <calc-size-sum> | <calc-size()> ] , "
+                   "<calc-size-calculation> ] )",
     # css-values-4/#math: a math function may take the place of the <number> or <dimension> of a
-    # media feature's value. The feature's own grammar checks its type.
-    "<mf-value>": "<number> | <dimension> | <ident> | <ratio> | <numeric-function>",
+    # media feature's value. The feature's own grammar checks its type. In a container query, the
+    # value may hold an arbitrary substitution function (ENGINE_TERMINALS).
+    "<mf-value>": "<number> | <dimension> | <ident> | <ratio> | <numeric-function> | <mf-substitution>",
     # css-values-5/#request-url-modifiers: the <url-modifier>s that url() and src() accept are the
     # <request-url-modifier>s. Each sets a part of the request, once. The WPT url modifier tests
     # expect a repeated modifier to be invalid, and the modifiers to serialize in the order written
@@ -647,6 +717,15 @@ GRAMMAR_AMENDMENTS = {
     # css-shapes-1/#funcdef-basic-shape-path: the string of path() is path data (svg2-draft/paths.html#PathDataBNF),
     # which <path-data> parses into its commands (css_path.h).
     "path()": "path( <'fill-rule'>? , <path-data> )",
+    # css-values-5/#typedef-if-test: supports() tests `<ident> : <declaration-value>` as a declaration in parentheses
+    # (css-conditional-3/#typedef-supports-decl), which <declaration> matches and decides the support of.
+    "<if-test>": "supports( [ <declaration> | <supports-condition> ] ) | "
+                 "media( <media-feature> | <media-condition> ) | style( <style-query> )",
+    # css-images-4/#image-set-notation: a resolution "must be non-negative", which makes a negative one invalid, and an
+    # image-set() holds no image-set(), as css/css-images/image-set/image-set-parsing.html tests. The images are
+    # <image>'s other than image-set() and -webkit-image-set().
+    "<image-set-option>": "[ <url> | <image()> | <cross-fade()> | <element()> | <gradient> | <light-dark-image> | "
+                          "<filter()> | <string> ] [ <resolution [0,∞]> || type( <string> ) ]?",
     # css-shapes-1/#funcdef-basic-shape-circle takes css-images-4's <radial-size> (css-images-4/#radial-size), whose
     # single size may be a percentage, and says that "Two <length-percentage> values are invalid", so a circle takes
     # one extent or one size. css-images-3's <radial-size>, which webref reads, takes no percentage alone.
@@ -673,9 +752,13 @@ GRAMMAR_EXTENSIONS = {
     # css-color-5/#light-dark: the image form of light-dark() returns one of its images, so it is an <image> wherever
     # an image is written. filter-effects-1/#FilterCSSImageValue: "This specification introduces the <image> filter()
     # function".
-    "<image>": [("css-color-5", "<light-dark-image>"), ("filter-effects-1", "<filter()>")],
+    "<image>": [("css-color-5", "<light-dark-image>"), ("filter-effects-1", "<filter()>"),
+                ("css-images-4", "<-webkit-image-set()>")],
     # css-gcpm-3/#selectordef-nth: :nth() is a page pseudo-class, written where css-page's are.
     "<pseudo-page>": [("css-gcpm", ": nth( <a-n-plus-b> [ of <custom-ident> ]? )")],
+    # compat/#css-keyword-mappings: the legacy box model's displays, which lay out as flex layout unless their lines
+    # clamp (css-overflow-4/#webkit-line-clamp), and the prefixed flex displays, which compute to flex and inline-flex.
+    "<display-legacy>": [("compat", "-webkit-box | -webkit-inline-box | -webkit-flex | -webkit-inline-flex")],
 }
 
 # The relative color productions. css-color-5/#relative-colors: within a relative color function,
@@ -849,6 +932,9 @@ DISCRETE = {
     # css-lists-3 animates the counter properties by computed value type, which interpolates the integers of a list of
     # counter names. WPT's css-lists-no-interpolation, and every browser, switch them discretely.
     "counter-increment", "counter-reset", "counter-set",
+    # css-position-4/#overlay gives the type in prose: a discrete step that keeps auto between the endpoints, as display
+    # keeps a value other than none, which a transition takes only with allow-discrete (WPT's overlay-interpolation).
+    "overlay",
 }
 
 # The properties that animate as a repeatable list although webref gives another animation type, with the reason.
@@ -872,15 +958,23 @@ StyleGroup = collections.namedtuple("StyleGroup", "name inherited reader note pr
 STYLE_GROUPS = [
     StyleGroup(
         "Font", True, "read by layout",
-        "",
+        ("The properties that choose the element's font and how its glyphs are set: its face, size and math state, its "
+         "writing mode and direction, and its text orientation. The font-relative lengths of the other groups are "
+         "measured in the font that this group chooses, so it is computed first, and its own lengths in its parent's "
+         "font (css-values-4/#font-relative-lengths)."),
         [
             "font-family", "math-style", "math-depth", "math-shift", "font-size", "font-style", "font-weight",
-            "font-width", "font-variation-settings", "font-optical-sizing", "line-height", "dominant-baseline",
-            "writing-mode", "direction",
-            "text-orientation",
-            "white-space-collapse", "text-wrap-mode", "text-wrap-style",
-            "text-align-all", "text-align-last", "text-justify", "text-indent", "letter-spacing", "word-spacing",
-            "text-transform",
+            "font-width", "font-variation-settings", "font-optical-sizing", "dominant-baseline", "writing-mode",
+            "direction", "text-orientation",
+        ]),
+    StyleGroup(
+        "Text", True, "read by layout",
+        ("The inherited properties that lay out the element's text in lines: its line height, white space, wrapping, "
+         "alignment, indent, spacing and transform. Their font-relative lengths are measured in the element's own font, "
+         "which the font group chooses before them."),
+        [
+            "line-height", "white-space-collapse", "text-wrap-mode", "text-wrap-style", "text-align-all",
+            "text-align-last", "text-justify", "text-indent", "letter-spacing", "word-spacing", "text-transform",
         ]),
     StyleGroup(
         "Color", True, "read by painting, and by hit testing",
@@ -903,9 +997,10 @@ STYLE_GROUPS = [
             "overflow-clip-margin-top", "overflow-clip-margin-right", "overflow-clip-margin-bottom",
             "overflow-clip-margin-left", "text-overflow", "overflow-anchor", "overscroll-behavior-x",
             "overscroll-behavior-y", "scrollbar-width", "scrollbar-gutter", "contain",
-            "content-visibility", "container-type", "baseline-source", "alignment-baseline", "baseline-shift",
+            "content-visibility", "container-type", "container-name", "baseline-source", "alignment-baseline",
+            "baseline-shift",
             "unicode-bidi", "table-layout", "input-security", "shape-outside", "shape-margin", "shape-image-threshold",
-            "white-space-trim",
+            "white-space-trim", "max-lines", "continue", "-webkit-box-orient",
         ]),
     StyleGroup(
         "Flex", False, "read by layout: flex layout and box alignment",
@@ -913,6 +1008,16 @@ STYLE_GROUPS = [
         [
             "flex-direction", "flex-wrap", "flex-grow", "flex-shrink", "flex-basis", "order", "row-gap", "column-gap",
             "justify-content", "justify-items", "justify-self", "align-content", "align-items", "align-self",
+        ]),
+    StyleGroup(
+        "LegacyBox", False, "read by layout: the flex layout of a legacy box",
+        ("The properties of the legacy box model that a legacy box and its items lay out by in place of the flex "
+         "properties (compat/#css-property-mappings). Few elements declare them, so most styles take the initial group. "
+         "-webkit-box-orient is in the box group, as it decides with continue whether a legacy box clamps its lines, "
+         "which decides its display."),
+        [
+            "-webkit-box-direction", "-webkit-box-pack", "-webkit-box-align", "-webkit-box-flex",
+            "-webkit-box-ordinal-group",
         ]),
     StyleGroup(
         "Decoration", False, "read by painting",
@@ -940,8 +1045,8 @@ STYLE_GROUPS = [
         "Effect", False, "read by compositing: opacity, transforms and stacking",
         "",
         [
-            "opacity", "z-index", "will-change", "transform", "translate", "rotate", "scale", "transform-origin",
-            "transform-box", "perspective", "perspective-origin", "backface-visibility",
+            "opacity", "z-index", "overlay", "will-change", "transform", "translate", "rotate", "scale",
+            "transform-origin", "transform-box", "perspective", "perspective-origin", "backface-visibility",
         ]),
     StyleGroup(
         "Compositing", False, "read by compositing: clip paths, masks, filters, blending and view transition names",
@@ -962,7 +1067,9 @@ STYLE_GROUPS = [
             "transition-property", "transition-duration", "transition-timing-function", "transition-delay",
             "transition-behavior", "animation-name", "animation-duration", "animation-timing-function",
             "animation-delay", "animation-iteration-count", "animation-direction", "animation-fill-mode",
-            "animation-play-state", "animation-composition",
+            "animation-play-state", "animation-composition", "animation-timeline", "animation-range-start",
+            "animation-range-end", "scroll-timeline-name", "scroll-timeline-axis", "view-timeline-name",
+            "view-timeline-axis", "view-timeline-inset", "timeline-scope",
         ]),
     StyleGroup(
         "Generated", False, "read by the presentation: generated content, counters, appearance, selection",
@@ -978,6 +1085,13 @@ STYLE_GROUPS = [
         "",
         [
             "list-style-type", "list-style-position", "list-style-image", "quotes",
+        ]),
+    StyleGroup(
+        "Interpolation", True, "read by the presentation's animations: how sizes interpolate",
+        ("Whether a sizing keyword interpolates with a length (css-values-5/#interpolate-size), which a page declares on "
+         "its root for every element to inherit, so that nearly every style shares the root's group."),
+        [
+            "interpolate-size",
         ]),
     StyleGroup(
         "Svg", True, "read by SVG: fills, strokes, markers and how shapes render",
@@ -1006,17 +1120,18 @@ STYLE_GROUPS = [
             "border-collapse", "border-spacing", "caption-side", "empty-cells",
         ]),
     StyleGroup(
-        "Typography", True, "read by text and breaks: font features, word breaks, orphans and widows",
+        "Typography", True, "read by text and breaks: font features, word breaks, hyphenation, orphans and widows",
         ("The inherited properties that choose a font's features, let a word break (css-fonts-4/#font-rend-props, "
-         "css-text-4/#word-break-property, css-text-4/#overflow-wrap-property), and keep lines together at a "
-         "fragmentation break (css-break-4/#widows-orphans). Few elements declare them, so most styles share their "
-         "parent's group."),
+         "css-text-4/#word-break-property, css-text-4/#overflow-wrap-property), hyphenate it (css-text-4/#hyphenation), "
+         "and keep lines together at a fragmentation break (css-break-4/#widows-orphans). Few elements declare them, so "
+         "most styles share their parent's group."),
         [
             "font-feature-settings", "font-kerning", "font-variant-ligatures", "font-variant-caps",
             "font-variant-alternates", "font-variant-numeric", "font-variant-east-asian", "font-variant-position",
             "font-variant-emoji", "font-size-adjust", "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps",
             "font-synthesis-position", "font-palette", "font-language-override", "word-break", "overflow-wrap", "orphans",
-            "widows",
+            "widows", "hyphens", "hyphenate-character", "hyphenate-limit-chars", "hyphenate-limit-lines",
+            "hyphenate-limit-last", "hyphenate-limit-zone", "block-ellipsis",
         ]),
     StyleGroup(
         "Grid", False, "read by layout: a container's templates and an item's placement",
@@ -1054,55 +1169,49 @@ STYLE_GROUPS = [
 # until a group holds them. gen_css.py fails if a longhand is in no group, is not flow-relative, and is not here, so a
 # property that webref adds is placed on purpose.
 NOT_COMPUTED = {
-    "-webkit-box-align", "-webkit-box-flex", "-webkit-box-ordinal-group", "-webkit-box-orient", "-webkit-box-pack",
-    "-webkit-line-clamp", "-webkit-text-fill-color", "-webkit-text-stroke-color", "-webkit-text-stroke-width",
-    "-webkit-user-select", "anchor-name", "anchor-scope", "animation-delay-end", "animation-delay-start",
-    "animation-range", "animation-range-center", "animation-range-end", "animation-range-start", "animation-timeline",
+    "-webkit-text-fill-color", "-webkit-text-stroke-color", "-webkit-text-stroke-width", "-webkit-user-select",
+    "anchor-name", "anchor-scope", "animation-delay-end", "animation-delay-start", "animation-range-center",
     "animation-trigger", "background-position-x", "background-position-y", "background-repeat-x", "background-repeat-y",
-    "block-ellipsis", "block-step-align", "block-step-insert", "block-step-round", "block-step-size", "bookmark-label",
-    "bookmark-level", "bookmark-state", "border-bottom-clip", "border-boundary", "border-image-outset",
-    "border-image-repeat", "border-image-slice", "border-image-source", "border-image-width", "border-left-clip",
-    "border-limit", "border-right-clip", "border-shape", "border-top-clip", "box-snap", "caret-animation",
-    "caret-shape", "column-height", "column-rule-break", "column-rule-inset-cap-end", "column-rule-inset-cap-start",
+    "block-step-align", "block-step-insert", "block-step-round", "block-step-size", "bookmark-label", "bookmark-level",
+    "bookmark-state", "border-bottom-clip", "border-boundary", "border-image-outset", "border-image-repeat",
+    "border-image-slice", "border-image-source", "border-image-width", "border-left-clip", "border-limit",
+    "border-right-clip", "border-shape", "border-top-clip", "box-snap", "caret-animation", "caret-shape",
+    "column-height", "column-rule-break", "column-rule-inset-cap-end", "column-rule-inset-cap-start",
     "column-rule-inset-junction-end", "column-rule-inset-junction-start", "column-rule-visibility-items", "column-wrap",
-    "container-name", "continue", "copy-into", "corner", "corner-block-end", "corner-block-start", "corner-bottom",
+    "copy-into", "corner", "corner-block-end", "corner-block-start", "corner-bottom",
     "corner-bottom-left", "corner-bottom-right", "corner-end-end", "corner-end-start", "corner-inline-end",
     "corner-inline-start", "corner-left", "corner-right", "corner-start-end", "corner-start-start", "corner-top",
     "corner-top-left", "corner-top-right", "cue-after", "cue-before", "event-trigger", "event-trigger-name",
     "event-trigger-source", "fill-break", "fill-color", "fill-image", "fill-origin", "fill-position", "fill-repeat",
     "fill-size", "flex-line-count", "float-defer", "float-offset", "float-reference", "flow-from", "flow-into",
     "flow-tolerance", "footnote-display", "footnote-policy", "forced-color-adjust", "frame-sizing",
-    "hanging-punctuation", "hyphenate-character", "hyphenate-limit-chars", "hyphenate-limit-last",
-    "hyphenate-limit-lines", "hyphenate-limit-zone", "hyphens", "image-animation", "image-resolution", "initial-letter",
-    "initial-letter-align", "initial-letter-wrap", "inline-sizing", "interest-delay-end", "interest-delay-start",
-    "interpolate-size", "line-break", "line-clamp", "line-fit-edge", "line-grid", "line-height-step", "line-padding",
-    "line-snap", "link-parameters", "margin-break", "margin-trim", "marker-side", "max-lines", "min-intrinsic-sizing",
-    "nav-down", "nav-left", "nav-right", "nav-up", "object-view-box", "offset-anchor", "offset-distance", "offset-path",
-    "offset-position", "offset-rotate", "overlay", "pause-after", "pause-before",
-    "pointer-timeline-axis", "pointer-timeline-name", "position-anchor", "position-area", "position-try-fallbacks",
-    "position-try-order", "position-visibility", "print-color-adjust", "reading-flow", "reading-order",
-    "region-fragment", "resize", "rest-after", "rest-before", "row-rule-break", "row-rule-color",
+    "hanging-punctuation", "image-animation", "image-resolution", "initial-letter", "initial-letter-align",
+    "initial-letter-wrap", "inline-sizing", "interest-delay-end", "interest-delay-start",
+    "line-break", "line-fit-edge", "line-grid", "line-height-step", "line-padding", "line-snap", "link-parameters",
+    "margin-break", "margin-trim", "marker-side", "min-intrinsic-sizing", "nav-down", "nav-left", "nav-right", "nav-up",
+    "object-view-box", "offset-anchor", "offset-distance", "offset-path", "offset-position", "offset-rotate",
+    "pause-after", "pause-before", "pointer-timeline-axis", "pointer-timeline-name", "position-anchor", "position-area",
+    "position-try-fallbacks", "position-try-order", "position-visibility", "print-color-adjust", "reading-flow",
+    "reading-order", "region-fragment", "resize", "rest-after", "rest-before", "row-rule-break", "row-rule-color",
     "row-rule-inset-cap-end", "row-rule-inset-cap-start", "row-rule-inset-junction-end",
     "row-rule-inset-junction-start", "row-rule-style", "row-rule-visibility-items", "row-rule-width", "ruby-align",
     "ruby-merge", "ruby-overhang", "ruby-position", "rule-overlap", "scroll-axis-lock", "scroll-initial-target",
-    "scroll-marker-group",
-    "scroll-snap-align", "scroll-snap-stop", "scroll-snap-type", "scroll-target-group", "scroll-timeline-axis",
-    "scroll-timeline-name", "shape-inside", "shape-padding",
-    "slider-orientation", "spatial-navigation-action", "spatial-navigation-contain", "spatial-navigation-function",
-    "speak", "speak-as", "stroke-align", "stroke-alignment", "stroke-break", "stroke-color", "stroke-dash-corner",
-    "stroke-dash-justify", "stroke-dashadjust", "stroke-dashcorner", "stroke-image", "stroke-origin", "stroke-position",
-    "stroke-repeat", "stroke-size", "tab-size", "text-autospace", "text-box-edge", "text-box-trim",
-    "text-combine-upright", "text-decoration-skip", "text-decoration-skip-box", "text-decoration-skip-ink",
-    "text-decoration-skip-self", "text-decoration-skip-spaces", "text-emphasis-color", "text-emphasis-position",
-    "text-emphasis-skip", "text-emphasis-style", "text-fit", "text-group-align", "text-shadow", "text-size-adjust",
-    "text-spacing", "text-spacing-trim", "timeline-scope", "timeline-trigger", "timeline-trigger-activation-range",
-    "timeline-trigger-activation-range-end", "timeline-trigger-activation-range-start", "timeline-trigger-active-range",
-    "timeline-trigger-active-range-end", "timeline-trigger-active-range-start", "timeline-trigger-name",
-    "timeline-trigger-source", "touch-action", "transform-style", "trigger-scope", "view-timeline-axis",
-    "view-timeline-inset", "view-timeline-name", "view-transition-class", "view-transition-group",
-    "view-transition-scope", "voice-balance", "voice-duration", "voice-family", "voice-pitch",
-    "voice-range", "voice-rate", "voice-stress", "voice-volume", "window-drag", "word-space-transform", "wrap-after",
-    "wrap-before", "wrap-flow", "wrap-inside", "wrap-through", "zoom",
+    "scroll-marker-group", "scroll-snap-align", "scroll-snap-stop", "scroll-snap-type", "scroll-target-group",
+    "shape-inside", "shape-padding", "slider-orientation", "spatial-navigation-action", "spatial-navigation-contain",
+    "spatial-navigation-function", "speak", "speak-as", "stroke-align", "stroke-alignment", "stroke-break",
+    "stroke-color", "stroke-dash-corner", "stroke-dash-justify", "stroke-dashadjust", "stroke-dashcorner",
+    "stroke-image", "stroke-origin", "stroke-position", "stroke-repeat", "stroke-size", "tab-size", "text-autospace",
+    "text-box-edge", "text-box-trim", "text-combine-upright", "text-decoration-skip", "text-decoration-skip-box",
+    "text-decoration-skip-ink", "text-decoration-skip-self", "text-decoration-skip-spaces", "text-emphasis-color",
+    "text-emphasis-position", "text-emphasis-skip", "text-emphasis-style", "text-fit", "text-group-align",
+    "text-shadow", "text-size-adjust", "text-spacing", "text-spacing-trim", "timeline-trigger",
+    "timeline-trigger-activation-range", "timeline-trigger-activation-range-end",
+    "timeline-trigger-activation-range-start", "timeline-trigger-active-range", "timeline-trigger-active-range-end",
+    "timeline-trigger-active-range-start", "timeline-trigger-name", "timeline-trigger-source", "touch-action",
+    "transform-style", "trigger-scope", "view-transition-class", "view-transition-group", "view-transition-scope",
+    "voice-balance", "voice-duration", "voice-family", "voice-pitch", "voice-range", "voice-rate", "voice-stress",
+    "voice-volume", "window-drag", "word-space-transform", "wrap-after", "wrap-before", "wrap-flow", "wrap-inside",
+    "wrap-through", "zoom",
 }
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -1245,6 +1354,19 @@ OMISSIONS = {
     "<feature-tag-value>": [("[ <integer [0,∞]> | on | off ]?", "1 | on")],
     # motion-1/#typedef-ray-size: "If no <ray-size> is specified it defaults to closest-side."
     "ray()": [("<ray-size>?", "closest-side")],
+    # scroll-animations-1/#propdef-view-timeline-inset: "If the second value is omitted, it is set to
+    # the first."
+    "<single-view-timeline-inset>": [("[ auto | <length-percentage> ]{1,2}", [0])],
+    # scroll-animations-1/#propdef-animation-range-start: "If the <length-percentage> is omitted, it
+    # defaults to 0%", and the end's defaults to 100% (scroll-animations-1/#propdef-animation-range-end).
+    "animation-range-start": [("<length-percentage>?", "0%")],
+    "animation-range-end": [("<length-percentage>?", "100%")],
+    # scroll-animations-1/#scroll-notation: the <scroller> "If unspecified, defaults to nearest",
+    # and the <axis> "If unspecified, defaults to block".
+    "scroll()": [("<scroller>", "nearest"), ("<axis>", "block")],
+    # scroll-animations-1/#view-notation: the <axis> defaults to block, and the inset to auto, as
+    # the 'view-timeline-axis' and 'view-timeline-inset' properties do.
+    "view()": [("<axis>", "block"), ("<single-view-timeline-inset>", "auto")],
 }
 
 # The productions whose match a value holds in a form that their prose gives. The matcher folds
@@ -1448,10 +1570,13 @@ SHORTHAND_FORMS = [
     ("TextBox", "css-inline-3/#propdef-text-box"),
     ("WhiteSpace", "css-text-4/#propdef-white-space"),
     ("TextAlign", "css-text-3/#propdef-text-align"),
+    ("LineClamp", "css-overflow-4/#propdef-line-clamp"),
+    ("WebkitLineClamp", "css-overflow-4/#propdef--webkit-line-clamp"),
     ("GlyphOrientationVertical", "css-writing-modes-4/#glyph-orientation"),
     ("Same", "one value, which every longhand takes (css-gaps-1/#propdef-column-rule-inset-start)"),
     ("RuleInset", "css-gaps-1/#propdef-column-rule-inset"),
     ("GapRule", "css-gaps-1/#propdef-column-rule"),
+    ("AnimationRange", "scroll-animations-1/#propdef-animation-range"),
     ("All", "every longhand but direction and unicode-bidi (css-cascade-5/#propdef-all)"),
 ]
 
@@ -1463,7 +1588,7 @@ POSITIONAL_FORMS = {"Box", "Pair"}
 # of a shorthand of one of these forms wraps each such component in a CssGrammarType_Longhand node.
 MARKED_FORMS = {"Mirror", "Components", "Layers", "Background", "BoxShadow", "Mask", "ListStyle", "Flex", "Font",
                 "FontVariant", "GridTemplate", "Grid", "Place", "TextBox", "WhiteSpace", "RuleInset",
-                "GapRule"}
+                "GapRule", "AnimationRange"}
 
 
 def sides(prefix, suffix=""):
@@ -1600,6 +1725,9 @@ SHORTHANDS = {
     "position-try": ("Components", ["position-try-order", "position-try-fallbacks"]),
     # css-text-4/#propdef-text-wrap
     "text-wrap": ("Components", ["text-wrap-mode", "text-wrap-style"]),
+    # css-overflow-4/#propdef-line-clamp, css-overflow-4/#propdef--webkit-line-clamp
+    "line-clamp": ("LineClamp", ["max-lines", "block-ellipsis", "continue"]),
+    "-webkit-line-clamp": ("WebkitLineClamp", ["max-lines", "block-ellipsis", "continue"]),
     # css-ui-4/#propdef-caret
     "caret": ("Components", ["caret-color", "caret-animation", "caret-shape"]),
     "offset": ("Components", ["offset-position", "offset-path", "offset-distance", "offset-rotate",
@@ -1632,6 +1760,8 @@ SHORTHANDS = {
     "view-timeline": ("Layers",
                       ["view-timeline-name", "view-timeline-axis",
                        "view-timeline-inset"]),  # scroll-animations-1/#propdef-view-timeline
+    # scroll-animations-1/#propdef-animation-range: an omitted end defaults by the start's named range.
+    "animation-range": ("AnimationRange", ["animation-range-start", "animation-range-end"]),
 
     "background": ("Background", ["background-image", "background-position", "background-size",
                                   "background-repeat", "background-attachment", "background-origin",
@@ -1815,6 +1945,14 @@ INITIAL_VALUES = {
     # SVG 2's stop properties, whose property tables webref does not read (PROPERTY_GRAMMARS).
     "stop-color": "black",
     "stop-opacity": "1",
+    "max-lines": "auto",                 # css-overflow-4/#propdef-max-lines (PROPERTY_AMENDMENTS)
+    # The legacy box model's initial values (PROPERTY_GRAMMARS).
+    "-webkit-box-orient": "horizontal",
+    "-webkit-box-pack": "start",
+    "-webkit-box-align": "stretch",
+    "-webkit-box-flex": "0",
+    "-webkit-box-ordinal-group": "1",
+    "continue": "normal",                # css-overflow-4/#propdef-continue (PROPERTY_AMENDMENTS)
 }
 
 # css-values-4/#lengths: webref writes a zero length as the unitless 0, and it serializes in px.
@@ -2090,6 +2228,7 @@ class Entry:
         self.kind = kind          # "property" | "type" | "function"
         self.decls = []           # [(rank, spec, dict)]
         self.new_values = []      # [(spec, str)]
+        self.extensions = []      # [str]: alternatives from GRAMMAR_EXTENSIONS, which no spec's grammar writes
         self.amendment = None     # a grammar from GRAMMAR_AMENDMENTS that replaces the spec's grammar
 
     def add(self, spec, d):
@@ -2112,11 +2251,11 @@ class Entry:
         if best is None:
             return " | ".join(self.sub_values()) if self.name in KEYWORD_PRODUCTIONS else None
         value = best[2]["value"]
-        # Fold in level deltas (`newValues`) contributed by other specs.
-        for nv_spec, nv in self.new_values:
-            if {part.strip() for part in nv.split("|")} <= ANCHOR_NEW_VALUES:
-                continue
-            if nv_spec == best[1] or nv in value:
+        # Fold in level deltas (`newValues`) contributed by other specs, and the alternatives that prose adds, which
+        # no spec's grammar holds.
+        added = [nv for nv_spec, nv in self.new_values if nv_spec != best[1]] + self.extensions
+        for nv in added:
+            if {part.strip() for part in nv.split("|")} <= ANCHOR_NEW_VALUES or nv in value:
                 continue
             # css-values-5/#typedef-boolean-expr: <general-enclosed> is the expression that a UA does not know, so it
             # stays last, after the expressions that a level adds.
@@ -2293,6 +2432,16 @@ def load(webref_dir):
         else:
             values[name] = Entry(name, "type")
             values[name].add(spec, {"name": name, "type": "type", "value": text})
+    for name, (spec, text) in ENGINE_DEFINITIONS.items():
+        if name in values:
+            sys.exit("%s: defined now, and ENGINE_DEFINITIONS is stale" % name)
+        values[name] = Entry(name, "type")
+        values[name].add(spec, {"name": name, "type": "type", "value": text})
+    for name, spec in ENGINE_TERMINALS.items():
+        if name in values:
+            sys.exit("%s: defined now, and ENGINE_TERMINALS is stale" % name)
+        values[name] = Entry(name, "type")
+        values[name].add(spec, {"name": name, "type": "type"})
     for spec, name in DEFERRED_DEFINITIONS:
         entry = props.get(name) or values.get(name)
         if entry is None or not any(s == spec and "value" in d for _, s, d in entry.decls):
@@ -2304,6 +2453,11 @@ def load(webref_dir):
         values[name].amendment = text
     for name, text in GRAMMAR_AMENDMENTS.items():
         values[name].amendment = text
+    for name, (spec, text, initial) in ENGINE_PROPERTIES.items():
+        if name in props:
+            sys.exit("%s: webref defines it now, and ENGINE_PROPERTIES is stale" % name)
+        props[name] = Entry(name, "property")
+        props[name].add(spec, {"name": name, "value": text, "initial": initial, "inherited": "no"})
     for name, text in PROPERTY_GRAMMARS.items():
         if props[name].grammar() is not None:
             sys.exit("%s: webref has a grammar now, and PROPERTY_GRAMMARS is stale" % name)
@@ -2314,7 +2468,7 @@ def load(webref_dir):
         props[name].amendment = text
     for name, extensions in GRAMMAR_EXTENSIONS.items():
         for spec, text in extensions:
-            values[name].new_values.append((spec, text))
+            values[name].extensions.append(text)
     admit_component_keywords(values)
     # A spec may write an at-rule's grammar as a type: css-navigation-1 gives @location as
     # <location-rule>.
@@ -3074,6 +3228,9 @@ def emit_style_group_header(path, groups):
             "enum {\n"]
     body += enum_members(members)
     body.append("    CssStyleGroup_Count,\n};\ntypedef uint8_t CssStyleGroup;\n")
+    body.append("\n// A set of groups, a bit for each by CssStyleGroup.\ntypedef uint32_t CssStyleGroupSet;\n"
+                "static_assert(CssStyleGroup_Count <= sizeof(CssStyleGroupSet) * 8, "
+                "\"a set of groups has a bit for each\");\n")
     body.append("\n// The location of a property's computed value: its group, and its position among the group's values. "
                 "The group is\n// CssStyleGroup_Count for a property that the engine does not compute.\n"
                 "struct CssStyleSlot {\n    CssStyleGroup group;\n    uint8_t index;\n};\n"
@@ -3082,8 +3239,8 @@ def emit_style_group_header(path, groups):
                 "struct CssStyleGroupProperties {\n    const PrCssProperty* properties;\n    uint32_t count;\n};\n"
                 "extern const CssStyleGroupProperties kCssStyleGroupProperties[CssStyleGroup_Count];\n")
     mask = sum(1 << i for i, g in enumerate(groups) if g.inherited)
-    body.append("\n// The groups whose properties inherit, a bit for each group.\n"
-                "constexpr uint32_t kCssStyleGroupsInherited = 0x%xu;\n" % mask)
+    body.append("\n// The groups whose properties inherit.\n"
+                "constexpr CssStyleGroupSet kCssStyleGroupsInherited = 0x%xu;\n" % mask)
     write(path, namespaced(head, body))
 
 
@@ -3141,6 +3298,9 @@ def emit_property_header(path, props):
     body.append("\n// Whether every number that the property's grammar takes is bounded below by zero or more, as\n"
                 "// <length [0,∞]> is, so that a number that an animation combines is clamped to zero.\nextern const "
                 "uint64_t kCssPropertyNonNegative[bitsetWords(PrCssProperty_Count)];\n")
+    body.append("\n// Whether the property's grammar takes calc-size() (css-values-5/#calc-size), whose sizing keywords "
+                "and values\n// interpolate as calc-size()s do (css-values-5/#interpolate-calc-size).\nextern const "
+                "uint64_t kCssPropertyCalcSize[bitsetWords(PrCssProperty_Count)];\n")
     body.append("\n// Whether every SVG element has a presentation attribute of the property, spelled as the "
                 "property is\n// (SVG2/styling.html#PresentationAttributes).\nextern const uint64_t "
                 "kCssPropertyPresentation[bitsetWords(PrCssProperty_Count)];\n")
@@ -3389,6 +3549,26 @@ def emit_property_source(path, props, g, shorthands, values):
     body.append(bitset("extern const uint64_t "
                        "kCssPropertyNonNegative[bitsetWords(PrCssProperty_Count)]",
                        [nonnegative(name) for name in props], names=list(props)))
+
+    def reaches(tree, target, seen):
+        """Returns true if `tree` names the type `target`, through the types and properties that it names."""
+        for node in walk(tree):
+            if node.type == "type" and normalize_ref(node.value) == target:
+                return True
+            key = ("property", node.value) if node.type == "property" else \
+                ("type", normalize_ref(node.value)) if node.type == "type" else None
+            if key is not None and key in g.trees and key not in seen:
+                seen.add(key)
+                if reaches(g.trees[key], target, seen):
+                    return True
+        return False
+
+    def takes_calc_size(name):
+        tree = g.trees.get(("property", props[name].alias_of() or name))
+        return tree is not None and reaches(tree, "calc-size()", set())
+    body.append(bitset("extern const uint64_t "
+                       "kCssPropertyCalcSize[bitsetWords(PrCssProperty_Count)]",
+                       [takes_calc_size(name) for name in props], names=list(props)))
     missing = PRESENTATION - set(props)
     if missing:
         sys.exit("gen_css: presentation attributes of unknown properties: " + ", ".join(sorted(missing)))
@@ -3844,7 +4024,7 @@ class Grammars:
         # The index of every subtree written, keyed by everything that it emits (subtree_key). A definition whose
         # grammar is already written takes that subtree as its root instead of a copy.
         self.subtrees = {}
-        self.ranges = [None]     # range 0 is unbounded
+        self.ranges = [None, (0, INF)]  # range 0 is unbounded, and range 1 non-negative (CssGrammarRange_NonNegative)
         self.numbers = []        # (value, unit) of each numeric literal, in order of first use
         # The trivial modifier is index 0: once, no flags, no range.
         self.modifiers = {("1", "1", "0", 0): 0}
@@ -3874,6 +4054,8 @@ class Grammars:
             return 0
         if bounds not in self.ranges:
             self.ranges.append(bounds)
+        # A calculation holds the index in the 7 bits of CssValueAuxFlag_MathRange (css_value.h).
+        assert len(self.ranges) <= 128, "more grammar ranges than CssValueAuxFlag_MathRange holds"
         return self.ranges.index(bounds)
 
     def number_index(self, literal):
@@ -4584,26 +4766,25 @@ def mark_shorthands(trees, shorthands):
 ENGINE_PRODUCTIONS = [
     "<a-n-plus-b>", "<anchored-feature>", "<angle>", "<attr-matcher>", "<attr-modifier>", "<attribute-selector>",
     "<class-selector>", "<color>", "<combinator>", "<complex-real-selector-list>", "<complex-real-selector>",
-    "<complex-selector-unit>", "<complex-selector>", "<compound-selector>", "<container-condition>",
-    "<container-name>", "<container-query>", "<custom-ident>", "<font-src>", "<function-parameter>",
-    "<general-enclosed>", "<id-selector>", "<ident>", "<image>", "<integer>", "<keyframe-selector>",
-    "<keyframes-name>", "<layer-name>", "<legacy-pseudo-element-selector>", "<length-percentage>", "<length>",
-    "<line-style>", "<media-condition-without-or>", "<media-condition>", "<media-feature>",
-    "<media-import-condition>", "<media-in-parens>", "<media-not>", "<media-or>", "<media-query-list>",
-    "<media-query>", "<media-type>", "<mf-name>", "<mf-plain>", "<mf-range>", "<mf-value>", "<namespace-prefix>",
-    "<ns-prefix>", "<number>", "<percentage>", "<position-one>", "<pseudo-class-selector>",
-    "<pseudo-compound-selector>", "<pseudo-element-selector>", "<pt-name-and-class-selector>", "<ratio>",
-    "<relative-real-selector-list>", "<relative-real-selector>", "<relative-selector-list>", "<relative-selector>",
-    "<resolution>", "<scroll-state-feature>", "<selector-list>", "<size-feature>", "<string>",
-    "<supports-at-rule-fn>", "<supports-condition>", "<supports-decl>", "<supports-env-fn>",
-    "<supports-font-format-fn>", "<supports-font-tech-fn>", "<supports-import-condition>",
-    "<supports-named-feature-fn>", "<supports-selector-fn>", "<time>", "<transform-function>", "<transform-list>",
-    "<type-selector>", "<url>", "<wq-name>", "abs()", "acos()", "anchor()", "anchor-size()", "asin()", "atan()",
-    "atan2()", "calc()", "clamp()", "cos()", "cycle()", "exp()", "hypot()", "interpolate()", "log()", "matrix()",
-    "matrix3d()", "max()", "min()", "mod()", "perspective()", "pow()", "progress()", "random()", "rem()",
-    "rotate()", "rotate3d()", "rotateX()", "rotateY()", "rotateZ()", "round()", "scale()", "scale3d()", "scaleX()",
-    "scaleY()", "scaleZ()", "sign()", "sin()", "skew()", "skewX()", "skewY()", "sqrt()", "tan()", "translate()",
-    "translate3d()", "translateX()", "translateY()", "translateZ()",
+    "<complex-selector-unit>", "<complex-selector>", "<compound-selector>", "<container-condition>", "<container-name>",
+    "<container-query>", "<custom-ident>", "<font-src>", "<function-parameter>", "<general-enclosed>", "<id-selector>",
+    "<ident-arg>", "<ident>", "<if-condition>", "<image>", "<integer>", "<keyframe-selector>", "<keyframes-name>",
+    "<layer-name>", "<legacy-pseudo-element-selector>", "<length-percentage>", "<length>", "<line-style>",
+    "<media-condition-without-or>", "<media-condition>", "<media-feature>", "<media-import-condition>",
+    "<media-in-parens>", "<media-not>", "<media-or>", "<media-query-list>", "<media-query>", "<media-type>",
+    "<mf-name>", "<mf-plain>", "<mf-range>", "<mf-value>", "<namespace-prefix>", "<ns-prefix>", "<number>",
+    "<percentage>", "<position-one>", "<pseudo-class-selector>", "<pseudo-compound-selector>",
+    "<pseudo-element-selector>", "<pt-name-and-class-selector>", "<ratio>", "<relative-real-selector-list>",
+    "<relative-real-selector>", "<relative-selector-list>", "<relative-selector>", "<resolution>",
+    "<scroll-state-feature>", "<selector-list>", "<size-feature>", "<string>", "<supports-at-rule-fn>",
+    "<supports-condition>", "<supports-decl>", "<supports-env-fn>", "<supports-font-format-fn>",
+    "<supports-font-tech-fn>", "<supports-import-condition>", "<supports-named-feature-fn>", "<supports-selector-fn>",
+    "<time>", "<transform-function>", "<transform-list>", "<type-selector>", "<url>", "<wq-name>", "abs()", "acos()",
+    "anchor()", "anchor-size()", "asin()", "atan()", "atan2()", "calc()", "clamp()", "cos()", "cycle()", "exp()",
+    "hypot()", "interpolate()", "log()", "matrix()", "matrix3d()", "max()", "min()", "mod()", "perspective()", "pow()",
+    "progress()", "random()", "rem()", "rotate()", "rotate3d()", "rotateX()", "rotateY()", "rotateZ()", "round()",
+    "scale()", "scale3d()", "scaleX()", "scaleY()", "scaleZ()", "sign()", "sin()", "skew()", "skewX()", "skewY()",
+    "sqrt()", "tan()", "translate()", "translate3d()", "translateX()", "translateY()", "translateZ()",
 ]
 
 

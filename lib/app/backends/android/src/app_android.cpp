@@ -30,6 +30,7 @@
 #include <android/native_window.h>
 #include <android_native_app_glue.h>
 #include <pthread.h>
+#include <time.h>
 
 namespace pr_impl {
 
@@ -44,7 +45,7 @@ constexpr float kAndroidDefaultRefreshRate = 60.0f;
 // A timer of the program: its tag, when it fires next, and the interval of its repeats, or zero.
 struct AndroidTimer {
     uint64_t tag;
-    double due;
+    PrClockTime due;
     double interval;
 };
 
@@ -88,6 +89,7 @@ struct AndroidApp : PrApp {
     AndroidPointers pointers;
     bool capsLock;
     RawArray<AndroidTimer> timers;
+    PrClock eventClock;                     // the application's clock (prAppClock): the platform's clock of events
 
     // The events and answers that arrived during the running callback, in order.
     AppEventQueue held;
@@ -119,8 +121,8 @@ struct AndroidWindow : PrAppWindow {
     AndroidApp* app;
     AppWindowDelivery delivery;
     PrRawString title;
-    double lastFrame;
-    double frameAt;                         // the time that the latest output asked a frame for, or zero
+    PrClockTime lastFrame;
+    PrClockTime frameAt;                    // the time that the latest output asked a frame for, or the absent time
 
     // The text input of the latest output, as the input method was told.
     bool editing;
@@ -148,8 +150,22 @@ const AndroidWindow* windowOf(const PrAppWindow* window) {
     return static_cast<const AndroidWindow*>(window);
 }
 
-double now() {
-    return prTimeMonotonicMilliseconds() / 1e3;
+// The time now on the clock that events and frames report, the application's clock (prAppClock): CLOCK_MONOTONIC, as
+// Android times input and refreshes.
+PrClockTime now() {
+    // The clock's identity is one for the process.
+    static const PrClockId clock = prClockIdNew();
+    timespec time{};
+    if (clock_gettime(CLOCK_MONOTONIC, &time) != 0)
+        PR_FATAL("the monotonic clock is unavailable");
+    return PrClockTime{double(time.tv_sec) * 1e3 + double(time.tv_nsec) / 1e6, clock};
+}
+
+PrTimeSystem systemNow() {
+    timespec time{};
+    if (clock_gettime(CLOCK_REALTIME, &time) != 0)
+        PR_FATAL("the system time is unavailable");
+    return prTimeSystemFromUnix(int64_t(time.tv_sec), uint32_t(time.tv_nsec));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -213,10 +229,10 @@ PrAppFrame frameNow(AndroidWindow* window) {
     AndroidApp* app = window->app;
     float ratio = app->config.pixelRatio;
     PrVec2 pixels = nativeExtent(app);
-    double time = now();
+    PrClockTime time = now();
     PrAppFrame frame{};
     frame.time = time;
-    frame.delta = window->lastFrame != 0 ? time - window->lastFrame : 0;
+    frame.delta = !prClockTimeIsNone(window->lastFrame) ? time - window->lastFrame : 0;
     frame.extent = PrVec2{pixels.x / ratio, pixels.y / ratio};
     frame.display = prAppDisplayDefault();
     frame.display.pixelRatio = ratio;
@@ -539,16 +555,12 @@ int32_t onInput(android_app*, AInputEvent* input) {
 // Returns the wait of the loop, in milliseconds: until the next timer, or the frame that the output asked a time for,
 // or -1 for none.
 int waitOf(AndroidApp* app) {
-    double until = -1;
-    for (uint32_t i = 0; i < app->timers.count; ++i) {
-        if (until < 0 || app->timers.data[i].due < until)
-            until = app->timers.data[i].due;
-    }
-    if (app->window != nullptr && app->window->frameAt != 0 && (until < 0 || app->window->frameAt < until))
-        until = app->window->frameAt;
-    if (until < 0)
+    PrClockTime until = app->window != nullptr ? app->window->frameAt : prClockTimeNone();
+    for (uint32_t i = 0; i < app->timers.count; ++i)
+        until = prClockTimeEarliest(until, app->timers.data[i].due);
+    if (prClockTimeIsNone(until))
         return -1;
-    double milliseconds = (until - now()) * 1000.0;
+    double milliseconds = until - now();
     // The wait rounds up, so that what it waits for has come when it returns.
     return milliseconds <= 0 ? 0 : milliseconds > 1e9 ? 1000000000 : int(milliseconds) + 1;
 }
@@ -556,7 +568,7 @@ int waitOf(AndroidApp* app) {
 // Delivers the timers that are due. A timer that repeats is due again an interval later. The program may set or cancel
 // timers during each event, so the timers that are due are taken first, and each fires if it is still due.
 void serviceTimers(AndroidApp* app) {
-    double time = now();
+    PrClockTime time = now();
     RawArray<uint64_t> due;
     for (uint32_t i = 0; i < app->timers.count; ++i) {
         if (app->timers.data[i].due <= time)
@@ -640,8 +652,8 @@ void service(AndroidApp* app) {
     if (app->lifecycle.running)
         serviceTimers(app);
     AndroidWindow* window = app->window;
-    if (window != nullptr && window->frameAt != 0 && window->frameAt <= now()) {
-        window->frameAt = 0;
+    if (window != nullptr && !prClockTimeIsNone(window->frameAt) && window->frameAt <= now()) {
+        window->frameAt = prClockTimeNone();
         command(app, AndroidCommand_RequestFrame);
     }
 }
@@ -772,7 +784,7 @@ void timerSet(PrApp* base, uint64_t tag, double delay, double interval) {
     if (!app->lifecycle.running)
         return;
     timerCancel(base, tag);
-    double due = now() + (delay > 0 ? delay : 0);
+    PrClockTime due = now() + (delay > 0 ? delay : 0);
     app->timers.push(AndroidTimer{.tag = tag, .due = due, .interval = interval > 0 ? interval : 0});
 }
 
@@ -949,6 +961,12 @@ PrApp* PR_NULLABLE prAppAndroidCreate(const PrAppOptions*) {
     app->windowModelFn = windowModel;
     app->lifecycleFn = lifecycle;
     app->timerSetFn = timerSet;
+    app->eventClock = PrClock{
+        .destroyFn = [](PrClock*) { PR_FATAL("an application frees its own clock"); },
+        .nowFn = [](const PrClock*) { return now(); },
+        .systemNowFn = [](const PrClock*) { return systemNow(); },
+    };
+    app->clock = &app->eventClock;
     app->timerCancelFn = timerCancel;
     app->displaysFn = displays;
     app->displayInfoFn = displayInfo;

@@ -25,7 +25,11 @@
 #endif
 
 #include "text_editor/src/text_editor_diff.h"
+#include "tools/harness/harness_clock.h"
+#include "tools/harness/harness_files.h"
 #include "tools/harness/kit_fixture.h"
+#include "tools/harness/test_files.h"
+#include "tools/harness/wait.h"
 
 #include "tools/harness/test.h"
 
@@ -36,9 +40,6 @@ using namespace harness;
 namespace pr_impl {
 
 namespace {
-
-// How long a test waits for a language server, in milliseconds.
-constexpr double kPatience = 10000;
 
 // An editor in a kit of its own. The kit is 800 by 600 px, and the editor fills it below `top` px of empty space.
 struct Editor {
@@ -63,6 +64,8 @@ struct Editor {
         PrTextEditorDesc desc{
             .ui = f.ui,
             .font = font,
+            .clock = manualClock(),
+            .fs = systemFiles(),
             .launcher = launcher,
             .languages = languages,
             .commands = commands,
@@ -94,15 +97,15 @@ struct Editor {
             f.frame();
     }
 
-    // Runs frames until `done` holds, or fails once the patience runs out.
+    // Runs frames until `done` holds.
     template <typename Done>
     void waitFor(Done done) {
-        double end = prTimeMonotonicMilliseconds() + kPatience;
-        while (!done()) {
-            REQUIRE(prTimeMonotonicMilliseconds() < end);
-            prThreadSleep(2);
+        waitUntil([&] {
+            if (done())
+                return true;
             settle();
-        }
+            return done();
+        });
     }
 
     void run(const char* id) {
@@ -134,10 +137,10 @@ struct Editor {
     }
 };
 
-// Writes `text` to a file of `name` in the binary's folder (harness::testFolder), and returns its path.
+// Writes `text` to a file of `name` in the binary's folder (testFolder), and returns its path.
 String writeFile(PrStringView name, PrStringView text) {
     String path = format("{}/{}", testFolder(), name);
-    REQUIRE(prFileWrite(path, prStringBytes(text)));
+    REQUIRE(prFileWrite(systemFiles(), path, prStringBytes(text)));
     return path;
 }
 
@@ -196,8 +199,9 @@ TEST_CASE("text editor: a document of text shows, takes focus, and numbers its l
     CHECK(prStringContains(e.textUnder(prTextEditorTextNode(e.editor)), "xonetwothree"));
 }
 
-TEST_CASE("text editor: a press on the scrollbar puts the thumb's middle under the pointer, wherever the editor is") {
+TEST_CASE("text editor: a press on the scrollbar puts the thumb's middle under the pointer, over the whole document") {
     Editor e;
+    e.f.preferences.scrollbarsTakeSpace = true;
     e.top = 300;
     String text;
     for (uint32_t i = 0; i < 2000; ++i)
@@ -207,10 +211,10 @@ TEST_CASE("text editor: a press on the scrollbar puts the thumb's middle under t
     PrTextView* view = prTextEditorDocumentView(document);
     PrRect port = e.f.bounds(prTextEditorTextNode(e.editor));
     REQUIRE(port.top == doctest::Approx(300.0));
-    float x = port.right + 6;
+    float x = port.right - 6;
 
-    // A press at the bottom of the track shows the end, and a press at the top shows the start, even though the track
-    // starts far below the top of the viewport.
+    // A press at the bottom of the track shows the end, and a press at the top shows the start, though only the rows
+    // near what the port shows are laid out.
     PrVec2 bottom{x, port.bottom - 1};
     e.f.move(bottom);
     e.f.frame();
@@ -236,7 +240,7 @@ TEST_CASE("text editor: a file opens, saves with its line endings, and a missing
     e.settle();
     e.run("file.save");
     CHECK(e.status() == "saved");
-    PrBlob* saved = prFileOpen(path);
+    const PrBlob* saved = prFileOpen(systemFiles(), path);
     REQUIRE(saved != nullptr);
     CHECK(prStringFromBytes(prBlobBytes(saved)) == "za\r\nb\r\n");
     prBlobRelease(saved);
@@ -252,8 +256,8 @@ TEST_CASE("text editor: a document's workspace is the folder above it that holds
     Editor e;
     String path = writeFile("plain.txt", "a\n");
     String folder(prStringSlice(path, 0, prStringFindLastByte(path, '/')));
-    REQUIRE(prFileCreateDirectory(format("{}/workspace/.git", folder)));
-    REQUIRE(prFileCreateDirectory(format("{}/workspace/sub", folder)));
+    REQUIRE(prFileDirectoryCreate(systemFiles(), format("{}/workspace/.git", folder), PrFileDirectoryMode_Shared));
+    REQUIRE(prFileDirectoryCreate(systemFiles(), format("{}/workspace/sub", folder), PrFileDirectoryMode_Shared));
     String nested = writeFile("workspace/sub/nested.txt", "b\n");
     auto workspace = [](PrTextEditorDocument* document) {
         return String::adopt(prTextEditorDocumentWorkspace(document));
@@ -561,12 +565,12 @@ TEST_CASE("text editor: a debugging session stops at a breakpoint, steps, shows 
     String path = writeFile("debugged.c", "int main(void) {\n    int x = 1;\n    x += 1;\n    return x;\n}\n");
     PrTextEditorDocument* document = open(e, path);
     // A breakpoint on the caret's line, line 1.
-    prTextViewRun(prTextEditorDocumentView(document), PrTextEditCommand_Down, PrTextEditSelectionMove_Collapse);
+    prTextViewRun(prTextEditorDocumentView(document), PrTextEditCommand_Down, PrTextSelectionMove_Collapse);
     e.run("debug.toggleBreakpoint");
     CHECK(prTextEditorDocumentBreakpoints(document, nullptr, 0) == 1);
     CHECK(prStringContains(e.textUnder(prTextEditorTextNode(e.editor)), "\xE2\x97\x8F 2"));
     // The caret moves away, so that the stop brings it back.
-    prTextViewRun(prTextEditorDocumentView(document), PrTextEditCommand_TextEnd, PrTextEditSelectionMove_Collapse);
+    prTextViewRun(prTextEditorDocumentView(document), PrTextEditCommand_TextEnd, PrTextSelectionMove_Collapse);
     e.settle();
 
     e.run("debug.continue");

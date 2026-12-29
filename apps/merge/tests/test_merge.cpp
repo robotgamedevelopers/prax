@@ -5,6 +5,7 @@
 #include "pr/string_ops.h"
 
 #include "apps/merge/merge.h"
+#include "tools/harness/harness_files.h"
 
 #include "tools/harness/test.h"
 
@@ -16,7 +17,7 @@ namespace {
 // Writes `text` to a file of `name` in the binary's folder (harness::testFolder), and returns its path.
 String writeFile(PrStringView name, PrStringView text) {
     String path = format("{}/{}", PrStringView(testFolder()), name);
-    REQUIRE(prFileWrite(path, prStringBytes(text)));
+    REQUIRE(prFileWrite(systemFiles(), path, prStringBytes(text)));
     return path;
 }
 
@@ -34,9 +35,8 @@ TEST_CASE("merge: two paths compare, four merge, and anything else is refused") 
     CHECK(compare.old == "old.c");
     CHECK(compare.young == "new.c");
     Invocation merge;
-    REQUIRE(parsed({"--trace", "base.c", "local.c", "remote.c", "merged.c"}, &merge));
+    REQUIRE(parsed({"base.c", "local.c", "remote.c", "merged.c"}, &merge));
     CHECK(merge.task == Task_Merge);
-    CHECK(merge.trace);
     CHECK(merge.base == "base.c");
     CHECK(merge.left == "local.c");
     CHECK(merge.right == "remote.c");
@@ -52,15 +52,15 @@ TEST_CASE("merge: files merge into a result whose conflicts are labeled with the
     String left = writeFile("left.txt", "A\nb\nleft\n");
     String right = writeFile("right.txt", "a\nb\nright\n");
     MergedText merged;
-    REQUIRE(mergeFiles(base, left, right, &merged));
+    REQUIRE(mergeFiles(systemFiles(), base, left, right, &merged));
     CHECK(merged.conflicts == 1);
     CHECK(merged.text == "A\nb\n<<<<<<< left.txt\nleft\n||||||| base.txt\nc\n=======\nright\n>>>>>>> right.txt\n");
     String result = writeFile("result.txt", merged.text);
-    CHECK(fileConflicts(result) == 1);
+    CHECK(fileConflicts(systemFiles(), result) == 1);
     writeFile("result.txt", "A\nb\nleft\n");
-    CHECK(fileConflicts(result) == 0);
-    CHECK(fileConflicts("/prax/no/such/file") == -1);
-    CHECK_FALSE(mergeFiles("/prax/no/such/file", left, right, &merged));
+    CHECK(fileConflicts(systemFiles(), result) == 0);
+    CHECK(fileConflicts(systemFiles(), "/prax/no/such/file") == -1);
+    CHECK_FALSE(mergeFiles(systemFiles(), "/prax/no/such/file", left, right, &merged));
 }
 
 TEST_CASE("merge: a result ends its lines as the left side does") {
@@ -68,7 +68,7 @@ TEST_CASE("merge: a result ends its lines as the left side does") {
     String left = writeFile("crlf_left.txt", "a\r\nb\r\nC\r\n");
     String right = writeFile("crlf_right.txt", "x\r\nb\r\nc\r\n");
     MergedText merged;
-    REQUIRE(mergeFiles(base, left, right, &merged));
+    REQUIRE(mergeFiles(systemFiles(), base, left, right, &merged));
     CHECK(merged.conflicts == 0);
     CHECK(merged.text == "x\r\nb\r\nC\r\n");
 }

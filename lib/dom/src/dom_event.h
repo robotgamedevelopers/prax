@@ -154,12 +154,15 @@ struct DomMessageEventData {
     RawArray<PrDomEventTarget* PR_NONNULL> ports;
 };
 
-// The data of a PopStateEvent or a HashChangeEvent (html/#popstateevent, html/#hashchangeevent).
+// The data of a PopStateEvent, a HashChangeEvent, a PageTransitionEvent or a BeforeUnloadEvent (html/#popstateevent,
+// html/#hashchangeevent, html/#pagetransitionevent, html/#beforeunloadevent).
 struct DomHistoryEventData {
     PrRawString oldUrl;
     PrRawString newUrl;
+    PrRawString returnValue;        // the string that a BeforeUnloadEvent asks a prompt to show
     bool historyState;              // a popstate that carries the history state of the window it is fired at
     bool hasUAVisualTransition;
+    bool persisted;                 // a PageTransitionEvent for a document that a session history entry keeps
 };
 
 // The data of a SubmitEvent, a FormDataEvent, a ToggleEvent or a CommandEvent (html/#submitevent, html/#formdataevent,
@@ -182,7 +185,7 @@ struct DomEvent {
     RawArray<PrDomEventTarget* PR_NONNULL> path;  // during dispatch, from the target outward (dom/#event-path)
     DomErrorEventData* PR_NULLABLE error;         // data of an ErrorEvent, or null for any other event
     DomMessageEventData* PR_NULLABLE message;     // data of a MessageEvent, or null for any other event
-    DomHistoryEventData* PR_NULLABLE history;     // data of a PopStateEvent or HashChangeEvent, or null
+    DomHistoryEventData* PR_NULLABLE history;     // data of an event of session history, or null
     DomControlEventData* PR_NULLABLE control;     // data of a SubmitEvent, FormDataEvent, ToggleEvent or CommandEvent
     DomAnimationEventData* PR_NULLABLE animation; // data of a TransitionEvent or AnimationEvent, or null
     DomMouseEventData* PR_NULLABLE mouse;         // data of a MouseEvent, or null for one that createEvent made
@@ -201,7 +204,7 @@ struct DomEvent {
 
     int32_t detail;                              // detail attribute of a UIEvent
     uint32_t which;                              // which attribute of a UIEvent, as its init gave it
-    double timeStamp;                            // in prTimeMonotonicMilliseconds()
+    PrClockTime timeStamp;                       // as its creator gave it (PrDomEventInit)
     PrDomEventKind kind;
     PrDomEventPhase phase;
     bool bubbles;
@@ -258,7 +261,7 @@ struct DomListeners {
 void domEventStart(PrDomEvent* event, PrDomEventKind kind);
 
 // Initializes a started event with the steps of its constructor (dom/#concept-event-constructor). The event is
-// untrusted.
+// untrusted. Every event has a time (PrDomEventInit::timeStamp).
 void domEventConstruct(PrDomEvent* event, PrStringView type, const PrDomEventInit& init);
 
 // Gives a TransitionEvent or an AnimationEvent its data.
@@ -303,9 +306,9 @@ bool domEventDispatch(PrDomEventTarget* target, PrDomEvent* event, PrDomEventTar
 // holds `target` and does not hold `other`. A null `other` is in no tree.
 PrDomEventTarget* PR_NULLABLE domRetarget(PrDomEventTarget* PR_NULLABLE target, PrDomEventTarget* PR_NULLABLE other);
 
-// Fires a new trusted event of `type` at `target` (dom/#concept-event-fire). Returns true if the event was not
-// canceled.
-bool domEventFire(PrDomEventTarget* target, PrStringView type, const PrDomEventInit& init = {},
+// Fires a new trusted event of `type` at `target` (dom/#concept-event-fire), created at `time`, on the clock of the
+// target's relevant global. Returns true if the event was not canceled.
+bool domEventFire(PrDomEventTarget* target, PrStringView type, PrClockTime time, PrDomEventInit init = {},
     PrDomEventTarget* PR_NULLABLE targetOverride = nullptr);
 
 // Frees the listeners and handlers, and releases the references that their callbacks hold.

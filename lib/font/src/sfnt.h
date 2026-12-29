@@ -9,6 +9,7 @@
 #include "pr/font.h"
 #include "pr/raw_array.h"
 #include "pr/raw_string.h"
+#include "pr/string_view.h"
 
 PR_ASSUME_NONNULL_BEGIN
 
@@ -62,7 +63,7 @@ struct SfntCoords {
 float sfntVariationDelta(SfntTable store, uint16_t outer, uint16_t inner, SfntCoords coords);
 
 // Gets the outer and inner indices that a DeltaSetIndexMap gives `index`. An index past the end of the map takes its
-// last entry. Without a map (an empty table), the outer index is 0 and the inner index is `index`.
+// last entry. Without a map, or with one of no entries, the outer index is 0 and the inner index is `index`.
 void sfntDeltaSetIndex(SfntTable map, uint32_t index, uint16_t* outer, uint16_t* inner);
 
 // Writes to `out` the scalar at the coordinates of each region that the ItemVariationData `outer` of the store lists,
@@ -101,22 +102,44 @@ uint32_t sfntScriptTags(const Sfnt& sfnt, uint32_t* PR_NULLABLE out, uint32_t ca
 // Reads the weight, width and slope of the face from OS/2 and post, and the ranges that its fvar axes give them.
 void sfntDescribe(const Sfnt& sfnt, PrFontInfo* out);
 
+// Writes to `out`, which is empty, the name that the post table gives each glyph, by glyph: a name of the standard
+// Macintosh order (versions 1 and 2) or one of the table's own (version 2), or the null view for none. Writes nothing
+// for a version that names no glyphs. The table's own names are found in one pass over them, which a lookup of one
+// glyph's name would walk again.
+void sfntPostGlyphNames(const Sfnt& sfnt, uint32_t glyphCount, RawArray<PrStringView>& out);
+
 // Returns the family name that matching reads: the typographic family if the name table has one.
 PrRawString sfntFamily(const Sfnt& sfnt);
+
+// The codes that a cmap subtable maps, which a code point is converted to.
+enum {
+    SfntCmapEncoding_Direct,        // Unicode, or codes that the caller has
+    SfntCmapEncoding_Symbol,        // Microsoft's symbols: 8-bit codes, at U+F000
+    SfntCmapEncoding_MacRoman,
+    SfntCmapEncoding_MacTurkish,    // Mac Roman but for the letters of Turkish
+};
+typedef uint8_t SfntCmapEncoding;
 
 // A subtable of the cmap table, which maps code points to glyphs. Reading one changes nothing, so any number of threads
 // may read it at once.
 struct SfntCmap {
     SfntTable subtable;             // empty for none, which maps nothing
     uint16_t format;
+    SfntCmapEncoding encoding;
 };
 
-// Opens the subtable that maps Unicode code points, as FreeType chooses it: the last subtable of a 32-bit Unicode
-// encoding, or else the last of any Unicode encoding, among those of a format that maps characters. Returns false and
-// opens none if there is no such subtable, or if the subtable chosen is not of a format that sfntCmapGlyph reads.
+// Opens the subtable that maps Unicode code points: the last subtable of a 32-bit Unicode encoding, or else the last of
+// any Unicode encoding, among those of a format that maps characters, as FreeType chooses. An old font may have none,
+// and then its subtable of Microsoft's symbols or of a Macintosh script maps those code points that the encoding has.
+// Returns false and opens none if there is no such subtable, or if the subtable chosen is not of a format that
+// sfntCmapGlyph reads.
 bool sfntCmapUnicode(const Sfnt& sfnt, SfntCmap* out);
 
-// Returns the glyph that the subtable maps the code point to, or 0 for none.
+// Opens the first subtable of the platform and encoding, to look up its own codes. Returns false and opens none if
+// there is no such subtable, or if it is not of a format that sfntCmapGlyph reads.
+bool sfntCmapOpen(const Sfnt& sfnt, uint16_t platform, uint16_t encoding, SfntCmap* out);
+
+// Returns the glyph that the subtable maps the code point, or its own code, to, or 0 for none.
 uint32_t sfntCmapGlyph(const SfntCmap& cmap, uint32_t codePoint);
 
 // The Unicode Variation Sequences subtable of the cmap table (format 14), which maps a base character and a variation

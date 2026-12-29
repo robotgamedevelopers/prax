@@ -313,7 +313,7 @@ void run(PrApp* base, PrAppHandler handler) {
         x11RunDueFrames(app);
         if (!app->running)
             break;
-        double now = appLinuxSecondsNow();
+        PrClockTime now = appLinuxNow();
         x11TransferService(app, now);
         struct pollfd fds[1];
         uint32_t count = 0;
@@ -333,7 +333,7 @@ void run(PrApp* base, PrAppHandler handler) {
             count = 1;
         }
         // An event that a reply's read queued waits in xcb's queue, not on the descriptor.
-        double deadline = x11FrameDeadline(app);
+        PrClockTime deadline = x11FrameDeadline(app);
         if (app->connection != nullptr) {
             xcb_generic_event_t* queued = xcb_poll_for_queued_event(app->connection);
             if (queued != nullptr) {
@@ -342,8 +342,8 @@ void run(PrApp* base, PrAppHandler handler) {
                 continue;
             }
         }
-        if (app->transfer.active && (deadline < 0 || app->transfer.started + 1.0 < deadline))
-            deadline = app->transfer.started + 1.0;
+        if (app->transfer.active)
+            deadline = prClockTimeEarliest(deadline, app->transfer.started + 1000);
         appLinuxPoll(app, count != 0 ? fds : nullptr, count, deadline);
     }
     appLinuxRunFinish(app);

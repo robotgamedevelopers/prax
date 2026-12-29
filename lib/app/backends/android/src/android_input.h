@@ -7,6 +7,7 @@
 
 #include "pr/app.h"
 #include "pr/base.h"
+#include "pr/clock.h"
 #include "pr/vec.h"
 
 PR_ASSUME_NONNULL_BEGIN
@@ -49,9 +50,9 @@ constexpr uint32_t kAndroidMotionEvents = 2 * kAndroidMotionPointers;
 // The id that a touch's or a pen's pointer begins at, past the mouse's (kPrAppPointerMouse).
 constexpr uint32_t kAndroidTouchPointerBase = 2;
 
-// How close in time, in seconds, a press must be to the one before to continue a multi-click, and how close in place,
-// in logical pixels, for the mouse and for a finger or a pen.
-constexpr double kAndroidClickSeconds = 0.4;
+// How close in time, in milliseconds, a press must be to the one before to continue a multi-click, and how close in
+// place, in logical pixels, for the mouse and for a finger or a pen.
+constexpr double kAndroidClickMilliseconds = 400;
 constexpr float kAndroidClickDistanceMouse = 5.0f;
 constexpr float kAndroidClickDistanceTouch = 16.0f;
 
@@ -74,7 +75,7 @@ struct AndroidMotion {
     int32_t actionButton;       // AMotionEvent_getActionButton: the button that a press or a release changes
     int32_t buttons;            // AMotionEvent_getButtonState
     PrVec2 scroll;              // AMOTION_EVENT_AXIS_HSCROLL and AXIS_VSCROLL of the first pointer
-    double time;
+    PrClockTime time;
     PrAppModifierFlags modifiers;
     uint32_t count;
     AndroidMotionPointer pointers[kAndroidMotionPointers];
@@ -90,7 +91,7 @@ struct AndroidPointers {
     PrVec2 mouse;
     uint32_t mouseButtons;      // by bit of PrAppPointerEvent::button
     uint32_t penInside;         // by bit of the Android id of a pen
-    double clickTime;
+    PrClockTime clickTime;
     PrVec2 clickPoint;
     uint8_t clickButton;
     PrAppPointerType clickType;

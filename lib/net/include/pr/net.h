@@ -8,6 +8,8 @@
 
 #include "pr/base.h"
 #include "pr/byte_view.h"
+#include "pr/clock.h"
+#include "pr/net_address.h"
 #include "pr/status.h"
 #include "pr/string_view.h"
 
@@ -80,6 +82,23 @@ void prNetPostBlocking(PrNet* net, PrNetTaskFn fn, void* PR_NULLABLE context);
 // that is neither a domain name nor an address. On failure, `*out` is null.
 PrStatus prNetConnect(PrNet* net, const PrNetConnectDesc* desc, PrNetStream* PR_NULLABLE* PR_NONNULL out);
 
+// A name being resolved.
+typedef struct PrNetResolution PrNetResolution;
+
+// Called on the network's loop with the addresses that a name resolved to, in the order that the system prefers, or
+// with none and why. The addresses are valid only during the call.
+typedef void (*PrNetResolvedFn)(void* PR_NULLABLE context, PrNetError error, const PrNetAddress* PR_NULLABLE addresses,
+    uint32_t count);
+
+// Starts resolving `host`, a domain name or an address, and writes the resolution to `*out`. `fn` is called once with
+// the result, after the call returns. Returns InvalidData for a host that is neither. On failure, `*out` is null.
+PrStatus prNetResolve(PrNet* net, PrStringView host, PrNetResolvedFn fn, void* PR_NULLABLE context,
+    PrNetResolution* PR_NULLABLE* PR_NONNULL out);
+
+// Abandons the resolution if its result has not arrived, and frees it. `fn` is not called after. A resolution may be
+// destroyed during its own `fn`.
+void prNetResolutionDestroy(PrNetResolution* PR_NULLABLE resolution);
+
 // A source of the connections that peers make to a local address.
 typedef struct PrNetListener PrNetListener;
 
@@ -134,6 +153,64 @@ size_t prNetStreamQueued(const PrNetStream* stream);
 
 // Returns why the stream failed, or None if it has not.
 PrNetError prNetStreamError(const PrNetStream* stream);
+
+// Which way bytes went over a stream.
+enum {
+    PrNetDirection_Received,
+    PrNetDirection_Sent,
+};
+typedef uint8_t PrNetDirection;
+
+// Reports the bytes that a traced stream read or wrote, as `direction` says. They are valid only during the call.
+typedef void (*PrNetTraceBytesFn)(void* PR_NULLABLE context, PrNetDirection direction, PrByteView bytes);
+
+// Reports that a traced stream was destroyed. It is the last call.
+typedef void (*PrNetTraceDestroyedFn)(void* PR_NULLABLE context);
+
+// The callbacks of a traced stream.
+typedef struct PrNetTrace {
+    PrNetTraceBytesFn bytes;
+    PrNetTraceDestroyedFn PR_NULLABLE destroyed;
+    void* PR_NULLABLE context;
+} PrNetTrace;
+
+// Creates a stream that wraps `inner`, taking ownership of it. The stream reads, writes and reports events as `inner`
+// does, and also reports each write and read to `trace`, which it copies, in order, for tools that inspect a protocol.
+// Destroying the stream destroys `inner` and calls `trace->destroyed`, which frees whatever the trace holds.
+PrNetStream* prNetStreamTrace(PrNetStream* inner, const PrNetTrace* trace);
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Timers
+//
+// A timer runs a task on a network's loop once its time comes, as a connection's retry or a token's renewal waits. It
+// counts by the monotonic time of the clock that the network was created with (pr/clock.h). Use a timer on its
+// network's loop only.
+
+// A timer of a network's loop.
+typedef struct PrNetTimer PrNetTimer;
+
+// Creates a timer of `net` that calls `fn` with `context` on the loop each time it fires. It starts unset.
+PrNetTimer* prNetTimerCreate(PrNet* net, PrNetTaskFn fn, void* PR_NULLABLE context);
+
+// Destroys the timer, which then does not fire. Destroy a network's timers before the network.
+void prNetTimerDestroy(PrNetTimer* PR_NULLABLE timer);
+
+// Sets the timer to fire once, `milliseconds` from now, in place of any time that it was set to before.
+void prNetTimerSet(PrNetTimer* timer, double milliseconds);
+
+// Unsets the timer, if it is set.
+void prNetTimerCancel(PrNetTimer* timer);
+
+// Returns true if the timer is set to fire.
+bool prNetTimerIsSet(const PrNetTimer* timer);
+
+// Returns the clock that `net` was created with, whose monotonic time its timers count by.
+const PrClock* prNetClock(const PrNet* net);
+
+// Tells `net` that its clock moved by more than the time that passed, as a manual or virtual clock that its owner moves
+// does, so that its loop runs the timers that are due now rather than when it would have looked next. Any thread may
+// call it.
+void prNetClockMoved(PrNet* net);
 
 #if defined(__cplusplus)
 }

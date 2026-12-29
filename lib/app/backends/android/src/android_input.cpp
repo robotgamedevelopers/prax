@@ -243,7 +243,7 @@ uint32_t countClick(AndroidPointers& pointers, const PrAppEvent& press) {
     float dx = at.x - pointers.clickPoint.x;
     float dy = at.y - pointers.clickPoint.y;
     bool continues = pointers.clicks != 0 && press.pointer.type == pointers.clickType &&
-        press.pointer.button == pointers.clickButton && press.time - pointers.clickTime <= kAndroidClickSeconds &&
+        press.pointer.button == pointers.clickButton && press.time - pointers.clickTime <= kAndroidClickMilliseconds &&
         dx * dx + dy * dy <= slop * slop;
     pointers.clicks = continues ? pointers.clicks + 1 : 1;
     pointers.clickTime = press.time;

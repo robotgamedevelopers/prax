@@ -56,10 +56,11 @@ def lists(args):
 # limits
 
 def limits(args):
-    """Each row is a document of suites/prax-limits, drawn or printed whole. The documents are written into the build
-    from their generator, which is the run's input: a change to it is a change to what the rows measure."""
+    """Each row is a document of the limits generator (gen_limits.py), drawn or printed whole. The documents are
+    written into the build from their generator, which is the run's input: a change to it is a change to what the rows
+    measure."""
     harness = common.binary(args.bin, "limits_bench")
-    paths = gen_limits.write(os.path.join(os.path.dirname(harness), "prax-limits"))
+    paths = gen_limits.write(os.path.join(os.path.dirname(harness), "limits"))
     rows = common.run_json([harness, *paths], "limits_bench")
     return {"prax": rows}, [os.path.join(common.ROOT, "tools", "bench", "gen_limits.py")]
 
@@ -82,6 +83,18 @@ def ui(args):
     if os.path.exists(path):
         rows += common.run_json([path], "editor_bench")
     return {"prax": rows}, []
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# shape
+
+def shape_options(parser):
+    parser.add_argument("samples", nargs="*", help="samples by the start of the name; every sample by default")
+
+
+def shape(args):
+    """Each row is a shaper's measure of a sample. The built-in shaper's rows are filed as prax."""
+    return by_engine(args, "shape_bench", args.samples), []
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -202,8 +215,7 @@ DOCS = os.path.join(common.ROOT, "third_party", "docs")
 
 
 def long_doc_options(parser):
-    parser.add_argument("--job-budget", help="the harness's option, to compare configurations")
-    parser.add_argument("--restyle-threads", help="the same")
+    parser.add_argument("--restyle-threads", help="the harness's option, to compare configurations")
     parser.add_argument("documents", nargs="*", help="documents under third_party/docs by name; all by default")
 
 
@@ -216,14 +228,74 @@ def long_doc(args):
     if not documents:
         sys.exit("no documents under third_party/docs; run ./dev.sh fetch docs")
     options = []
-    for flag, value in [("--job-budget", args.job_budget), ("--restyle-threads", args.restyle_threads)]:
-        if value is not None:
-            options += [flag, value]
+    if args.restyle_threads is not None:
+        options += ["--restyle-threads", args.restyle_threads]
     rows = []
     for document in documents:
         name = os.path.splitext(os.path.basename(document))[0]
         for row in common.run_json([harness, document] + options, "doc_bench"):
             row["name"] = name + " " + row["name"]
+            rows.append(row)
+    return {"prax": rows}, documents
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# pdf-doc
+
+# The long PDFs that pdf-doc reads. vulkan.pdf is the long specification of long-doc (third_party/docs/vulkan.html),
+# printed by the working tree's release pr_shell as `./dev.sh document` prints it, and kept under the release build: it
+# is printed again only once it is missing or older than the page, so that both sides of an A/B read the same bytes, and
+# a writer that prints it differently is measured once its copy is deleted. pdf.pdf is pdf.js's copy of the PDF 1.7
+# specification, a long PDF that another writer made.
+PDF_DOCS = {
+    "vulkan": os.path.join(DOCS, "vulkan.html"),
+    "pdf": os.path.join(common.ROOT, "third_party", "pdf.js-links", "pdf.pdf"),
+}
+
+
+def pdf_doc_options(parser):
+    parser.add_argument("--scroll", default="500", metavar="PAGES",
+                        help="the pages that the scroll draws, from the first; 500 by default")
+    parser.add_argument("documents", nargs="*", help="documents by name (%s); all by default" % ", ".join(PDF_DOCS))
+
+
+def printed_pdf(page):
+    """Returns the PDF of the HTML page `page` that the release pr_shell prints, printing it if it is missing or older
+    than the page."""
+    out = os.path.join(common.RELEASE, "bench-pdfs", os.path.splitext(os.path.basename(page))[0] + ".pdf")
+    if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(page):
+        return out
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    partial = out + ".partial"
+    print("printing %s to %s" % (page, out), file=sys.stderr)
+    subprocess.run([common.binary(common.RELEASE, "pr_shell"), "--pdf", partial, "--html", page], check=True,
+                   stdout=subprocess.DEVNULL)
+    os.replace(partial, out)
+    return out
+
+
+def pdf_doc(args):
+    """Each row is a measure of a long PDF: read through lib/pdf, as a reader opens, shows, jumps through, reads and
+    searches it (tools/bench/pdf_bench.cpp), and shown in the browser's PDF viewer, whose rows are long-doc's under
+    "viewer" (tools/bench/doc_bench.cpp)."""
+    harness = common.binary(args.bin, "pdf_bench")
+    viewer = common.binary(args.bin, "doc_bench")
+    names = args.documents or list(PDF_DOCS)
+    unknown = [name for name in names if name not in PDF_DOCS]
+    if unknown:
+        sys.exit("no PDF document named %s; the documents are %s" % (", ".join(unknown), ", ".join(PDF_DOCS)))
+    documents = []
+    for name in names:
+        source = PDF_DOCS[name]
+        if not os.path.exists(source):
+            sys.exit("no %s; run ./dev.sh fetch docs pdf_corpora" % source)
+        documents.append(printed_pdf(source) if source.endswith(".html") else source)
+    rows = []
+    for document in documents:
+        rows += common.run_json([harness, document, "--scroll", args.scroll], "pdf_bench")
+        name = os.path.basename(document)
+        for row in common.run_json([viewer, document], "doc_bench"):
+            row["name"] = name + " viewer " + row["name"]
             rows.append(row)
     return {"prax": rows}, documents
 
@@ -328,6 +400,50 @@ def exr(args):
     if missing:
         print("%d files are not in the stream cache; ./dev.sh compare exr writes them" % missing, file=sys.stderr)
     return by_engine(args, "exr_check", ["--bench"] + paths), paths
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# av1
+
+# The cases of the av1 benchmark, under third_party: AVIF files of the AVIF specification's test files, from Microsoft
+# and Link-U, of each bit depth and subsampling, small and 4K, a grid, and frames with and without CDEF, loop
+# restoration and film grain; and the first frame of the 8-bit test vector of film grain.
+AV1_CASES = (
+    "av1-avif/testFiles/Microsoft/Summer_Nature_4k.avif",
+    "av1-avif/testFiles/Microsoft/bbb_4k.avif",
+    "av1-avif/testFiles/Microsoft/Mexico.avif",
+    "av1-avif/testFiles/Microsoft/Mexico_YUV444.avif",
+    "av1-avif/testFiles/Microsoft/Chimera_10bit_cropped_to_1920x1008.avif",
+    "av1-avif/testFiles/Microsoft/kids_720p.avif",
+    "av1-avif/testFiles/Microsoft/Summer_in_Tomsk_720p_5x4_grid.avif",
+    "av1-avif/testFiles/Link-U/hato.profile0.8bpc.yuv420.no-cdef.avif",
+    "av1-avif/testFiles/Link-U/hato.profile2.10bpc.yuv422.no-cdef.no-restoration.avif",
+    "av1-avif/testFiles/Link-U/hato.profile2.12bpc.yuv422.monochrome.avif",
+    "av1-avif/testFiles/Link-U/fox.profile1.10bpc.yuv444.avif",
+    "av1-avif/testFiles/Link-U/fox.profile2.12bpc.yuv420.avif",
+    "av1-avif/testFiles/Link-U/kimono.avif",
+    "aom-test-vectors/av1-1-b8-23-film_grain-50.ivf",
+)
+
+
+def av1_files(cases=()):
+    """Returns the paths of the benchmark's files, those of `cases` if any are named, and exits if one is missing."""
+    paths = [os.path.join(common.ROOT, "third_party", case) for case in AV1_CASES]
+    if not all(os.path.exists(path) for path in paths):
+        sys.exit("the av1 benchmark's files are missing; run ./dev.sh fetch av1_avif aom_test_vectors")
+    return [path for path in paths if not cases or any(word in os.path.basename(path) for word in cases)]
+
+
+def av1_options(parser):
+    parser.add_argument("cases", nargs="*", help="cases by a word of the file's name, as 4k or fox; every case by "
+                        "default")
+
+
+def av1(args):
+    """Runs av1_bench over each case. Each row is lib/av1's cost of decoding a case's frames, or lib/image's of decoding
+    an AVIF file whole to RGB, filed as prax."""
+    paths = av1_files(args.cases)
+    return by_engine(args, "av1_bench", paths), paths
 
 
 # ----------------------------------------------------------------------------------------------------------------------

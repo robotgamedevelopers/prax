@@ -21,9 +21,11 @@
 #include "pr/print.h"
 #include "pr/string_ops.h"
 #include "pr/text_buffer.h"
-#include "pr/text_harfbuzz.h"
+#include "pr/text_builtin.h"
 
 #include "tools/harness/harness.h"
+#include "tools/harness/harness_clock.h"
+#include "tools/harness/harness_files.h"
 
 using namespace harness;
 using namespace pr_impl;
@@ -65,6 +67,23 @@ void anchorRules(PrTextBuffer* out) {
         prTextBufferAppendU64(out, i, 10);
         prTextBufferAppend(out, ") { outline: 1px solid rgb(0, 0, 200) }\n");
     }
+}
+
+// The number of components in the sheet of nested rules, as in bench.js.
+constexpr uint32_t kComponents = 300;
+
+// The sheet of nested rules, as in bench.js. Only the card's rules match the page.
+void nestedRules(PrTextBuffer* out) {
+    for (uint32_t i = 0; i < kComponents; ++i) {
+        prTextBufferAppend(out, ".widget");
+        prTextBufferAppendU64(out, i, 10);
+        prTextBufferAppend(out, " { padding: 1px; &:hover { color: rgb(1, 2, 3) } &.open { margin: 1px } & > .title");
+        prTextBufferAppendU64(out, i, 10);
+        prTextBufferAppend(out, " { font-weight: 700 } .panel & { margin: 2px } &::before { content: '' }"
+            " .icon { width: 1px } }\n");
+    }
+    prTextBufferAppend(out, ".card { & p { letter-spacing: 0px } &.active span { color: rgb(200, 0, 0) }"
+        " &:hover { outline: 0px } }\n");
 }
 
 // The state that the cases work on.
@@ -290,6 +309,27 @@ constexpr Case kCases[] = {
             read(w->lastText, PrCssProperty_Color);
         },
     },
+    {
+        "style nested page build",
+        [](Work* w) {
+            build(w);
+            read(prDomElementQuery(prDomNodeAsEventTarget(prDomNodeLastChild(w->list))), PrCssProperty_Color);
+        },
+        [](Work* w) {
+            PrTextBuffer rules = {};
+            nestedRules(&rules);
+            addStyle(w, prTextBufferView(&rules));
+            prTextBufferReset(&rules);
+            read(prDomElementQuery(prDomNodeAsEventTarget(prDomNodeLastChild(w->list))), PrCssProperty_Color);
+        },
+    },
+    {
+        "style nested class on leaf",
+        [](Work* w) {
+            toggle(w->cards[kCards >> 1], "active");
+            read(w->middleSpan, PrCssProperty_Color);
+        },
+    },
 };
 
 PrCssStyleSheet* addStyle(Work* work, PrStringView text) {
@@ -323,7 +363,7 @@ int main(int argc, char** argv) {
         prTextBufferAppend(&path, "/");
         prTextBufferAppend(&path, kFonts[i][0]);
         const PrFont* font = nullptr;
-        BlobRef opened = BlobRef::adopt(prFileOpen(prTextBufferView(&path)));
+        BlobRef opened = BlobRef::adopt(prFileOpen(systemFiles(), prTextBufferView(&path)));
         if (opened && prFontCreate(opened, 0, nullptr, &font) == PrStatus_Ok) {
             PrFontFaceDescriptor descriptor = prFontFaceDescriptorDefault();
             prFontSetAdd(fonts, &descriptor, font);
@@ -334,10 +374,10 @@ int main(int argc, char** argv) {
         prTextBufferReset(&path);
     }
     prFontSetSetDefaultFamily(fonts, prFontFamilyGeneric(PrFontGeneric_Serif));
-    PrTextShaper* shaper = prTextHarfBuzzCreate();
+    PrTextShaper* shaper = prTextBuiltinCreate();
     PrTextFontDesc defaultFontDesc{.set = fonts, .style = prFontStyleDefault()};
     PrTextFont* defaultFont = prTextFontCreate(&defaultFontDesc);
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(systemClock());
     host.font = defaultFont;
     host.shaper = shaper;
     PrHtmlPage* page = prHtmlPageCreate(&host);

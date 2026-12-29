@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "pr/alloc.h"
 #include "pr/assert.h"
 #include "pr/base.h"
 #include "pr/byte_view.h"
@@ -206,20 +207,16 @@ struct Array {
         used -= removedCount;
     }
 
-    // Returns the index of the first element equal to `value`, or kArrayMissing if there is none.
+    // Returns the index of the first element equal to `value`, or kArrayMissing if there is none (Span::find).
     template <typename Value>
     uint32_t find(const Value& value) const {
-        for (uint32_t i = 0; i < used; ++i) {
-            if (elements[i] == value)
-                return i;
-        }
-        return kArrayMissing;
+        return span().find(value);
     }
 
     // Returns true if an element equals `value`.
     template <typename Value>
     bool contains(const Value& value) const {
-        return find(value) != kArrayMissing;
+        return span().contains(value);
     }
 
     // Removes every element for which `predicate` returns true, and keeps the order of the rest. Returns how many it
@@ -293,13 +290,15 @@ struct Array {
     void reserve(uint32_t minCapacity) {
         if (minCapacity <= allocated)
             return;
-        PR_ASSERT(allocated < kArrayMaxGrowth);
+        // Past this, doubling would wrap, in every build.
+        if (allocated >= kArrayMaxGrowth)
+            PR_FATAL("an array grew past its largest capacity");
         uint32_t doubled = allocated == 0 ? arrayInitialCapacity<T>() : allocated * 2;
         uint32_t grown = doubled > minCapacity ? doubled : minCapacity;
         if constexpr (isTriviallyCopyable<T>) {
             elements = static_cast<T*>(prMemoryRealloc(elements, size_t(grown) * sizeof(T)));
         } else {
-            T* moved = static_cast<T*>(prMemoryAlloc(size_t(grown) * sizeof(T)));
+            T* moved = allocArray<T>(size_t(grown));
             for (uint32_t i = 0; i < used; ++i) {
                 construct<T>(moved + i, move(elements[i]));
                 destruct(elements + i);

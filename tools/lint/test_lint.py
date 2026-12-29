@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from tools.gen import generate
 from tools.lint import lint
 from tools.style import layout
 from tools.style import rewrap
@@ -55,7 +56,7 @@ class Discovery(unittest.TestCase):
                      patch.object(lint.Report, 'print', autospec=True,
                                   side_effect=lambda report: printed.append(report) or 1), \
                      patch.object(lint, 'spec_ids', return_value={}), \
-                     patch.object(lint.generate, 'tables', return_value={}), \
+                     patch.object(generate, 'tables', return_value={}), \
                      patch.object(lint.subprocess, 'run',
                                   return_value=SimpleNamespace(stdout='')), \
                      patch('sys.argv', ['lint.py']):
@@ -81,6 +82,12 @@ class Signatures(unittest.TestCase):
         self.assertEqual(lint.definitions(text), ["eventText"])
 
 
+class Declarations(unittest.TestCase):
+    def test_a_header_of_macros_declares_nothing_however_its_lines_continue(self):
+        self.assertFalse(lint.declares_anything('#pragma once\n// Macros.\n#define A(x) \\\n    f(x)\n#define B 1\n'))
+        self.assertTrue(lint.declares_anything('#define A(x) \\\n    f(x)\nvoid g();\n'))
+
+
 class RedundantCasts(unittest.TestCase):
     ENUMS = "enum {\n    Flag_A = 1,\n    Flag_B = 2,\n};\ntypedef uint8_t Flags;\nenum {\n    Kind_X,\n};\ntypedef uint8_t Kind;\n"
 
@@ -102,6 +109,35 @@ class RedundantCasts(unittest.TestCase):
         self.assertEqual(self.rules("set(Flags(~flags | Flag_A));\n"), [])
 
 
+class EnumTernaries(unittest.TestCase):
+    ENUMS = ("enum {\n    Kind_X,\n    Kind_Y,\n};\ntypedef uint32_t Kind;\n"
+             "enum {\n    Small_X,\n    Small_Y,\n};\ntypedef uint8_t Small;\n")
+
+    def rules(self, source):
+        report = lint.Report()
+        text = self.ENUMS + source
+        lint.check_enum_ternaries(report, os.path.join(lint.ROOT, "lib/core/src/a.cpp"), text,
+                                  lint.enum_constants([text]), lint.wide_enum_typedefs([text]))
+        return [rule for _, _, rule, _ in report.problems]
+
+    def test_a_braced_initializer_casts_a_ternary_of_enum_constants(self):
+        self.assertEqual(self.rules("S s{.k = c ? Kind_X : Kind_Y};\n"), ["enum-ternary"])
+        self.assertEqual(self.rules("S s{\n    .a = 1,\n    .k = c ? Kind_X : Kind_Y,\n};\n"), ["enum-ternary"])
+        self.assertEqual(self.rules("S s{.k = Kind(c ? Kind_X : Kind_Y)};\n"), [])
+        self.assertEqual(self.rules("S s{.k = c ? Kind(Kind_X) : Kind_Y};\n"), [])
+
+    def test_a_ternary_outside_a_braced_initializer_converts(self):
+        self.assertEqual(self.rules("Kind k = c ? Kind_X : Kind_Y;\n"), [])
+        self.assertEqual(self.rules("void f() {\n    k = c ? Kind_X : Kind_Y;\n}\n"), [])
+        self.assertEqual(self.rules("S s{.k = pick(c ? Kind_X : Kind_Y)};\n"), [])
+        self.assertEqual(self.rules("case 1: {\n    k = c ? Kind_X : Kind_Y;\n}\n"), [])
+        self.assertEqual(self.rules("auto f = [&] {\n    k = c ? Kind_X : Kind_Y;\n};\n"), [])
+        self.assertEqual(self.rules("S s{.n = c ? kOne : kTwo};\n"), [])
+
+    def test_an_enum_narrower_than_an_int_converts(self):
+        self.assertEqual(self.rules("S s{.k = c ? Small_X : Small_Y};\n"), [])
+
+
 class CompilerAttributes(unittest.TestCase):
     def rules(self, source, path="lib/core/src/a.cpp"):
         report = lint.Report()
@@ -116,8 +152,15 @@ class CompilerAttributes(unittest.TestCase):
         self.assertEqual(self.rules("PR_NOINLINE void f();\n[[nodiscard]] int g();\n"), [])
         self.assertEqual(self.rules("// [[gnu::noinline]] in a comment\n"), [])
 
+    def test_a_nullability_qualifier_is_spelled_through_a_macro(self):
+        self.assertEqual(self.rules("const T* _Nullable f();\n"), ["compiler-attribute"])
+        self.assertEqual(self.rules("void f(T* _Nonnull t);\n"), ["compiler-attribute"])
+        self.assertEqual(self.rules("T* _Null_unspecified t;\n"), ["compiler-attribute"])
+        self.assertEqual(self.rules("const T* PR_NULLABLE f();\nT* PR_NONNULL t;\n"), [])
+
     def test_core_spells_the_macros(self):
         self.assertEqual(self.rules("#define PR_COLD __attribute__((cold))\n", lint.ATTRIBUTE_HEADER), [])
+        self.assertEqual(self.rules("#define PR_NULLABLE _Nullable\n", lint.ATTRIBUTE_HEADER), [])
 
 
 class ManagedLayer(unittest.TestCase):
@@ -126,7 +169,6 @@ class ManagedLayer(unittest.TestCase):
         full = os.path.join(lint.ROOT, path)
         lint.check_destructors(report, full, source)
         lint.check_managed_includes(report, full, source)
-        lint.check_cpp_layer_includes(report, full, source)
         return [rule for _, _, rule, _ in report.problems]
 
     def test_an_implementation_declares_no_destructor(self):
@@ -141,16 +183,6 @@ class ManagedLayer(unittest.TestCase):
         self.assertEqual(self.rules("lib/ui/cpp/src/a.cpp", "Owner::~Owner() {}\n"), [])
         self.assertEqual(self.rules("lib/ui/cpp/include/pr/a.h", "struct A {\n    ~A();\n};\n"), [])
         self.assertEqual(self.rules("lib/core/cpp/include/pr/a.h", "struct A {\n    ~A();\n};\n"), ["destructor"])
-
-    def test_a_library_includes_a_cpp_layers_headers_only_where_approved(self):
-        with patch.object(lint, "cpp_layer_headers", lambda: {"pr/ui_element.h"}), \
-                patch.object(lint, "CPP_LAYER_USERS", {"lib/font/src/b.cpp": {"pr/ui_element.h"}}):
-            include = '#include "pr/ui_element.h"\n'
-            self.assertEqual(self.rules("lib/font/src/a.cpp", include), ["cpp-layer-include"])
-            self.assertEqual(self.rules("lib/font/src/b.cpp", include), [])
-            self.assertEqual(self.rules("lib/ui/cpp/src/a.cpp", include), [])
-            self.assertEqual(self.rules("lib/ui/tests/test_a.cpp", include), [])
-            self.assertEqual(self.rules("examples/a/a.cpp", include), [])
 
     def test_tests_and_applications_may_destroy(self):
         self.assertEqual(self.rules("lib/font/tests/test_a.cpp", "struct A {\n    ~A() {}\n};\n"), [])
@@ -694,6 +726,14 @@ class ModuleDependencies(unittest.TestCase):
                  'lib/path/tests/test_flatten.cpp': '#include "path/src/flatten.h"\n'}
         self.assertEqual(self.problems(cmake, files), [])
 
+    def test_a_harness_include_uses_what_the_harness_header_includes(self):
+        cmake = self.CMAKE + 'add_executable(path_tests lib/path/tests/test_flatten.cpp)\n' \
+                             'target_link_libraries(path_tests PRIVATE path geom)\n'
+        files = {'lib/path/src/path.cpp': '#include "pr/geom.h"\n',
+                 'tools/harness/geom_fixture.h': '#include "pr/geom.h"\n',
+                 'lib/path/tests/test_flatten.cpp': '#include "pr/path.h"\n#include "tools/harness/geom_fixture.h"\n'}
+        self.assertEqual(self.problems(cmake, files), [])
+
     def test_a_target_named_as_a_module_is_apart_from_its_library(self):
         cmake = ('pr_library(geom INCLUDE lib/geom/include lib/geom/src/geom.cpp)\n'
                  'pr_example(geom examples/geom/main.cpp)\n'
@@ -1142,6 +1182,7 @@ class ImplementationNames(unittest.TestCase):
         self.assertEqual(len(self.problems('// As lottie-web draws it.\n')), 1)
         self.assertEqual(len(self.problems('// Yoga and Taffy place it at the start.\n')), 2)
         self.assertEqual(len(self.problems('// Joined as Skia and Cairo join them.\n')), 2)
+        self.assertEqual(len(self.problems("// A shadow of Tailwind's scale (tailwindcss.com/docs/box-shadow).\n")), 2)
 
     def test_implementations_as_a_group(self):
         self.assertEqual(len(self.problems('// A whole turn is the identity, as browsers make it.\n')), 1)
@@ -1155,6 +1196,8 @@ class ImplementationNames(unittest.TestCase):
 
     def test_libraries(self):
         self.assertEqual(len(self.problems('// The triangle filter of libjpeg.\n')), 1)
+        self.assertEqual(len(self.problems('// Lost past a damaged frame, as SQLite loses them.\n')), 1)
+        self.assertEqual(len(self.problems('// Merged in levels, as LevelDB and RocksDB merge.\n')), 2)
         self.assertEqual(len(self.problems('// The accumulation scheme of font-rs.\n')), 1)
 
     def test_own_backends_are_checked(self):
@@ -1163,6 +1206,12 @@ class ImplementationNames(unittest.TestCase):
         self.assertIn(backend.split('/')[-1], lint.OWN_BACKENDS)
         self.assertNotIn(lint.backend_of(os.path.join(lint.ROOT, 'lib/text/backends/harfbuzz/src/x.cpp'))
                          .split('/')[-1], lint.OWN_BACKENDS)
+
+    def test_platform_values(self):
+        self.assertEqual(self.problems('constexpr PrStringView kName = "Gecko";\n'), [])
+        self.assertEqual(self.problems('CHECK(names == "PDF Viewer,Chrome PDF Viewer,WebKit built-in PDF");\n'), [])
+        self.assertEqual(len(self.problems('// The Chrome PDF Viewer.\n')), 1)
+        self.assertEqual(len(self.problems('CHECK(run("as Chrome PDF Viewer and Chrome do"));\n')), 1)
 
     def test_vendor_prefixes_and_code(self):
         self.assertEqual(self.problems('// The -webkit-box-decoration-break alias.\n'), [])
@@ -1210,6 +1259,51 @@ class CountOf(unittest.TestCase):
                            '// sizeof(kTable) / sizeof(kTable[0])'):
             with self.subTest(expression=expression):
                 self.assertEqual(self.problems('auto n = %s;\n' % expression), [])
+
+
+class TypedAllocation(unittest.TestCase):
+    def problems(self, source, path='lib/dom/src/example.cpp'):
+        report = lint.Report()
+        lint.check_typed_allocation(report, os.path.join(lint.ROOT, path), source)
+        return [message for _, _, _, message in report.problems]
+
+    def test_raw_allocations_of_a_type(self):
+        for expression, call in (('static_cast<Job*>(prMemoryAlloc(sizeof(Job)))', 'alloc<Job>()'),
+                                 ('static_cast<Job *>(prMemoryAllocZeroed(sizeof(Job)))', 'allocZeroed<Job>()'),
+                                 ('static_cast<Job*>(prMemoryAlloc(sizeof(Job) * count))', 'allocArray<Job>(count)'),
+                                 ('static_cast<Job*>(prMemoryAllocZeroed(size_t(n) * sizeof(Job)))',
+                                  'allocZeroedArray<Job>(size_t(n))'),
+                                 ('static_cast<ns::Job*>(prMemoryAlloc(sizeof(ns::Job) * (a + b)))',
+                                  'allocArray<ns::Job>(a + b)'),
+                                 ('static_cast<Job*>(prMemoryAlloc(sizeof(Job) * list->count))',
+                                  'allocArray<Job>(list->count)'),
+                                 ('static_cast<Job*>(prMemoryAlloc(sizeof(Job) * (size_t(n) + 1)))',
+                                  'allocArray<Job>(size_t(n) + 1)'),
+                                 ('static_cast<Job*>(prMemoryAlloc(sizeof(Job) * count(size_t(n))))',
+                                  'allocArray<Job>(count(size_t(n)))')):
+            with self.subTest(expression=expression):
+                problems = self.problems('Job* job = %s;\n' % expression)
+                self.assertEqual(len(problems), 1)
+                self.assertIn(call, problems[0])
+
+    def test_other_allocations(self):
+        for expression in ('static_cast<Job*>(prMemoryAlloc(sizeof(Job) + extra))',
+                           'static_cast<Job*>(prMemoryAlloc(sizeof(Job) * count + tail))',
+                           'static_cast<Job*>(prMemoryAlloc(sizeof(Job) * n / 2))',
+                           'static_cast<Job*>(prMemoryAlloc(sizeof(Job) * n % 2))',
+                           'static_cast<Job*>(prMemoryAlloc(sizeof(Job) * n << 1))',
+                           'static_cast<Job*>(prMemoryAlloc(wide ? a : b * sizeof(Job)))',
+                           'static_cast<Job*>(prMemoryAlloc(sizeof(Job) * list->count - 1))',
+                           'static_cast<Job*>(prMemoryAlloc(sizeof(Other)))', 'static_cast<char*>(prMemoryAlloc(size))',
+                           'alloc<Job>()', '// static_cast<Job*>(prMemoryAlloc(sizeof(Job)))'):
+            with self.subTest(expression=expression):
+                self.assertEqual(self.problems('Job* job = %s;\n' % expression), [])
+
+    def test_code_beneath_pr_alloc(self):
+        source = 'Job* job = static_cast<Job*>(prMemoryAlloc(sizeof(Job)));\n'
+        self.assertEqual(self.problems(source, 'lib/core/src/example.cpp'), [])
+        self.assertEqual(self.problems(source, 'lib/core/example.c'), [])
+        self.assertEqual(len(self.problems(source, 'lib/core/cpp/src/example.cpp')), 1)
 
 
 class AlignUp(unittest.TestCase):
@@ -1563,17 +1657,24 @@ class Wrappers(unittest.TestCase):
         self.assertEqual(sum(len(paths) for paths in groups), len(lint.WRAPPERS))
 
 
-class BackendHeaders(unittest.TestCase):
-    def problems(self, path, text):
+class ProgramHeaders(unittest.TestCase):
+    HEADERS = {"draw_cpu.h": ("lib/draw/backends/cpu/", "lib/draw/select/"),
+               "text_select.h": ("lib/text/select/",),
+               "font_bundle.h": ("lib/font_bundle/",)}
+
+    def problems(self, path, text, headers=None):
         report = lint.Report()
-        lint.check_backend_headers(report, os.path.join(lint.ROOT, path), text,
-                                   {"draw_cpu.h": "lib/draw/backends/cpu/"})
+        lint.check_program_headers(report, os.path.join(lint.ROOT, path), text,
+                                   self.HEADERS if headers is None else headers)
         return [message for _, _, _, message in report.problems]
+
+    def refused(self, header, owner):
+        return ["pr/%s is %s's, which only programs include; a library takes the object from its caller" %
+                (header, owner)]
 
     def test_only_a_backend_and_its_selector_include_its_header(self):
         include = '#include "pr/draw_cpu.h"\n'
-        refused = ["pr/draw_cpu.h belongs to the backend lib/draw/backends/cpu; a library takes the object from its "
-                   "caller"]
+        refused = self.refused("draw_cpu.h", "lib/draw/backends/cpu")
         self.assertEqual(self.problems('lib/draw/backends/cpu/src/draw_cpu.cpp', include), [])
         self.assertEqual(self.problems('lib/draw/select/src/draw_select.cpp', include), [])
         self.assertEqual(self.problems('lib/canvas/src/canvas.cpp', '#include "pr/draw_renderer.h"\n'), [])
@@ -1584,37 +1685,35 @@ class BackendHeaders(unittest.TestCase):
         self.assertEqual(self.problems('lib/canvas/src/canvas.cpp', include), refused)
 
     def test_a_library_includes_no_selector(self):
-        report = lint.Report()
-        selectors = {"text_select.h": "lib/text/"}
         include = '#include "pr/text_select.h"\n'
-        lint.check_backend_headers(report, os.path.join(lint.ROOT, 'lib/terminal/src/terminal.cpp'), include, {},
-                                   selectors)
-        lint.check_backend_headers(report, os.path.join(lint.ROOT, 'lib/text/select/src/text_select.cpp'), include, {},
-                                   selectors)
-        self.assertEqual([message for _, _, _, message in report.problems],
-                         ["pr/text_select.h is lib/text/select's; a library takes the object from its caller"])
+        self.assertEqual(self.problems('lib/terminal/src/terminal.cpp', include),
+                         self.refused("text_select.h", "lib/text/select"))
+        self.assertEqual(self.problems('lib/text/select/src/text_select.cpp', include), [])
+
+    def test_a_library_includes_no_font_bundle(self):
+        include = '#include "pr/font_bundle.h"\n'
+        self.assertEqual(self.problems('lib/pdf/src/pdf_font.cpp', include),
+                         self.refused("font_bundle.h", "lib/font_bundle"))
+        self.assertEqual(self.problems('lib/font_bundle/src/font_bundle.cpp', include), [])
 
     def test_core_binds_its_backends_at_compile_time(self):
-        report = lint.Report()
-        lint.check_backend_headers(report, os.path.join(lint.ROOT, 'lib/core/src/config.h'),
-                                   '#include "pr/core_posix_thread.h"\n', lint.backend_headers())
-        self.assertEqual(report.problems, [])
+        self.assertEqual(self.problems('lib/core/src/config.h', '#include "pr/core_posix_thread.h"\n',
+                                       lint.program_headers()), [])
 
-    def test_the_backend_headers_are_found_in_the_tree(self):
-        headers = lint.backend_headers()
-        self.assertEqual(headers.get("draw_cpu.h"), "lib/draw/backends/cpu/")
+    def test_the_program_headers_are_found_in_the_tree(self):
+        headers = lint.program_headers()
+        self.assertEqual(headers.get("draw_cpu.h"), ("lib/draw/backends/cpu/", "lib/draw/select/"))
+        self.assertEqual(headers.get("text_select.h"), ("lib/text/select/",))
+        self.assertEqual(headers.get("font_bundle.h"), ("lib/font_bundle/",))
         self.assertNotIn("draw_shared_atlas.h", headers)
         # A platform's helpers are core's, not a backend's.
         self.assertNotIn("windows_string.h", headers)
 
     def test_another_librarys_backend_does_not_include_cores_backends(self):
-        report = lint.Report()
-        path = os.path.join(lint.ROOT, 'lib/webview/backends/webview2/src/webview_webview2.cpp')
-        lint.check_backend_headers(report, path, '#include "pr/core_windows_file.h"\n#include "pr/windows_string.h"\n',
-                                   lint.backend_headers())
-        self.assertEqual([message for _, _, _, message in report.problems],
-                         ["pr/core_windows_file.h belongs to the backend %s; a library takes the object from its "
-                          "caller" % lint.backend_headers()["core_windows_file.h"][:-1]])
+        headers = lint.program_headers()
+        self.assertEqual(self.problems('lib/webview/backends/webview2/src/webview_webview2.cpp',
+                                       '#include "pr/core_windows_stdio.h"\n#include "pr/windows_string.h"\n', headers),
+                         self.refused("core_windows_stdio.h", headers["core_windows_stdio.h"][0][:-1]))
 
 
 class SharedImplementation(unittest.TestCase):
@@ -1826,6 +1925,10 @@ class LineBreaks(unittest.TestCase):
         lint.check_line_length(report, 'x.cpp', 'g(' + 'a' * 117 + ', b);\n', ())
         self.assertEqual(report.problems, [])
 
+    def test_a_digit_separator_begins_no_character_literal(self):
+        text = 'struct S {\n    long a = 1\'800\'000;\n    void f() {\n        g(u8\'x\', L\'}\', 0x7F\'FF);\n    }\n};\n'
+        self.assertEqual(layout.indented_text(text), text)
+
     def test_a_wrapped_head_is_indented_past_its_body(self):
         indented = layout.indented_text('void f(int a,\n    int b) {\n    g();\n    if (a &&\n        b)\n        h();\n}\n')
         self.assertEqual(indented, 'void f(int a,\n        int b) {\n    g();\n    if (a &&\n            b)\n        h();\n}\n')
@@ -1950,13 +2053,21 @@ class SpecReferences(unittest.TestCase):
 
     def test_a_shortname_webref_does_not_extract(self):
         self.assertEqual(self.problems('// cssom/#update-style-attribute-for\n'),
-                         ['cssom is not a spec webref extracts'])
+                         ['cssom is not a spec that lint knows'])
 
     def test_the_passage_of_a_legend(self):
         self.assertEqual(self.problems('// cssom-1 - https://drafts.csswg.org/cssom-1/#update-style-attribute-for\n'
                                        '// cssom-1 - https://drafts.csswg.org/cssom-1/#the-style-attribute\n'
                                        '// cssom-1 - https://drafts.csswg.org/cssom-1/\n'),
                          ['cssom-1 has no passage #the-style-attribute'])
+
+    def test_the_passages_of_a_text_spec(self):
+        syntax = ('RE2 regular expression syntax reference\n\nEmpty strings:\n^\tat beginning of text or line\n'
+                  'Perl character classes (all ASCII-only):\n\\d\tdigits\nNot a section: it has more\n')
+        self.assertEqual([lint.passage_id(name) for name in lint.re2_passages(syntax)],
+                         ['empty-strings', 'perl-character-classes-all-ascii-only'])
+        self.assertEqual([lint.passage_id(name) for name in lint.markdown_passages('## Tabs\n[link label](@)\n')],
+                         ['link-label', 'tabs'])
 
     def test_a_legacy_id(self):
         ids = lint.without_legacy_ids({'sec-ordinaryobjectcreate', 'sec-objectcreate', 'prod-Script'},

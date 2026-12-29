@@ -88,9 +88,18 @@ enum {
     PrIconKind_Timer,
     PrIconKind_Copy,
     PrIconKind_Lightbulb,
+    PrIconKind_Download,
+    PrIconKind_HardDrive,
+    PrIconKind_Dot,                  // a filled dot, as a status indicator
+    PrIconKind_Mail,                 // an envelope
     PrIconKind_WindowMinimize,       // a window's buttons, as a custom title bar draws them
     PrIconKind_WindowMaximize,
     PrIconKind_WindowRestore,
+    PrIconKind_Sidebar,              // a panel along a window's start, which shows or hides
+    PrIconKind_House,
+    PrIconKind_Inbox,
+    PrIconKind_File,                 // a page with a folded corner, as a document
+    PrIconKind_Paperclip,            // what attaches a file
     PrIconKind_Count,
 };
 typedef uint16_t PrIconKind;

@@ -4,12 +4,13 @@
 #include "pr/lottie.h"
 #include "pr/path.h"
 #include "pr/string.h"
-#include "pr/text_kb.h"
+#include "pr/text_builtin.h"
 #include "pr/vec.h"
 
 #include "lottie/src/lottie_eval.h"
 #include "lottie/src/lottie_model.h"
 #include "lottie/src/lottie_parse.h"
+#include "tools/harness/test_files.h"
 
 #include "tools/harness/test.h"
 
@@ -314,7 +315,7 @@ TEST_CASE("text is shaped a paragraph at a time, and each letter is its cluster'
     REQUIRE(prFontCreate(openFile(path), 0, nullptr, &font) == PrStatus_Ok);
     prFontSetAdd(fonts, &descriptor, font);
     prFontRelease(font);
-    PrTextShaper* shaper = prTextKbCreate();
+    PrTextShaper* shaper = prTextBuiltinCreate();
     PrLottieOptions options{};
     options.fonts = fonts;
     options.shaper = shaper;

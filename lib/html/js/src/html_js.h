@@ -3,6 +3,7 @@
 #pragma once
 
 #include "pr/canvas_js.h"
+#include "pr/clock_backend.h"
 #include "pr/css_js.h"
 #include "pr/dom_abort.h"
 #include "pr/dom_js.h"
@@ -48,6 +49,9 @@ constexpr uint32_t kHtmlJsWindowBars = 17;                // its six BarProp vie
 // accessor runs for another receiver.
 constexpr uint32_t kHtmlJsWindowIdlAccessors = 23;
 
+// Its PDF viewer plugin objects, then its PDF viewer mime type objects (html/#pdf-viewer-plugin-objects), from here on.
+constexpr uint32_t kHtmlJsWindowPdfViewer = 24;
+
 struct HtmlJsContext;
 struct HtmlJsEngine;
 struct HtmlJsModules;
@@ -70,15 +74,23 @@ struct HtmlJsLiveness {
     bool alive;
 };
 
-// An agent that the engine's realms run on, which performs the engine's checkpoint after each task while any does.
+// An agent that the engine's realms run on, whose checkpoints end in the engine's step while any does.
 struct HtmlJsAgent {
     PrDomAgent* agent;
     uint32_t realms;
+    bool rejected;                  // a window's promises about to be notified are not empty
+};
+
+// A realm's clock (PrJsRealmDesc::clock): its window's (prHtmlPageClock), or the engine's once it has no window.
+struct HtmlJsRealmClock : PrClock {
+    HtmlJsRealm* realm;
 };
 
 // The realm of a window, or the engine's own, which has none. It is the context of its bindings' functions.
 struct HtmlJsRealm {
     HtmlJsEngine* engine;
+    HtmlJsRealmClock clock;
+    PrClockTime created;            // the time origin of a global that is not a window, on the realm's clock
     PrJsRealm* realm;
     PrDomJs* dom;
     PrFetchJs* fetch;               // Headers, Request and Response
@@ -105,6 +117,8 @@ enum {
     HtmlJsClass_ErrorEvent,             // from Event
     HtmlJsClass_PopStateEvent,          // from Event
     HtmlJsClass_HashChangeEvent,        // from Event
+    HtmlJsClass_PageTransitionEvent,    // from Event
+    HtmlJsClass_BeforeUnloadEvent,      // from Event
     HtmlJsClass_SubmitEvent,            // from Event
     HtmlJsClass_FormDataEvent,          // from Event
     HtmlJsClass_ToggleEvent,            // from Event
@@ -212,8 +226,10 @@ struct HtmlJsEngine {
     RawArray<HtmlJsAgent> agents;
     RawArray<HtmlJsFetch*> fetches;
     HtmlJsLiveness* liveness;
-    bool checkpointing;             // performing a microtask checkpoint (html/#performing-a-microtask-checkpoint)
-    bool rejected;                  // a window's promises about to be notified are not empty
+    RawArray<PrJsJob*> jobs;        // the jobs of realms on no agent's event loop, oldest first from jobsHead
+    uint32_t jobsHead;
+    bool checkpointing;             // running the jobs of realms on no agent
+    bool stopped;                   // a job stopped script, as an interrupt does, since the host last checkpointed
     uint32_t reporting;             // the exceptions being reported, whose script is still running (htmlJsReport)
 };
 

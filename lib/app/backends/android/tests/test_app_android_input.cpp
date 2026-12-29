@@ -24,12 +24,12 @@ AndroidMotionPointer pointerAt(int32_t id, int32_t tool, PrVec2 position) {
     return pointer;
 }
 
-// A motion event of `action` at `time` with the pointers given.
+// A motion event of `action` at `seconds` of a test's clock with the pointers given.
 template <uint32_t N>
-AndroidMotion motionOf(int32_t action, double time, const AndroidMotionPointer (&pointers)[N]) {
+AndroidMotion motionOf(int32_t action, double seconds, const AndroidMotionPointer (&pointers)[N]) {
     AndroidMotion motion{};
     motion.action = action;
-    motion.time = time;
+    motion.time = PrClockTime{seconds * 1000, 1};
     for (uint32_t i = 0; i < N; ++i)
         motion.pointers[motion.count++] = pointers[i];
     return motion;

@@ -41,15 +41,16 @@ String runTag();
 // programs report for their directories are.
 String testFolder();
 
-// The bytes of the file at `path`. A file that cannot be read fails the test.
-Array<uint8_t> readFile(PrStringView path);
+// Whether the platform can limit the process's writes to files (limitWrites). A test of what a failed write does skips
+// with doctest::skip(!writeLimits()) where it cannot.
+bool writeLimits();
 
-// The blob of the file at `path` (prFileOpen), for what keeps its bytes, as a font does. A file that cannot be opened
-// fails the test.
-BlobRef openFile(PrStringView path);
+// Makes every write that would take a file of this process past `bytes` bytes fail, as on a full disk, until
+// endWriteLimit. Only where writeLimits().
+void limitWrites(uint64_t bytes);
 
-// The text of the file at `path`. A file that cannot be read fails the test.
-String readText(PrStringView path);
+// Ends the limit of limitWrites.
+void endWriteLimit();
 
 } // namespace harness
 

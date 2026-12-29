@@ -15,6 +15,7 @@
 
 #include "layout/src/layout_box.h"
 #include "layout/src/layout_cache.h"
+#include "layout/src/layout_clamp.h"
 #include "layout/src/layout_flex.h"
 #include "layout/src/layout_flow.h"
 #include "layout/src/layout_fragmentation.h"
@@ -74,19 +75,19 @@ namespace {
 // ---------------------------------------------------------------------------------------------------------------------
 // Sizes
 
-// Returns the justify-self of the in-flow block-level box `node` (css-align-3/#justify-block). This is its own value
-// or, if that is auto, the justify-items of its parent. An inline box has no justify-items, so a block inside one takes
-// normal (csswg-drafts#11462).
+// Returns the justify-self of the in-flow block-level box `node` (css-align-3/#justify-block): its own value, or its
+// parent's justify-items (layoutJustifyItems) if its own is auto. An inline box has no justify-items, so a block inside
+// one gets normal (csswg-drafts#11462).
 PrLayoutAlignment justifySelfOf(const LayoutState& state, LayoutNodeIndex node) {
     const LayoutTreeNode& n = layoutTreeNode(state.tree, node);
     if (n.justifies)
         return layoutFlexStyle(state.styles, n.style).justifySelf;
     // Its justify-self is auto or normal, and auto takes the justify-items of the parent.
-    if (n.parent == kPrLayoutNodeNone || !layoutTreeNode(state.tree, n.parent).justifiesItems ||
+    if (n.parent == kPrLayoutNodeNone ||
             (layoutFlexStyle(state.styles, n.style).justifySelf & kPrLayoutAlignmentValueMask) ==
             PrLayoutAlignment_Normal || layoutIsInlineBox(state.tree, n.parent))
         return PrLayoutAlignment_Normal;
-    return layoutFlexStyle(state.styles, layoutTreeNode(state.tree, n.parent).style).justifyItems;
+    return layoutJustifyItems(state, n.parent);
 }
 
 // Returns the share of `free` that goes before a box aligned by `justify` (css-align-3/#justify-block). `free` is the
@@ -113,14 +114,16 @@ PrLayoutUnit justifyOffset(PrLayoutAlignment justify, LayoutMode mode, const Lay
     }
 }
 
-// Returns true if the in-flow block-level box `node` takes fit-content for an auto inline size, and sets `*justify` to
-// its justify-self. This is the case if it is aligned by a value other than normal or stretch
-// (css-align-3/#justify-block), or if it is semi-replaced and aligned by normal (html/#button-layout). Kept out of line
-// from inlineSizeOf, because most boxes set no alignment.
+// Returns true if the in-flow block-level box `node` sizes an auto inline size as fit-content, and sets `*justify` to
+// its justify-self. That happens when it is aligned by a value other than normal or stretch
+// (css-align-3/#justify-block), or when it is semi-replaced and aligned by normal (html/#button-layout). An alignment
+// from a legacy justify-items does not affect sizing: HTML's align attribute and center element position their
+// descendants (html/#flow-content-3) without changing their sizes. Kept out of line from inlineSizeOf, because most
+// boxes set no alignment.
 PR_NOINLINE bool fitsByJustifying(const LayoutState& state, LayoutNodeIndex node, PrLayoutAlignment* justify) {
     *justify = justifySelfOf(state, node);
     uint32_t value = *justify & kPrLayoutAlignmentValueMask;
-    if (value == PrLayoutAlignment_Normal)
+    if (value == PrLayoutAlignment_Normal || (*justify & PrLayoutAlignmentFlag_Legacy) != 0)
         return layoutTreeNode(state.tree, node).kind == PrLayoutNodeKind_SemiReplaced;
     return value != PrLayoutAlignment_Stretch;
 }
@@ -168,7 +171,10 @@ PrLayoutUnit inlineSizeOf(LayoutState& state, LayoutNodeIndex node, const Layout
                 (n.parent != kPrLayoutNodeNone && layoutTreeNode(state.tree, n.parent).justifiesItems))
             fits = fitsByJustifying(state, node, &justify);
     }
-    bool aligned = fits && (justify & kPrLayoutAlignmentValueMask) != PrLayoutAlignment_Normal;
+    // A legacy alignment, as from HTML's align attribute, positions a box narrower than its space, but an auto size
+    // still fills the space: HTML aligns descendants without sizing them (html/#flow-content-3).
+    bool legacy = (justify & PrLayoutAlignmentFlag_Legacy) != 0;
+    bool aligned = (fits || legacy) && (justify & kPrLayoutAlignmentValueMask) != PrLayoutAlignment_Normal;
     bool table = layoutIsTable(box);
     PrLayoutUnit edges = layoutEdgesInline(e);
     PrLayoutUnit stretch =
@@ -218,6 +224,8 @@ PrLayoutUnit inlineSizeOf(LayoutState& state, LayoutNodeIndex node, const Layout
     // Stretch fills what the margins leave, whether or not the box shrinks to fit (css-sizing-3/#stretch-fit-size).
     bool autoSize = !layoutLengthIsFixed(logical.inlineSize) && !layoutLengthIsContentBased(logical.inlineSize);
     bool ratioSized = false;
+    PrLayoutLength minimum = logical.minInlineSize;
+    PrLayoutUnit ratioLeast = kLayoutUnitZero;
     PrLayoutUnit size = kLayoutUnitZero;
     if (layoutLengthIsStretch(logical.inlineSize)) {
         size = layoutUnitMax(kLayoutUnitZero, stretch);
@@ -225,8 +233,15 @@ PrLayoutUnit inlineSizeOf(LayoutState& state, LayoutNodeIndex node, const Layout
         // The automatic minimum in the ratio-dependent axis is the min-content size, unless the box scrolls
         // (css-sizing-4/#aspect-ratio-minimum). This also applies out of flow.
         ratioSized = true;
-        if (layoutLengthIsAuto(logical.minInlineSize) && !layoutIsScrollContainer(box))
-            size = layoutUnitMax(size, keyword(prLayoutLengthMinContent()));
+        // Sizes that the ratio transfers are already floored by it. The floor applies to the size that the preferred
+        // size makes, and the limits then leave the minimum to it.
+        if (layoutLengthIsAuto(logical.minInlineSize) && !layoutIsScrollContainer(box)) {
+            ratioLeast = keyword(prLayoutLengthMinContent());
+            if (!intrinsic.transferred)
+                ratioLeast =
+                    layoutSizedBy(state.styles, box, logical.minInlineSize, ratioLeast, edges, space.percentInline);
+            minimum = prLayoutLengthAuto();
+        }
     } else if (autoSize && (shrinks || fits || table)) {
         size = keyword(prLayoutLengthFitContent());
     } else if (autoSize) {
@@ -236,11 +251,12 @@ PrLayoutUnit inlineSizeOf(LayoutState& state, LayoutNodeIndex node, const Layout
     } else {
         size = layoutBorderSize(box, layoutResolve(state.styles, logical.inlineSize, space.percentInline), edges);
     }
+    size = layoutSizedBy(state.styles, box, logical.inlineSize, size, edges, space.percentInline);
+    size = layoutUnitMax(size, ratioLeast);
     // A size equal to the stretch-fit size follows the available space, unless zero floors it.
     *fills = !ratioSized && size == stretch && stretch > kLayoutUnitZero;
     PrLayoutUnit filled = size;
-    size = layoutClampSize(state.styles, box, size, logical.minInlineSize, logical.maxInlineSize,
-        space.percentInline, edges, stretch, keyword);
+    size = layoutClampSize(state.styles, box, size, minimum, logical.maxInlineSize, space.percentInline, edges, stretch, keyword);
     // A limit clamps it to a size of its own, which follows the available space only if the limit is a keyword.
     if (size != filled)
         *fills = layoutLengthIsStretch(logical.minInlineSize) || layoutLengthIsStretch(logical.maxInlineSize) ||
@@ -363,6 +379,7 @@ struct Shell {
     LayoutLogicalBox own;
     LayoutEdges e;
     LayoutEdges inner;
+    bool clones;                    // true if each of its fragments has all of its edges (box-decoration-break)
 
     bool requested;                 // true if its container asks for its sizes
     LayoutRequest blockRequest;
@@ -385,6 +402,26 @@ struct Shell {
     const LayoutLogicalBox& sizing() const { return orthogonal ? own : logical; }
     LayoutEdges& edges() { return orthogonal ? inner : e; }
 };
+
+// Returns the limit `length` of the block size of the box `s` as a size of its content box, with its percentages
+// resolved against `percentBlock`, or `otherwise` if the box takes no limits or `length` does not resolve. A limit
+// gives the border box, which holds the room for a scroll container's scrollbars in its content box. A minimum of auto
+// is zero, which a calc-size() based on auto makes its size of.
+PR_FORCE_INLINE PrLayoutUnit contentLimit(LayoutState& state, const Shell& s, PrLayoutLength length,
+        PrLayoutUnit percentBlock, PrLayoutUnit otherwise) {
+    if (!s.clamps)
+        return otherwise;
+    const LayoutBlockAxis& axis = s.axis;
+    PrLayoutUnit outer = axis.edges - axis.gutters + axis.dropped;
+    PrLayoutUnit size;
+    if (layoutLengthIsAuto(length) && layoutLengthIsSized(length))
+        size = layoutSizedBy(state.styles, *s.box, length, outer, outer, percentBlock);
+    else if (layoutResolves(length, percentBlock))
+        size = layoutBorderSize(*s.box, layoutResolve(state.styles, length, percentBlock), outer);
+    else
+        return otherwise;
+    return layoutUnitMax(kLayoutUnitZero, size - axis.edges - axis.dropped);
+}
 
 // Finds the shell `s` of the box that layoutContainer lays out: its inline size, the block size that its style or its
 // container decides, and its content box. A scroll container is laid out with `scrollbars`, and keeps room for them in
@@ -430,10 +467,16 @@ PR_FORCE_INLINE void shellOf(LayoutState& state, Shell& s, LayoutNodeIndex node,
     if (box.display == PrLayoutDisplay_TableCell)
         layoutCellEdges(s.e, s.inner, space, mode);
     // A box that resumes in a fragmentainer has no block-start margin there, and no block-start border or padding
-    // unless it clones its edges (css-break-4/#break-decoration).
-    if (layoutSpaceResume(space) != nullptr) {
-        bool clones = s.anonymous == nullptr &&
-            layoutFragmentationStyle(state.styles, n.style).boxDecorationBreak == PrLayoutBoxDecorationBreak_Clone;
+    // unless it clones its edges (css-break-4/#break-decoration). A fragment that holds only content that overflows the
+    // box, which ended before, is none of the box's own, and clones nothing.
+    PrLayoutUnit dropped = kLayoutUnitZero;
+    const LayoutBreakToken* PR_NULLABLE resumed = layoutSpaceResume(space);
+    s.clones = s.anonymous == nullptr && (resumed == nullptr || !resumed->overflowed) &&
+        layoutFragmentationStyle(state.styles, n.style).boxDecorationBreak == PrLayoutBoxDecorationBreak_Clone;
+    if (resumed != nullptr) {
+        bool clones = s.clones;
+        if (!clones)
+            dropped = layoutEdgesContent(s.edges(), LayoutSide_BlockStart);
         LayoutEdges* both[] = {&s.e, &s.inner};
         for (LayoutEdges* edges : both) {
             edges->margin[LayoutSide_BlockStart] = kLayoutUnitZero;
@@ -485,13 +528,20 @@ PR_FORCE_INLINE void shellOf(LayoutState& state, Shell& s, LayoutNodeIndex node,
     s.clamps = s.blockRequest.kind == LayoutRequestKind_Own;
     LayoutBlockAxis& axis = s.axis;
     axis = LayoutBlockAxis{};
+    axis.dropped = dropped;
     axis.edges = layoutEdgesBlock(es);
     axis.gutters = axis.edges - layoutEdgesBlock(plain);
-    if (s.clamps)
+    // A fragment after a break is as large as the whole box less the edges it leaves out.
+    LayoutEdges whole = plain;
+    whole.padding[LayoutSide_BlockStart] = whole.padding[LayoutSide_BlockStart] + dropped;
+    if (s.clamps) {
         axis.size =
-            layoutBlockBase(state.styles, box, sizing, plain, space.percentBlock, stretchBase, space.autoBlock).size;
+            layoutBlockBase(state.styles, box, sizing, whole, space.percentBlock, stretchBase, space.autoBlock).size;
+        if (layoutIsDefinite(axis.size))
+            axis.size = axis.size - dropped;
+    }
     else if (s.blockRequest.kind == LayoutRequestKind_Fixed)
-        axis.size = layoutUnitMax(s.blockRequest.size, axis.edges);
+        axis.size = layoutUnitMax(s.blockRequest.size - dropped, axis.edges);
     else
         axis.size = layoutUnit(-1);
     axis.stretch = layoutStretchFit(stretchBase, es.margin[LayoutSide_BlockStart], es.margin[LayoutSide_BlockEnd]);
@@ -503,22 +553,57 @@ PR_FORCE_INLINE void shellOf(LayoutState& state, Shell& s, LayoutNodeIndex node,
     if (!layoutIsDefinite(axis.size) && s.clamps && !layoutLengthIsContentBased(sizing.blockSize)) {
         LayoutAspect aspect = layoutNodeAspect(state.tree, node, box, sizingMode);
         if (aspect.ratio > 0) {
-            PrLayoutUnit plainBlock = layoutEdgesBlock(plain);
+            PrLayoutUnit plainBlock = layoutEdgesBlock(whole);
             PrLayoutUnit size = layoutAspectBlock(aspect, s.inlineSize, layoutEdgesInline(plain), plainBlock);
+            size = layoutSizedBy(state.styles, box, sizing.blockSize, size, plainBlock, space.percentBlock);
             axis.size = layoutClampSize(state.styles, box, size, sizing.minBlockSize, sizing.maxBlockSize,
-                space.percentBlock, plainBlock, axis.stretch, layoutNoKeyword);
+                space.percentBlock, plainBlock, axis.stretch, layoutNoKeyword) - dropped;
             axis.growsToContent = layoutLengthIsAuto(sizing.minBlockSize) && !s.scrolls;
+        }
+    }
+    // Size containment gives the content the box's explicit intrinsic inner size in its block axis, or none: a grid
+    // container keeps its explicit rows (css-contain-2/#containment-size). A block size that the content would decide
+    // is then known before the content is laid out: flex and grid layout size their lines and tracks in it. It is still
+    // automatic, so it is not definite for the percentages of the content or the orthogonal flows in it.
+    axis.contains = box.containBlock;
+    if (axis.contains) {
+        axis.contained = layoutExplicitInnerSize(state.styles, box, !layoutIsHorizontal(mode));
+        if (!layoutIsDefinite(axis.contained) && s.children == LayoutChildren_Grid) {
+            LayoutSpace grid{
+                .mode = mode,
+                .available = contentInline,
+                .percentInline = contentInline,
+                .percentBlock = layoutUnit(-1),
+                .containing = LayoutLogicalSize{contentInline, layoutUnit(-1)},
+            };
+            LayoutContentInput input{
+                .content = &grid,
+                .blockSize = layoutUnit(-1),
+                .minBlock = contentLimit(state, s, sizing.minBlockSize, space.percentBlock, kLayoutUnitZero),
+                .maxBlock = contentLimit(state, s, sizing.maxBlockSize, space.percentBlock, layoutUnit(-1)),
+                .goal = LayoutContentGoal_Size,
+                .subgrid = layoutSpaceSubgrid(space),
+            };
+            axis.contained = layoutGridItemlessBlockSize(state, node, input);
+        }
+        axis.contained = layoutUnitMax(kLayoutUnitZero, axis.contained);
+        if (!layoutIsDefinite(axis.size) && s.clamps) {
+            PrLayoutUnit size = axis.contained + axis.edges + dropped;
+            axis.size = layoutClampSize(state.styles, box, size, sizing.minBlockSize, sizing.maxBlockSize,
+                space.percentBlock, layoutEdgesBlock(whole), axis.stretch, [&](PrLayoutLength) { return size; }) - dropped;
+            axis.containedSize = true;
         }
     }
 
     // The content box, in the box's own writing mode, on whose sides its padding and borders are taken. A scroll
     // container provides the fallback for the orthogonal flow roots in it. A limit that the box's style gives holds the
     // room for its scrollbars in its content box.
-    PrLayoutUnit blockLimit = layoutBlockLimit(state.styles, box, s.own, space.percentBlock, axis.edges - axis.gutters);
+    PrLayoutUnit blockLimit = layoutBlockLimit(state.styles, box, s.own, space.percentBlock, axis.edges - axis.gutters + dropped);
     if (layoutIsDefinite(blockLimit))
         blockLimit = layoutUnitMax(kLayoutUnitZero, blockLimit - axis.gutters);
     PrLayoutUnit contentBlock;
-    if (layoutIsDefinite(axis.size) && (s.blockRequest.kind != LayoutRequestKind_Fixed || s.blockRequest.definite))
+    if (layoutIsDefinite(axis.size) && !axis.containedSize &&
+            (s.blockRequest.kind != LayoutRequestKind_Fixed || s.blockRequest.definite))
         contentBlock = layoutUnitMax(kLayoutUnitZero, axis.size - axis.edges);
     else
         contentBlock = layoutUnit(-1);
@@ -572,9 +657,16 @@ PR_FORCE_INLINE LayoutFlowOutcome flowContent(LayoutState& state, Shell& s, Layo
         .marked = s.anonymous == nullptr,
         .reads = reads,
     };
-    // A multi-column container lays its content out as column sets and spanners (css-multicol-1).
+    // A multi-column container lays its content out as column sets and spanners (css-multicol-1), and a container whose
+    // continue is not normal up to its clamp point (layout_clamp.h).
     bool columns = s.anonymous == nullptr && layoutHasColumns(state.styles, layoutTreeNode(state.tree, s.node).style);
-    LayoutFlowOutcome flow = columns ? layoutMulticolContent(state, input) : layoutFlowContent(state, input);
+    LayoutFlowOutcome flow;
+    if (columns)
+        flow = layoutMulticolContent(state, input);
+    else if (s.anonymous == nullptr && layoutClamps(*s.box))
+        flow = layoutClampedFlowContent(state, input);
+    else
+        flow = layoutFlowContent(state, input);
     content.blockSize = flow.blockSize;
     content.contentBlock = flow.contentBlock;
     content.shift = flow.shift;
@@ -585,11 +677,21 @@ PR_FORCE_INLINE LayoutFlowOutcome flowContent(LayoutState& state, Shell& s, Layo
 
 // Returns where the box `s` resumes in the next fragmentainer, a reference that the caller takes, or null if the box
 // ends in the fragmentainer of its space. The box's space has a fragmentainer, and its content in flow gave `flow` and
-// `content`. A box whose content breaks fills the fragmentainer to its end. So does a box that reaches past the end
-// with a block size that its content does not decide, such as a fixed block size or a minimum that its content does not
-// reach, and the rest of that box goes to the next fragmentainer. Sets the block size in `content` to what the box's
-// fragment takes.
-PR_NOINLINE LayoutBreakToken* PR_NULLABLE fragmentedEnd(const Shell& s, LayoutFlowOutcome& flow, LayoutShellContent& content) {
+// `content`. A box whose content breaks fills the fragmentainer to its end, unless its own block size, which its
+// content does not decide, ends before the end. Then the box ends there, and only its content goes on: if its parent
+// resumes parallel flows (LayoutFragmentation::resumesParallel), beside what follows the box
+// (LayoutBreakToken::overflowed), and otherwise in later fragments of the box that have no block size of their own. A
+// box that reaches past the end with a block size that its content does not decide, such as a fixed block size or a
+// minimum that its content does not reach, fills the fragmentainer too, and the rest of that box goes to the next
+// fragmentainer. Content past the edge at which the box clips its block axis needs no fragment. Sets the block size in
+// `content` to what the box's fragment takes.
+//
+// Block-start and block-end border and padding are monolithic: a fragment holds them whole. A break between the end of
+// the content box and the block-end edges is the last that the box has, which the fragmentation context grows to avoid
+// where it can (css-break-4/#possible-breaks, class C), and edges that are all that is left of the box at the top of a
+// fragmentainer overflow it.
+PR_NOINLINE LayoutBreakToken* PR_NULLABLE fragmentedEnd(LayoutState& state, const Shell& s, LayoutFlowOutcome& flow,
+        LayoutShellContent& content) {
     const LayoutSpace& space = *s.space;
     PR_ASSERT(space.fragmentation != nullptr);
     const LayoutFragmentainer& fragmentainer = *space.fragmentation->fragmentainer;
@@ -599,46 +701,117 @@ PR_NOINLINE LayoutBreakToken* PR_NULLABLE fragmentedEnd(const Shell& s, LayoutFl
     if (space.bfc != nullptr)
         end = flow.top != kLayoutOffsetNone ? end - flow.top : layoutUnit(INT32_MAX);
     PrLayoutUnit consumed = resume != nullptr ? resume->consumed : kLayoutUnitZero;
+    PrLayoutUnit consumedContent = resume != nullptr ? resume->consumedContent : kLayoutUnitZero;
     LayoutBreakToken* token = flow.token;
     bool fixed = layoutIsDefinite(s.axis.size);
     // The size that the content reaches here, through the box's block-end edges.
     PrLayoutUnit reached =
         s.origin.blockOffset + content.contentBlock + layoutEdgesContent(s.inner, LayoutSide_BlockEnd);
-    if (fixed) {
-        content.blockSize = layoutUnitMax(kLayoutUnitZero, s.axis.size - consumed);
+    if (resume != nullptr && resume->overflowed) {
+        // The box ended in an earlier fragmentainer, and only content that overflows it goes on here.
+        content.blockSize = kLayoutUnitZero;
+    } else if (fixed) {
+        content.blockSize = layoutUnitMax(kLayoutUnitZero, layoutBlockLeft(s.axis, *s.box, s.axis.size, resume));
     } else if (consumed > kLayoutUnitZero) {
         // A minimum that the content does not reach applies to the box's fragments together, so a box that resumes
         // keeps what its earlier fragments left of it (css-break-4/#varying-size-boxes).
-        content.blockSize = layoutUnitMax(reached, content.blockSize - consumed);
+        content.blockSize = layoutUnitMax(reached, layoutBlockLeft(s.axis, *s.box, content.blockSize, resume));
     }
     // A box whose size its content does not reach continues past the end of the fragmentainer, and so does a box whose
     // content ends in it but whose block-end edges do not: the break goes after its content
     // (css-break-4/#possible-breaks, class C).
     bool beyond = fixed || content.blockSize > reached || s.origin.blockOffset + content.contentBlock <= end;
-    if (token == nullptr && beyond && content.blockSize > end && end > kLayoutUnitZero)
-        token = layoutBreakTokenCreate(s.parent, kLayoutUnitZero, kPrLayoutNodeNone, nullptr);
+    if (token == nullptr && beyond && content.blockSize > end && end > kLayoutUnitZero) {
+        // Where the content box ends, before the block-end edges, if the box does not clone them.
+        PrLayoutUnit contentEnd = content.blockSize;
+        if (!s.clones)
+            contentEnd -= layoutEdgesContent(s.inner, LayoutSide_BlockEnd);
+        if (contentEnd > end) {
+            token = layoutBreakTokenCreate(s.parent, kLayoutUnitZero, kPrLayoutNodeNone, nullptr);
+        } else if (resume == nullptr && !fragmentainer.atTop) {
+            // Something comes before the box here, so it goes to the next fragmentainer whole, with a break before it
+            // (LayoutBreakToken::atStart).
+            state.fragmentShortage = layoutUnitMin(state.fragmentShortage, content.blockSize - end);
+            token = layoutBreakTokenCreate(s.parent, kLayoutUnitZero, kPrLayoutNodeNone, nullptr);
+            token->atStart = true;
+            end = contentEnd;
+        } else {
+            // At the top of a fragmentainer, the box holds its content and edges together if the fragmentation context
+            // grows to hold them, and otherwise breaks before its edges, if anything comes before them.
+            state.fragmentShortage = layoutUnitMin(state.fragmentShortage, content.blockSize - end);
+            if (fragmentainer.atTop)
+                layoutUnbreakableBreaks(state, fragmentainer, content.blockSize - end);
+            if (contentEnd > s.origin.blockOffset) {
+                token = layoutBreakTokenCreate(s.parent, kLayoutUnitZero, kPrLayoutNodeNone, nullptr);
+                token->lastResort = true;
+                end = contentEnd;
+            }
+        }
+    }
     if (token == nullptr)
         return nullptr;
+    // A clamp whose content past it collapses ends a box that it cuts whole, at the size that the box has with the
+    // content before the clamp, as if that content were all of it.
+    if (fragmentainer.collapses && token == flow.token && !token->atStart) {
+        token->cut = true;
+        return token;
+    }
+    // A box that ends here, though its content goes on past the end, keeps its own size: one whose block size its
+    // content does not decide, as a fixed or a maximum one, or whose content goes on only in parallel flows. A box that
+    // placed none of its content here is no such box: it goes to the next fragmentainer whole, as any other box that
+    // breaks before its content.
+    bool decided = fixed || content.blockSize < reached || (resume != nullptr && resume->overflowed);
+    bool ends = !token->atStart && content.blockSize <= end && (token->overflowed || decided);
+    // Content that goes on past the edge at which the box clips its block axis is never seen, and needs no room.
+    LayoutClips clips = layoutClips(*s.box);
+    PrRectSide blockEnd = layoutPhysicalSide(s.content.mode, LayoutSide_BlockEnd);
+    bool horizontal = blockEnd == PrRectSide_Bottom || blockEnd == PrRectSide_Top;
+    if (ends && (horizontal ? clips.y : clips.x)) {
+        layoutBreakTokenRelease(token);
+        return nullptr;
+    }
+    // In a parent that resumes parallel flows, the content of a box that ends here resumes in parallel with what
+    // follows the box (css-break-4/#parallel-flows). In any other parent, the box goes on to hold its content, with no
+    // block size of its own past what is left of it.
+    token->overflowed = space.fragmentation->resumesParallel && ends;
+    if (ends && !token->overflowed)
+        end = content.blockSize;
+    if (token->overflowed) {
+        token->consumed = consumed + content.blockSize;
+        token->consumedContent = consumedContent + layoutUnitMax(kLayoutUnitZero, content.blockSize -
+            s.origin.blockOffset - layoutEdgesContent(s.inner, LayoutSide_BlockEnd));
+        return token;
+    }
+    // Block-start border and padding that cross the end are monolithic: the fragment holds them whole, and none of the
+    // content after them, so that the box goes to the next fragmentainer whole if something comes before it there.
+    if (resume == nullptr && s.origin.blockOffset > end) {
+        token->atStart = true;
+        end = s.origin.blockOffset;
+    }
     content.blockSize = layoutUnitMax(kLayoutUnitZero, end);
     token->consumed = consumed + content.blockSize;
+    // A fragment that a break ends has no block-end edges unless the box clones them.
+    PrLayoutUnit edges = s.origin.blockOffset;
+    if (s.clones)
+        edges = edges + layoutEdgesContent(s.inner, LayoutSide_BlockEnd);
+    token->consumedContent = consumedContent + layoutUnitMax(kLayoutUnitZero, content.blockSize - edges);
     return token;
 }
 
-// Marks the fragment of the box `s` in a fragmentation context: a fragment after the first is a continuation, and a box
-// that slices its edges breaks at the sides where its fragment starts after a break or ends before one.
-void markBroken(const LayoutState& state, const Shell& s, LayoutFragment* fragment, bool breaks) {
+// Marks the fragment of the box `s` in a fragmentation context: a fragment after the first is a continuation, and the
+// box breaks at the sides where its fragment starts after a break or ends before one, given by `breaks`. A fragment
+// that holds only content that overflows the box, which ended before, breaks at both.
+void markBroken(const Shell& s, LayoutFragment* fragment, bool breaks) {
     const LayoutBreakToken* PR_NULLABLE resume = layoutSpaceResume(*s.space);
     LayoutMode mode = s.content.mode;
-    bool clones = layoutFragmentationStyle(state.styles, layoutTreeNode(state.tree, s.node).style).boxDecorationBreak ==
-        PrLayoutBoxDecorationBreak_Clone;
     if (resume != nullptr)
         fragment->flags |= LayoutFragmentFlag_Continuation;
-    if (clones || fragment->kind != LayoutFragmentKind_Box)
+    if (fragment->kind != LayoutFragmentKind_Box)
         return;
     LayoutSideFlags broken = 0;
     if (resume != nullptr)
         broken |= LayoutSideFlags(1u << layoutPhysicalSide(mode, LayoutSide_BlockStart));
-    if (breaks)
+    if (breaks || (resume != nullptr && resume->overflowed))
         broken |= LayoutSideFlags(1u << layoutPhysicalSide(mode, LayoutSide_BlockEnd));
     fragment->broken = broken;
 }
@@ -661,6 +834,8 @@ bool sameBandsKey(const LayoutBandsMemo& m, const Shell& s, const LayoutContentI
             m.input.origin.inlineOffset != input.origin.inlineOffset ||
             m.input.origin.blockOffset != input.origin.blockOffset || m.input.blockSize != input.blockSize ||
             m.input.minBlock != input.minBlock || m.input.maxBlock != input.maxBlock ||
+            m.input.sizing.length.bits != input.sizing.length.bits || m.input.sizing.edges != input.sizing.edges ||
+            m.input.sizing.gutters != input.sizing.gutters || m.input.sizing.base != input.sizing.base ||
             m.input.scrolls != input.scrolls || m.subgrid != layoutSubgridKey(input.subgrid) ||
             m.axisSize != s.axis.size || m.axisEdges != s.axis.edges ||
             m.percentBlock != s.space->percentBlock || m.clamps != s.clamps)
@@ -819,9 +994,9 @@ PR_NOINLINE LayoutBreakToken* PR_NULLABLE breakBetweenBands(LayoutState& state, 
             }
             PrLayoutUnit at = resumed != nullptr ? top : child.offset.blockOffset - shift;
             LayoutFragmentainer itemFragmentainer = layoutFragmentainerMoved(fragmentainer, at,
-                fragmentainer.atTop && b == first);
+                fragmentainer.atTop && b == first, fragmentainer.flowAtTop && b == first);
             LayoutSpace itemSpace = s.contentSpace;
-            LayoutFragmentation itemFragmentation{&itemFragmentainer, from};
+            LayoutFragmentation itemFragmentation{.fragmentainer = &itemFragmentainer, .resume = from};
             itemSpace.fragmentation = &itemFragmentation;
             LayoutRequests requests{
                 .inlineAxis = LayoutRequest{
@@ -916,7 +1091,7 @@ PR_NOINLINE LayoutBreakToken* PR_NULLABLE breakBetweenBands(LayoutState& state, 
         uint32_t i = kept.data[k];
         uint32_t b = m.band.data[i];
         LayoutLogicalChild child = m.children.data[i];
-        if (pieced.find(b) != kArrayMissing) {
+        if (pieced.contains(b)) {
             uint32_t p = pieceOf.find(i);
             if (p != kArrayMissing) {
                 child = pieces.data[p];
@@ -969,21 +1144,14 @@ PR_NOINLINE void independentContent(LayoutState& state, Shell& s, LayoutContentG
     const LayoutLogicalBox& sizing = s.sizing();
     const LayoutBlockAxis& axis = s.axis;
     PrLayoutUnit percentBlock = s.space->percentBlock;
-    // A limit gives the border box, which holds the room for a scroll container's scrollbars in its content box.
-    auto limit = [&](PrLayoutLength length, PrLayoutUnit otherwise) {
-        if (!s.clamps || !layoutResolves(length, percentBlock))
-            return otherwise;
-        PrLayoutUnit size =
-            layoutBorderSize(box, layoutResolve(state.styles, length, percentBlock), axis.edges - axis.gutters);
-        return layoutUnitMax(kLayoutUnitZero, size - axis.edges);
-    };
     LayoutContentInput input{
         .content = &s.contentSpace,
         .origin = s.origin,
         .blockSize =
             layoutIsDefinite(axis.size) ? layoutUnitMax(kLayoutUnitZero, axis.size - axis.edges) : layoutUnit(-1),
-        .minBlock = limit(sizing.minBlockSize, kLayoutUnitZero),
-        .maxBlock = limit(sizing.maxBlockSize, layoutUnit(-1)),
+        .minBlock = contentLimit(state, s, sizing.minBlockSize, percentBlock, kLayoutUnitZero),
+        .maxBlock = contentLimit(state, s, sizing.maxBlockSize, percentBlock, layoutUnit(-1)),
+        .sizing = {},
         .scrolls = s.scrolls,
         .goal = goal,
         .subgrid = layoutSpaceSubgrid(*s.space),
@@ -991,9 +1159,17 @@ PR_NOINLINE void independentContent(LayoutState& state, Shell& s, LayoutContentG
     for (LayoutSide side = 0; side < LayoutSide_Count; ++side)
         input.padding[side] = s.inner.padding[side];
     // A block size from its aspect ratio that its content may exceed is the minimum for the size its content decides.
+    // Otherwise a block size that the box's style gives from what its content decides comes from its sizing.
     if (axis.growsToContent) {
         input.minBlock = layoutUnitMax(input.minBlock, input.blockSize);
         input.blockSize = layoutUnit(-1);
+    } else if (s.clamps && !layoutIsDefinite(axis.size)) {
+        input.sizing = LayoutContentSizing{
+            .length = sizing.blockSize,
+            .edges = axis.edges - axis.gutters + axis.dropped,
+            .gutters = axis.gutters,
+            .base = percentBlock,
+        };
     }
     LayoutScratch& scratch = *state.scratch;
     if (bands != nullptr) {
@@ -1104,8 +1280,13 @@ void mathFinish(LayoutState& state, Shell& s, const LayoutMathOutcome& outcome, 
     const LayoutLogicalBox& sizing = s.sizing();
     LayoutEdges& es = s.edges();
     if (s.mathSized && outcome.inlineSized) {
+        // Inline-size containment gives the box its contained inline size in place of its content's
+        // (css-contain-2/#containment-inline-size).
         PrLayoutUnit edges = layoutEdgesInline(es);
-        s.inlineSize = layoutClampSize(state.styles, box, outcome.inlineSize + edges, sizing.minInlineSize,
+        PrLayoutUnit inner = outcome.inlineSize;
+        if (box.containInline)
+            inner = layoutContainedSize(state.styles, box, layoutIsHorizontal(s.contentSpace.mode));
+        s.inlineSize = layoutClampSize(state.styles, box, inner + edges, sizing.minInlineSize,
             sizing.maxInlineSize, s.space->percentInline, edges, layoutUnit(-1), layoutNoKeyword);
     }
     if (!outcome.sized)
@@ -1160,6 +1341,35 @@ PR_NOINLINE LayoutFragment* PR_NULLABLE mathContent(LayoutState& state, Shell& s
     return layoutMathFinish(state, buildFragment(state, s, mark, content, false, nullptr), math, s.origin, s.inlineSize, mode);
 }
 
+// Brings the content of the size query container that `s` lays out to the state that its content box gives, before the
+// content is laid out (layoutStyleContents). The state has each axis that the container is a container in and that its
+// size containment holds: the shell knows its inline size then, and its block size, which size containment decides
+// without its content. A box that breaks is queried by its box unbroken, of which the shell's block size, less its
+// edges, is the content box in each fragment. A box whose inline size math layout finds is sized by its content even
+// under containment, which gives it its contained size only after, and is queried in no axis (PrLayoutQueryState).
+void styleContents(LayoutState& state, const Shell& s) {
+    const PrLayoutBoxStyle& box = *s.box;
+    PrLayoutQueryState query{};
+    if (!s.mathSized && box.containInline) {
+        const LayoutBlockAxis& axis = s.axis;
+        LayoutLogicalSize content{s.contentSpace.containing.inlineSize, kLayoutUnitZero};
+        LayoutLogicalSize known{layoutUnit(1), kLayoutUnitZero};
+        if (box.containerType == PrLayoutContainerType_Size && box.containBlock) {
+            known.blockSize = layoutUnit(1);
+            if (layoutIsDefinite(axis.size))
+                content.blockSize = layoutUnitMax(kLayoutUnitZero, axis.size - axis.edges);
+            else if (axis.contains)
+                content.blockSize = axis.contained;
+        }
+        LayoutMode mode = s.content.mode;
+        query.contentBox = layoutPhysicalSize(mode, content);
+        PrLayoutVec axes = layoutPhysicalSize(mode, known);
+        query.axes = PrLayoutQueryAxisFlags((axes.x.raw != 0 ? PrLayoutQueryAxisFlag_Width : 0) |
+            (axes.y.raw != 0 ? PrLayoutQueryAxisFlag_Height : 0));
+    }
+    layoutStyleContents(state.tree, s.node, query);
+}
+
 // Lays out the block-level box `node` in `space`: a block container, a flex or grid container, or a table. If
 // `anonymous` is given, it lays out instead the anonymous box of that style that wraps the siblings from `node` through
 // `runLast`. If `node` is text or a line break, the box is the anonymous block of a flex item that wraps the run of
@@ -1183,12 +1393,18 @@ LayoutResult containerPass(LayoutState& state, LayoutNodeIndex node, const Layou
         const LayoutRequests* PR_NULLABLE requests, LayoutReads* PR_NULLABLE reads, LayoutMeasurement* PR_NULLABLE measure,
         LayoutMeasureKind kind, LayoutNodeIndex runLast, const PrLayoutBoxStyle* PR_NULLABLE anonymous,
         PrLayoutScrollFlags scrollbars) {
+#if PR_ASSERTIONS
+    if (state.tree->relocatesEachBox)
+        layoutTreeRelocateTables(state.tree);
+#endif
     bool readsBefore = state.readsFallback;
     state.readsFallback = false;
     Shell s;
     shellOf<kMath>(state, s, node, space, requests, runLast, anonymous, scrollbars);
     const PrLayoutBoxStyle& box = *s.box;
     LayoutMode mode = s.content.mode;
+    if (anonymous == nullptr && layoutIsSizeContainer(box) && state.tree->styler.styleContents != nullptr)
+        styleContents(state, s);
     PR_ASSERT(space.bfc == nullptr || anonymous != nullptr ||
         !layoutEstablishesContext(state.tree, node, box, LayoutOuterMode{space.mode, kLayoutFontGroupNone}));
 
@@ -1205,7 +1421,9 @@ LayoutResult containerPass(LayoutState& state, LayoutNodeIndex node, const Layou
         return buildFragment(state, s, mark, content, measure != nullptr, lines);
     };
     LayoutResult result{};
-    result.start = layoutStrut(s.e.margin[LayoutSide_BlockStart]);
+    // An unforced break before the box truncates its block-start margin (LayoutMarginChain::truncates).
+    bool truncated = s.space->bfc != nullptr && s.space->bfc->chain.truncates;
+    result.start = truncated ? LayoutStrut{} : layoutStrut(s.e.margin[LayoutSide_BlockStart]);
     result.end = layoutStrut(s.e.margin[LayoutSide_BlockEnd]);
     switch (s.children) {
         case LayoutChildren_Flow: {
@@ -1225,7 +1443,7 @@ LayoutResult containerPass(LayoutState& state, LayoutNodeIndex node, const Layou
             result.unplaced = flow.unplaced;
             PR_ASSERT(space.fragmentation != nullptr || flow.token == nullptr);
             if (space.fragmentation != nullptr)
-                result.token = fragmentedEnd(s, flow, content);
+                result.token = fragmentedEnd(state, s, flow, content);
             if (kMath && s.mathToken)
                 fragment = mathContent(state, s, mark, content, measure != nullptr);
             else
@@ -1266,6 +1484,13 @@ LayoutResult containerPass(LayoutState& state, LayoutNodeIndex node, const Layou
             break;
         }
     }
+    // A box that breaks inside ends at the break, so its block-end margins and those that collapse through its
+    // block-end edge adjoin the break, and are truncated (css-break-4/#break-margins). A box that ends before the
+    // break, whose content alone crosses it, keeps them, as does one that a clamp ends whole.
+    const LayoutFragmentainer* fragmentainer = layoutSpaceFragmentainer(space);
+    bool breaks = result.token != nullptr && !result.token->overflowed && !result.token->cut;
+    if (breaks && fragmentainer != nullptr && layoutBreakTruncatesMargins(fragmentainer->kind))
+        result.end = LayoutStrut{};
     // The fallback that the content of a scroll container reads comes from the container's own sizes, read here, and
     // from the size of the initial containing block, which no space carries.
     bool readsFallback = state.readsFallback;
@@ -1329,8 +1554,11 @@ LayoutResult containerPass(LayoutState& state, LayoutNodeIndex node, const Layou
             layoutFragmentSetOverflow(state.tree, fragment);
     }
     fragment->box.containingInline = space.containing.inlineSize;
-    if (space.fragmentation != nullptr && s.anonymous == nullptr && measure == nullptr)
-        markBroken(state, s, fragment, result.token != nullptr);
+    if (space.fragmentation != nullptr && s.anonymous == nullptr && measure == nullptr) {
+        markBroken(s, fragment, breaks);
+        if (result.token != nullptr && result.token->cut)
+            fragment->flags |= LayoutFragmentFlag_ClampCut;
+    }
     result.fragment = fragment;
     exportBaselines(state, s.node, space, box, mode, content.blockSize, content.edges, result);
     layoutFragmentSetBaselines(fragment, content.edges[LayoutBaselineEdge_First],
@@ -1355,9 +1583,8 @@ PR_NOINLINE LayoutResult layoutContainerOf(LayoutState& state, LayoutNodeIndex n
         const LayoutRequests* PR_NULLABLE requests, LayoutReads* PR_NULLABLE reads, LayoutMeasurement* PR_NULLABLE measure,
         LayoutMeasureKind kind, LayoutNodeIndex runLast, const PrLayoutBoxStyle* PR_NULLABLE anonymous) {
     LayoutTree* tree = state.tree;
-    LayoutTreeNode& n = tree->nodes.data[node];
     const PrLayoutBoxStyle* box = anonymous;
-    if (box == nullptr && layoutKindIsElement(n.kind))
+    if (const LayoutTreeNode& n = layoutTreeNode(tree, node); box == nullptr && layoutKindIsElement(n.kind))
         box = &layoutBoxStyle(state.styles, n.style);
     if (box == nullptr || !layoutIsScrollContainer(*box) || node == tree->root)
         return containerPass<kMath>(state, node, space, requests, reads, measure, kind, runLast, anonymous, 0);
@@ -1409,10 +1636,14 @@ PR_NOINLINE LayoutResult layoutContainerOf(LayoutState& state, LayoutNodeIndex n
                 // The box's intrinsic sizes measured the room of the scrollbars that it started with. The layout checks
                 // them against all that it shows once it ends (prLayoutTreeLayout). Each layout of the box in one
                 // layout of the tree adds the inline-axis scrollbars that it shows. A layout that sizes the box
-                // otherwise than by its content decides the block-axis scrollbar.
+                // otherwise than by its content decides the block-axis scrollbar. The content's layout may have grown
+                // the nodes (layoutStyleContents), so the node is found again.
+                LayoutTreeNode& n = tree->nodes.data[node];
                 bool again = n.scrollbarsLayout == tree->layoutParity;
-                if (!again)
-                    tree->resettled.push(LayoutScrollbarStart{node, layoutStartScrollbars(tree, node, *box)});
+                if (!again) {
+                    PrLayoutScrollFlags start = layoutStartScrollbars(tree, node, *box);
+                    tree->resettled.push(LayoutScrollbarStart{layoutNodeName(tree, node), start});
+                }
                 PrLayoutScrollFlags hint = PrLayoutScrollFlags(n.scrollbars);
                 PrLayoutScrollFlags inlineAxis = PrLayoutScrollFlags(blockAxis ^ 3u);
                 PrLayoutScrollFlags inlineBars = PrLayoutScrollFlags(overflowed & inlineAxis);
@@ -1491,13 +1722,20 @@ PR_NOINLINE LayoutResult layOut(LayoutState& state, LayoutNodeIndex node, const 
     // In flow in a context, what the box reads of the context is added to the reads of its parent, and becomes the
     // dependencies of its cache entry.
     LayoutReads reads = layoutReadsBegin(*space.bfc->containing.exclusions);
+    bool readsClampBefore = state.readsClamp;
+    state.readsClamp = false;
     result = layoutContainer(state, node, space, nullptr, &reads, nullptr);
+    bool readsClamp = state.readsClamp;
+    state.readsClamp = readsClampBefore || readsClamp;
     if (layoutResultStopped(result))
         return result;
     layoutReadsMerge(*space.bfc->containing.reads, reads);
     ++state.stats->blocksLaidOut;
-    // A result that holds floats not yet placed is laid out again once its parent knows where they go.
-    if (result.unplaced == 0)
+    // A result that holds floats not yet placed is laid out again once its parent knows where they go. A result laid
+    // out for a clamp holds only for it.
+    if (readsClamp)
+        layoutCacheKeepsNoResult(state, node);
+    else if (result.unplaced == 0)
         layoutCacheStore(state, node, space, nullptr, result, &reads);
     return result;
 }
@@ -1597,7 +1835,7 @@ LayoutMeasurement measure(LayoutState& state, LayoutNodeIndex node, const Layout
     if (handed && state.reuse) {
         LayoutScratch& scratch = *state.scratch;
         scratch.handoffIndex.insert(KeyIndex::hashOf(node), scratch.handoffs.count);
-        scratch.handoffs.push(LayoutHandoff{node, layoutStoredSpace(container), requests, result});
+        scratch.handoffs.push(LayoutHandoff{node, layoutStoredSpace(container), requests, result, state.tree->edits});
     }
     else
         layoutFragmentRelease(result.fragment);
@@ -1607,68 +1845,95 @@ LayoutMeasurement measure(LayoutState& state, LayoutNodeIndex node, const Layout
 // ---------------------------------------------------------------------------------------------------------------------
 // The initial containing block and pages
 
-// Lays out the root in a viewport of `extent` with `scrollbars`, which take room at `gutters` of the viewport, and
-// returns a fragment of the viewport that holds it (viewportOf).
-LayoutFragment* viewportPass(LayoutState& state, uint32_t root, PrLayoutVec extent, PrLayoutScrollFlags scrollbars,
-        LayoutSideFlags gutters) {
-    // The root is a block box whatever its display (css-display-4/#root). It is laid out in the initial containing
-    // block, whose writing mode is the root's (css-writing-modes-4/#principal-flow). The initial containing block, and
-    // the viewport that fixed boxes are laid out in, are the scrollport, which the room for the scrollbars leaves out.
-    LayoutMode mode = layoutOwnMode(state.tree, root);
-    PrLayoutRect port = layoutGuttersInset(layoutRectAt(kLayoutVecZero, extent), gutters,
-        layoutScrollbarRoom(state.tree, layoutBoxStyle(state.styles, layoutTreeNode(state.tree, root).style)));
+// Lays out the root in a viewport of `extent` whose scrollport, the initial containing block, is `port` in the writing
+// mode `mode`, with `scrollbars`, which take room at `gutters` of the viewport, and returns a fragment of the viewport
+// that holds it (viewportOf, layoutTopLayer).
+LayoutFragment* viewportPass(LayoutState& state, uint32_t root, PrLayoutVec extent, PrLayoutRect port, LayoutMode mode,
+        PrLayoutScrollFlags scrollbars, LayoutSideFlags gutters) {
+    // The initial containing block, and the viewport that fixed boxes are laid out in, are the scrollport, which the
+    // room for the scrollbars leaves out.
     PrLayoutVec corner{port.left, port.top};
     PrLayoutVec outer = extent;
     extent = PrLayoutVec{layoutRectWidth(port), layoutRectHeight(port)};
     LayoutLogicalSize initial = layoutLogicalSize(mode, extent);
-    LayoutSpace space{
-        .mode = mode,
-        .available = initial.inlineSize,
-        .percentInline = initial.inlineSize,
-        .percentBlock = initial.blockSize,
-        .containing = initial,
-        .blockLimit = layoutUnit(-1),
-        .fallback = extent,
-    };
-    LayoutResult result = layoutBlock(state, root, space);
     const PrLayoutBoxStyle& box = layoutBoxStyle(state.styles, layoutTreeNode(state.tree, root).style);
-    LayoutLogicalSize size = layoutLogicalSize(mode, result.fragment->extent);
-    LayoutLogicalOffset offset{result.marginInlineStart, layoutStrutSize(result.start)};
-    // A root that floats shrinks to fit, and goes to its own side of the initial containing block
-    // (CSS2/#float-position).
-    if (box.floating != PrLayoutFloat_None && box.display != PrLayoutDisplay_None) {
-        PrLayoutFloat floating = box.floating;
-        bool ltr = mode.direction == PrTextDirection_Ltr;
-        bool end = floating == PrLayoutFloat_InlineEnd || (floating == PrLayoutFloat_Right && ltr) ||
-            (floating == PrLayoutFloat_Left && !ltr);
-        if (end) {
-            LayoutEdges e = layoutEdgesFromBox(state.styles, layoutLogicalBox(box, mode), initial.inlineSize);
-            offset.inlineOffset = initial.inlineSize - size.inlineSize - e.margin[LayoutSide_InlineEnd];
+    const LayoutFragment* fragment = nullptr;
+    PrLayoutVec at{};
+    // What the viewport scrolls through besides what the root reaches: the margin box of a root in flow, from the
+    // origin of the principal writing mode, or the border box of a box out of flow.
+    PrLayoutRect reach{};
+    if (layoutIsOutOfFlow(state.tree, root)) {
+        // A box of the top layer is placed by its insets in the initial containing block, from a static position at its
+        // start corner (css-position-4/#top-styling).
+        LayoutPending pending{
+            .node = root,
+            .at = kLayoutVecZero,
+            .edges = layoutStaticEdges(mode),
+            .inLines = false,
+            .fixed = box.position == PrLayoutPosition_Fixed,
+            .running = false,
+        };
+        pending.at = PrLayoutVec{
+            (pending.edges & LayoutStaticEdge_Right) != 0 ? extent.x : kLayoutUnitZero,
+            (pending.edges & LayoutStaticEdge_Bottom) != 0 ? extent.y : kLayoutUnitZero,
+        };
+        LayoutChild placed = layoutAbsolute(state, pending,
+            LayoutAbsoluteBlock{.rect = layoutRectAt(kLayoutVecZero, extent), .mode = mode, .fallback = extent});
+        fragment = placed.fragment;
+        at = placed.offset;
+        reach = layoutRectAt(at, fragment->extent);
+    } else {
+        // The root is a block box whatever its display (css-display-4/#root), laid out in the initial containing block.
+        LayoutSpace space{
+            .mode = mode,
+            .available = initial.inlineSize,
+            .percentInline = initial.inlineSize,
+            .percentBlock = initial.blockSize,
+            .containing = initial,
+            .blockLimit = layoutUnit(-1),
+            .fallback = extent,
+        };
+        LayoutResult result = layoutBlock(state, root, space);
+        fragment = result.fragment;
+        LayoutLogicalSize size = layoutLogicalSize(mode, fragment->extent);
+        LayoutLogicalOffset offset{result.marginInlineStart, layoutStrutSize(result.start)};
+        // A root that floats shrinks to fit, and goes to its own side of the initial containing block
+        // (CSS2/#float-position).
+        if (box.floating != PrLayoutFloat_None && box.display != PrLayoutDisplay_None) {
+            PrLayoutFloat floating = box.floating;
+            bool ltr = mode.direction == PrTextDirection_Ltr;
+            bool end = floating == PrLayoutFloat_InlineEnd || (floating == PrLayoutFloat_Right && ltr) ||
+                (floating == PrLayoutFloat_Left && !ltr);
+            if (end) {
+                LayoutEdges e = layoutEdgesFromBox(state.styles, layoutLogicalBox(box, mode), initial.inlineSize);
+                offset.inlineOffset = initial.inlineSize - size.inlineSize - e.margin[LayoutSide_InlineEnd];
+            }
         }
+        at = layoutPhysicalOffset(mode, offset + layoutRelativeOffset(state.styles, box, space), size, initial);
+        // Scrolling starts from the corner of the initial containing block that is the origin of the principal writing
+        // mode.
+        LayoutLogicalSize margins{
+            offset.inlineOffset + size.inlineSize,
+            layoutStrutSize(result.start) + size.blockSize + layoutStrutSize(result.end),
+        };
+        reach = layoutRectAt(layoutPhysicalOffset(mode, kLayoutLogicalOffsetZero, margins, initial),
+            layoutPhysicalSize(mode, margins));
     }
-    PrLayoutVec at = layoutPhysicalOffset(mode, offset + layoutRelativeOffset(state.styles, box, space), size, initial);
     // Holds the boxes out of flow that no box in the root holds, after the root: absolutely positioned boxes in the
     // initial containing block, and fixed boxes in the viewport (css-position-3/#def-cb).
     RawArray<LayoutChild> held;
-    layoutViewportHold(state, result.fragment, at, extent, mode, held);
+    layoutViewportHold(state, fragment, at, extent, mode, held);
     LayoutFragment* viewport = layoutFragmentCreate(LayoutFragmentKind_Box, kPrLayoutNodeNone, 1 + held.count);
     viewport->extent = outer;
     viewport->overflow = layoutRectAt(kLayoutVecZero, extent);
     viewport->box.scrollbars = scrollbars;
     viewport->box.gutters = gutters;
-    viewport->children[0] = LayoutChild{result.fragment, at + corner};
+    viewport->children[0] = LayoutChild{fragment, at + corner};
     for (uint32_t i = 0; i < held.count; ++i)
         viewport->children[1 + i] = LayoutChild{held.data[i].fragment, held.data[i].offset + corner};
     layoutFragmentSummarize(viewport);
-    // The viewport scrolls through the margin box of the root and what the root reaches without clipping. Scrolling
-    // starts from the corner of the initial containing block that is the origin of the principal writing mode.
-    LayoutLogicalSize margins{
-        offset.inlineOffset + size.inlineSize,
-        layoutStrutSize(result.start) + size.blockSize + layoutStrutSize(result.end),
-    };
-    PrLayoutRect reach = layoutRectAt(layoutPhysicalOffset(mode, kLayoutLogicalOffsetZero, margins, initial),
-        layoutPhysicalSize(mode, margins));
-    reach = layoutRectUnion(reach, layoutRectMoved(result.fragment->overflow, at));
+    // The viewport scrolls through the root and what the root reaches without clipping.
+    reach = layoutRectUnion(reach, layoutRectMoved(fragment->overflow, at));
     // The parts of a fixed box that lie outside the viewport cannot be scrolled to.
     for (uint32_t i = 0; i < held.count; ++i) {
         const LayoutFragment* f = held.data[i].fragment;
@@ -1694,11 +1959,35 @@ LayoutFragment* viewportPass(LayoutState& state, uint32_t root, PrLayoutVec exte
     return viewport;
 }
 
-// Lays out the root in a viewport of `extent`, and returns a fragment of the viewport that holds it. The viewport takes
-// its scrollbars from the root's overflow, and its room for them from the root's scrollbar-width and scrollbar-gutter
-// (css-overflow-3/#overflow-propagation, #scrollbar-gutter-property). It settles them as a scroll container's layout
-// does (layoutContainerOf), from the scrollbars that it showed in the tree's last layout.
-LayoutFragment* viewportOf(LayoutState& state, uint32_t root, PrLayoutVec extent) {
+// Lays out each box of `topLayer` in the initial containing block that is `port` of a viewport of `extent`, in the
+// principal writing mode `mode`, writing a fragment of the viewport for each to `laid`. Adds the scrollable overflow of
+// those that are not fixed to that of `scrolled`, the viewport that scrolls through them, if there is one.
+void topLayerOf(LayoutState& state, PrLayoutVec extent, PrLayoutRect port, LayoutMode mode,
+        LayoutFragment* PR_NULLABLE scrolled, Span<const LayoutTopLayerBox> topLayer,
+        Span<const LayoutFragment* PR_NULLABLE> laid) {
+    PR_ASSERT(laid.count() == topLayer.count());
+    for (uint32_t i = 0; i < topLayer.count(); ++i) {
+        LayoutNodeIndex node = topLayer[i].node;
+        laid[i] = viewportPass(state, node, extent, port, mode, 0, 0);
+        if (scrolled != nullptr && !layoutIsFixed(state.tree, node))
+            scrolled->overflow = layoutRectUnion(scrolled->overflow, laid[i]->overflow);
+    }
+}
+
+// Releases the fragments that topLayerOf wrote.
+void releaseTopLayer(Span<const LayoutFragment* PR_NULLABLE> laid) {
+    for (const LayoutFragment* fragment : laid)
+        layoutFragmentRelease(fragment);
+}
+
+// Lays out the root, and its top layer (topLayerOf), in a viewport of `extent`, and returns a fragment of the viewport
+// that holds the root. The viewport takes its scrollbars from the overflow of both, and its room for them from the
+// root's scrollbar-width and scrollbar-gutter (css-overflow-3/#overflow-propagation, #scrollbar-gutter-property). It
+// settles them as a scroll container's layout does (layoutContainerOf), from the scrollbars that it showed in the
+// tree's last layout.
+LayoutFragment* viewportOf(LayoutState& state, uint32_t root, PrLayoutVec extent, Span<const LayoutTopLayerBox> topLayer,
+        Span<const LayoutFragment* PR_NULLABLE> laid) {
+    PR_ASSERT(root != kPrLayoutNodeNone || topLayer.count() == 0);
     if (root == kPrLayoutNodeNone) {
         LayoutFragment* viewport = layoutFragmentCreate(LayoutFragmentKind_Box, kPrLayoutNodeNone, 0);
         viewport->extent = extent;
@@ -1707,18 +1996,22 @@ LayoutFragment* viewportOf(LayoutState& state, uint32_t root, PrLayoutVec extent
     }
     LayoutTree* tree = state.tree;
     const PrLayoutBoxStyle& box = layoutBoxStyle(state.styles, layoutTreeNode(tree, root).style);
+    // The initial containing block's writing mode is the root's (css-writing-modes-4/#principal-flow).
     LayoutMode mode = layoutOwnMode(tree, root);
+    PrLayoutUnit room = layoutScrollbarRoom(tree, box);
     // Only the tree's root scrolls in the viewport. Another root is laid out alone in its containing block.
     bool scrolls = root == tree->root && !tree->viewportScrollbarsHidden;
     PrLayoutScrollFlags scrollbars = scrolls ? layoutScrollbarsShown(box, tree->viewportScrollbars) : 0;
     for (uint32_t pass = 0;; ++pass) {
         LayoutSideFlags gutters = scrolls ? layoutGutterSides(tree, box, mode, scrollbars) : 0;
-        LayoutFragment* viewport = viewportPass(state, root, extent, scrollbars, gutters);
+        PrLayoutRect port = layoutGuttersInset(layoutRectAt(kLayoutVecZero, extent), gutters, room);
+        LayoutFragment* viewport = viewportPass(state, root, extent, port, mode, scrollbars, gutters);
+        topLayerOf(state, extent, port, mode, viewport, topLayer, laid);
         if (!scrolls)
             return viewport;
         PrLayoutScrollFlags needed = scrollbars;
         if (pass != 2) {
-            PrLayoutRect port = layoutViewportPort(tree, viewport);
+            port = layoutViewportPort(tree, viewport);
             PrLayoutRect content = layoutViewportContent(tree, viewport);
             needed = layoutScrollbarsShown(box,
                 layoutOverflowing(PrLayoutVec{layoutRectWidth(port), layoutRectHeight(port)}, content));
@@ -1728,6 +2021,7 @@ LayoutFragment* viewportOf(LayoutState& state, uint32_t root, PrLayoutVec extent
             if (pass == 0 && scrollbars != fixed &&
                     layoutFitsWithoutRoom(layoutRectAt(kLayoutVecZero, viewport->extent), port, content)) {
                 layoutFragmentRelease(viewport);
+                releaseTopLayer(laid);
                 scrollbars = fixed;
                 continue;
             }
@@ -1739,6 +2033,7 @@ LayoutFragment* viewportOf(LayoutState& state, uint32_t root, PrLayoutVec extent
             return viewport;
         }
         layoutFragmentRelease(viewport);
+        releaseTopLayer(laid);
         scrollbars = needed;
     }
 }
@@ -1851,8 +2146,9 @@ void paginate(LayoutState& state, uint32_t root, RawArray<LayoutChild>& pages, R
             .end = layoutUnitMax(initial.blockSize - marginStart, layoutUnitPx(1)),
             .kind = LayoutFragmentainerKind_Page,
             .atTop = true,
+            .flowAtTop = true,
         };
-        LayoutFragmentation fragmentation{&page, resume};
+        LayoutFragmentation fragmentation{.fragmentainer = &page, .resume = resume};
         LayoutSpace space{
             .mode = mode,
             .available = initial.inlineSize,
@@ -2100,12 +2396,8 @@ LayoutResult layoutBlockFragmented(LayoutState& state, LayoutNodeIndex node, con
         return requests != nullptr ? layoutFinal(state, node, whole, *requests) : layoutBlock(state, node, whole);
     }
     ++state.stats->blocksLaidOut;
-    // A box laid out across fragmentainers keeps no result, so its marks would outlast the layout that took its changes
-    // in. Its cache entry is from before those changes, if it has any.
-    if (state.reuse && layoutTreeNode(state.tree, node).dirty != 0) {
-        layoutCacheForget(state.tree->cache, node);
-        state.scratch->broken.push(node);
-    }
+    // A box laid out across fragmentainers keeps no result.
+    layoutCacheKeepsNoResult(state, node);
     if (space.bfc == nullptr)
         return layoutContainer(state, node, space, requests, nullptr, nullptr);
     LayoutReads reads = layoutReadsBegin(*space.bfc->containing.exclusions);
@@ -2128,14 +2420,14 @@ LayoutMeasurement layoutMeasure(LayoutState& state, LayoutNodeIndex node, const 
     uint32_t hash = KeyIndex::hashOf(node);
     uint32_t at = s.memoIndex.find(hash, [&](uint32_t i) {
         const LayoutMemo& memo = s.memos.data[i];
-        return memo.node == node && memo.kind >= kind && layoutRequestsEqual(memo.requests, requests) &&
-            sameSpace(memo.space, space);
+        return memo.node == node && memo.edits == state.tree->edits && memo.kind >= kind &&
+            layoutRequestsEqual(memo.requests, requests) && sameSpace(memo.space, space);
     });
     if (at != kHashMissing)
         return s.memos.data[at].answer;
     LayoutMeasurement answer = measure(state, node, space, requests, kind);
     s.memoIndex.insert(hash, s.memos.count);
-    s.memos.push(LayoutMemo{node, layoutStoredSpace(space), requests, kind, answer});
+    s.memos.push(LayoutMemo{node, layoutStoredSpace(space), requests, kind, answer, state.tree->edits});
     return answer;
 }
 
@@ -2149,11 +2441,16 @@ LayoutResult layoutFinal(LayoutState& state, LayoutNodeIndex node, const LayoutS
     });
     if (at == kHashMissing)
         return resultOf(state, node, space, &requests);
-    // A handoff that is taken leaves its slot, which no lookup finds again, and holds no fragment to release.
+    // A handoff that is taken or dropped leaves its slot, which no lookup finds again, and holds no fragment to
+    // release.
     LayoutHandoff& handoff = scratch.handoffs.data[at];
     LayoutResult result = handoff.result;
     handoff.result.fragment = nullptr;
     scratch.handoffIndex.erase(hash, at);
+    if (handoff.edits != state.tree->edits) {
+        layoutFragmentRelease(result.fragment);
+        return resultOf(state, node, space, &requests);
+    }
     layoutCacheStore(state, node, ownSpace(state, node, space), &requests, result, nullptr);
     ++state.stats->handoffsTaken;
     return result;
@@ -2195,14 +2492,25 @@ void layoutEndLayout(LayoutState& state) {
 // ---------------------------------------------------------------------------------------------------------------------
 // The initial containing block
 
-const LayoutFragment* layoutViewport(LayoutState& state, uint32_t root, PrLayoutVec extent) {
+const LayoutFragment* layoutViewport(LayoutState& state, uint32_t root, PrLayoutVec extent,
+        Span<const LayoutTopLayerBox> topLayer, Span<const LayoutFragment* PR_NULLABLE> laid) {
     LayoutTree* tree = state.tree;
     if (root == kPrLayoutNodeNone || root != tree->root || tree->pagination.box == nullptr) {
         if (root == tree->root && state.reuse)
             tree->pages.clear();
-        return viewportOf(state, root, extent);
+        return viewportOf(state, root, extent, topLayer, laid);
     }
-    return pagesOf(state, root, extent);
+    // Pages lay the top layer out in the extent of their own fragment, in the root's writing mode
+    // (css-writing-modes-4/#principal-flow), and do not scroll.
+    const LayoutFragment* pages = pagesOf(state, root, extent);
+    PrLayoutRect port = layoutRectAt(kLayoutVecZero, pages->extent);
+    topLayerOf(state, pages->extent, port, layoutOwnMode(tree, root), nullptr, topLayer, laid);
+    return pages;
+}
+
+PrLayoutAlignment layoutJustifyItems(const LayoutState& state, LayoutNodeIndex node) {
+    const LayoutTreeNode& n = layoutTreeNode(state.tree, node);
+    return n.justifiesItems ? layoutFlexStyle(state.styles, n.style).justifyItems : PrLayoutAlignment_Normal;
 }
 
 } // namespace pr_impl

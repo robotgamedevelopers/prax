@@ -24,6 +24,19 @@ SHELL = wpt.SHELL
 SHARDS = 3
 load_tests = shards.load_tests
 
+# How long past its own deadline (--timeout) a run of the shell may take before a test calls it hung, in seconds. The
+# shell ends a run at its deadline itself, so the bound only catches a shell that does not, and comes well after the
+# deadline, which a loaded machine reaches late.
+HUNG = 60
+
+
+def run_shell(arguments):
+    """Runs the shell with `arguments`, and returns the finished process."""
+    timeout = 0
+    if "--timeout" in arguments:
+        timeout = int(arguments[arguments.index("--timeout") + 1]) / 1000
+    return subprocess.run([SHELL, *arguments], capture_output=True, encoding="utf-8", timeout=timeout + HUNG)
+
 
 def box(kind, payload):
     return struct.pack(">I", 8 + len(payload)) + kind + payload
@@ -32,9 +45,13 @@ def box(kind, payload):
 def mp4(seconds, width, height):
     """Returns a movie of `seconds` whose only track is a video of `width` by `height`, as its boxes declare."""
     header = bytes(4) + bytes(8) + struct.pack(">II", 1000, int(seconds * 1000)) + bytes(80)
-    track = bytes(4) + bytes(72) + struct.pack(">II", width << 16, height << 16)
+    track = bytes(4) + bytes(8) + struct.pack(">I", 1) + bytes(60) + struct.pack(">II", width << 16, height << 16)
+    media = bytes(4) + bytes(8) + struct.pack(">II", 1000, 0) + bytes(4)
     handler = bytes(8) + b"vide" + bytes(12)
-    trak = box(b"trak", box(b"tkhd", track) + box(b"mdia", box(b"hdlr", handler)))
+    entries = bytes(4) + struct.pack(">I", 1) + box(b"mp4v", bytes(78))
+    stbl = box(b"minf", box(b"stbl", box(b"stsd", entries)))
+    mdia = box(b"mdia", box(b"mdhd", media) + box(b"hdlr", handler) + stbl)
+    trak = box(b"trak", box(b"tkhd", track) + mdia)
     return box(b"ftyp", b"isom" + bytes(4)) + box(b"moov", box(b"mvhd", header) + trak)
 
 
@@ -107,7 +124,7 @@ class HtmlHostTests(unittest.TestCase):
         page = root / "pages" / "test.html"
         page.parent.mkdir(exist_ok=True)
         page.write_text(source)
-        return subprocess.run([SHELL, *options, "--html", str(page)], capture_output=True, encoding="utf-8", timeout=10)
+        return run_shell([*options, "--html", str(page)])
 
     def run_audio(self, root, tones, script, attributes=""):
         """Runs a page with an audio element of `tones`, which `script` drives, and returns what the page played. The
@@ -305,6 +322,27 @@ class HtmlHostTests(unittest.TestCase):
             self.assertIn("<title>T</title>", drawing)
             self.assertIn('aria-label="Heading"', drawing)
 
+    def test_markdown_is_titled_by_its_heading_and_takes_the_content_language_it_is_served_with(self):
+        with tempfile.TemporaryDirectory() as directory:
+            page = Path(directory) / "notes.md"
+            page.write_text("# Field *notes*\n\nText.\n")
+            pdf = Path(directory) / "notes.pdf"
+            result = subprocess.run([SHELL, "--content-language", "en-GB", "--pdf", str(pdf), "--html", str(page)],
+                                    capture_output=True, encoding="utf-8", timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            written = pdf_text(pdf.read_bytes())
+            self.assertIn(b"/Lang (en-GB)", written)
+            self.assertIn(b"/Title (Field notes)", written)
+            # Without one, the document declares no language.
+            result = subprocess.run([SHELL, "--pdf", str(pdf), "--html", str(page)], capture_output=True,
+                                    encoding="utf-8", timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(b"/Lang", pdf_text(pdf.read_bytes()))
+            # A page at a URL takes its Content-Language from its response.
+            result = subprocess.run([SHELL, "--content-language", "en", "--html", "https://example.com/"],
+                                    capture_output=True, encoding="utf-8", timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+
     def test_a_printed_page_is_written_as_the_pages_of_its_page_boxes(self):
         with tempfile.TemporaryDirectory() as directory:
             pdf = Path(directory) / "page.pdf"
@@ -470,6 +508,47 @@ class HtmlHostTests(unittest.TestCase):
             self.assertEqual(result.returncode, 124, result.stderr)
             self.assertIn("fetches while the virtual clock stood", result.stderr)
             self.assertLess(time.monotonic() - start, 10)
+
+    def test_each_document_that_replaces_a_frames_document_takes_a_frame_on_the_virtual_clock(self):
+        # The frame's load handler navigates it again, 60 times, to a document that needs no fetch, so only the commits
+        # move the clock, and each that replaces a document moves it a frame's interval.
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_page(Path(directory),
+                                   "<!doctype html><iframe></iframe><script>\n"
+                                   "const frame = document.querySelector('iframe'); let loads = 0;\n"
+                                   "frame.onload = () => { if (++loads < 61) frame.src = 'about:blank';\n"
+                                   "  else print(performance.now()); };\n"
+                                   "frame.src = 'about:blank';</script>", "--virtual-time")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertGreaterEqual(float(result.stdout), 60 * 1000 / 60)
+            self.assertLess(float(result.stdout), 60 * (1000 / 60 + 2))
+
+    def test_a_chain_of_timers_at_no_delay_moves_the_virtual_clock_to_the_timers_that_wait(self):
+        # Each timer sets the next from a promise's reaction, which no nesting clamps, so only the tasks move the clock.
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_page(Path(directory),
+                                   "<!doctype html><script>let spins = 0;\n"
+                                   "const spin = () => new Promise(resolve => setTimeout(resolve, 0)).then(() => {\n"
+                                   "  if (++spins < 5000) spin(); });\n"
+                                   "spin(); setTimeout(() => print(spins), 2000);</script>", "--virtual-time")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # The first thousand tasks take no time, and each after them a millisecond, less what the page's own start
+            # takes.
+            self.assertGreater(int(result.stdout), 2950)
+            self.assertLessEqual(int(result.stdout), 3000)
+
+    def test_pages_whose_own_work_moves_the_virtual_clock_past_its_deadline_end_at_it(self):
+        # No wait comes before the deadline, since each message posts the next, and a chain of tasks moves the clock.
+        # The deadline on the system's clock is far past the time that the tasks up to the virtual one take, which are
+        # cheap: a chain of loads that moves the clock as far takes a debug build most of that deadline.
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_page(Path(directory),
+                                   "<!doctype html><script>\n"
+                                   "const channel = new MessageChannel();\n"
+                                   "channel.port1.onmessage = () => channel.port2.postMessage(0);\n"
+                                   "channel.port2.postMessage(0);</script>", "--virtual-time", "--timeout", "10000")
+            self.assertEqual(result.returncode, 124, result.stderr)
+            self.assertNotIn("timing:", result.stderr)
 
     def test_a_javascript_url_decodes_invalid_utf8_as_replacement_characters(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -690,6 +769,23 @@ class HtmlHostTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.splitlines(), ["1 0", "reply 4"])
 
+    def test_test_utils_gc_collects_the_heap_before_its_promise_resolves(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_page(Path(directory),
+                                   "<!doctype html><script>\n"
+                                   "print(Object.prototype.toString.call(TestUtils), Object.keys(window).includes("
+                                   "'TestUtils'), TestUtils.gc.length);\n"
+                                   "const weakRef = () => new WeakRef({});\n"
+                                   "const alive = ref => ref.deref() !== undefined;\n"
+                                   "setTimeout(async () => {\n"
+                                   "const ref = weakRef();\n"
+                                   "print(alive(ref));\n"
+                                   "await TestUtils.gc();\n"
+                                   "print(!alive(ref));\n"
+                                   "});</script>")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["[object TestUtils] false 0", "true", "true"])
+
     def test_structured_clone_keeps_graphs_and_rejects_what_it_cannot_serialize(self):
         with tempfile.TemporaryDirectory() as directory:
             result = self.run_page(Path(directory),
@@ -862,7 +958,7 @@ class HtmlHostTests(unittest.TestCase):
                 page = folder / "page.html"
                 page.write_text("<script type='module' src='entry.js'></script>")
                 arguments += ["--html", str(page)]
-            result = subprocess.run([SHELL, *arguments], capture_output=True, encoding="utf-8", timeout=10)
+            result = run_shell(arguments)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stderr, "")
             self.assertEqual(result.stdout.splitlines(), ["first", "second"])
@@ -1006,12 +1102,12 @@ class HtmlHostTests(unittest.TestCase):
                 "document.documentElement instanceof "
                 "SVGElement)</h:script><script><![CDATA[print(1 < 2 && "
                 "document.createElement('DIV').localName)]]></script></svg>")
-            result = subprocess.run([SHELL, "--html", str(page)], capture_output=True, encoding="utf-8", timeout=10)
+            result = run_shell(["--html", str(page)])
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.splitlines(), ["image/svg+xml true", "DIV"])
 
             page.write_text("<svg><a></svg>")
-            result = subprocess.run([SHELL, "--html", str(page)], capture_output=True, encoding="utf-8", timeout=10)
+            result = run_shell(["--html", str(page)])
             self.assertEqual(result.returncode, 1)
             self.assertIn("an end tag does not match the element it closes", result.stderr)
 

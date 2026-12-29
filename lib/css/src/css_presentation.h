@@ -16,7 +16,6 @@
 #include "pr/hash_index.h"
 #include "pr/layout_page.h"
 #include "pr/layout_scroller.h"
-#include "pr/layout_worker.h"
 #include "pr/mutex.h"
 #include "pr/raw_array.h"
 #include "pr/raw_string.h"
@@ -66,11 +65,13 @@ enum {
 };
 typedef uint8_t CssPresentationImageState;
 
-// Where the gradient stops and filter items of a projected image start in the presentation's scratch arrays. The arrays
-// move as they grow, so an image's pointers into them are set once every image of a value is resolved.
+// Where the gradient stops, filter items and cross-fade items of a projected image start in the presentation's scratch
+// arrays. The arrays move as they grow, so an image's pointers into them are set once every image of a value is
+// resolved.
 struct CssPresentationImageSpans {
     uint32_t stops;
     uint32_t filters;
+    uint32_t items;
 };
 
 // An image that a style names by URL (css-images-3/#url-notation), which paints once it has loaded.
@@ -195,11 +196,12 @@ struct CssCountingResume {
 
 // The pseudo-elements whose boxes the presentation generates, by index of CssPresentationEntry::pseudos, which is the
 // pseudo-element's CssPseudo less CssPseudo_Before.
-constexpr uint32_t kCssPresentationPseudos = 4;
+constexpr uint32_t kCssPresentationPseudos = 5;
 constexpr uint32_t kBeforePseudo = CssPseudo_Before - CssPseudo_Before;
 constexpr uint32_t kAfterPseudo = CssPseudo_After - CssPseudo_Before;
 constexpr uint32_t kMarkerPseudo = CssPseudo_Marker - CssPseudo_Before;
 constexpr uint32_t kFieldContentPseudo = CssPseudo_FieldContent - CssPseudo_Before;
+constexpr uint32_t kBackdropPseudo = CssPseudo_Backdrop - CssPseudo_Before;
 
 // What a typography group asks of shaping, or null for the shaper's defaults (CssPresentation::featureSets).
 struct CssPresentationFeatures {
@@ -224,11 +226,42 @@ struct CssPresentationFirsts {
 
     // The box of the first letter, an inline box or a float around the first-letter text, or none. It sits before
     // `letterSource`, the text box that the letter was taken from. `letterFull` is the text that box held before the
-    // letter was taken, and the box keeps the part of it after `letterEnd`.
+    // letter was taken. The letter's text is its part from `letterStart` to `letterEnd`, and the box keeps the part
+    // after `letterEnd`. No box shows the part before `letterStart`.
     PrLayoutNode letterBox;
     PrLayoutNode letterSource;
     RawArray<char> letterFull;
+    uint32_t letterStart;
     uint32_t letterEnd;
+};
+
+// A condition of an @container rule that the styles of a size query container's content evaluated against it
+// (CssContainerRead), with the truth that it gave at the container's size (CssPresentationEntry::querySize).
+struct CssPresentationQueryRead {
+    uint32_t condition;             // its index among the rule set's (CssRuleSet::containerConditions)
+    CssTruth truth;
+};
+
+// The styles before an update of a target that layout may restyle again in the update: an element in the flat subtree
+// of a size query container, or a pseudo-element of such a container. A change that a container query makes during
+// layout is part of the update's style change event (css-conditional-5/#animated-containers). So the styles before the
+// update are the before-change styles of each of the target's restyles in it (css-transitions-1/#before-change-style),
+// and its transitions and CSS animations are decided once, from them, as the update's layout settles. An interim style
+// starts, cancels and shows nothing.
+struct CssPresentationDeferredAnimation {
+    const PrDomNode* PR_NULLABLE target;       // an element or a pseudo-element; null once its entry is gone
+    const PrDomElement* PR_NULLABLE element;   // the target or the element that originates it, held (domNodeRetain)
+
+    // The target's base style and presented style before the update, null for a target that the update styled first.
+    const CssComputedStyle* PR_NULLABLE oldBase;
+    const CssComputedStyle* PR_NULLABLE old;
+
+    // The target's latest base style, and what its keyframes compute against, once a restyle in the update gave its
+    // animations a base style to restyle for; null before. Each style holds a reference.
+    const CssComputedStyle* PR_NULLABLE base;
+    const CssComputedStyle* PR_NULLABLE parent;
+    CssFontBases rootFont;
+    CssColorEnvironment environment;
 };
 
 // A node of the document that the presentation styled or generated a box for.
@@ -241,6 +274,7 @@ struct CssPresentationEntry {
 
     const CssComputedStyle* PR_NULLABLE base;  // style without animations if they change it, else null
     bool animated;                             // the element has a transition or a CSS animation
+    uint32_t deferredAnimation;                // 1 + its index among deferredAnimations, or 0 for none
     CssAnimateSideEffects sideEffects;         // what the element's animations require of its box
     bool boxed;                                // the node generates a box, as the last restyle said, and the tree has
                                                // the box once the box operations apply
@@ -262,6 +296,12 @@ struct CssPresentationEntry {
     // The pseudo-element's content read the display's headroom or the user's preferred scheme: the colors of an image
     // of its content, or the scheme that picks its marker image. A change to that state makes the content again.
     bool contentReadsOutside;
+
+    // The element's place in the presentation's `remembering`, plus one, or zero if it is not there, and the logical
+    // axes in which the style of its box asks for its last remembered size, as its record was last projected.
+    uint32_t rememberAt;
+    bool asksInline;
+    bool asksBlock;
 
     CssPresentationImageDrawing imageDrawing;           // how the replaced box's image content was last drawn
 
@@ -306,6 +346,30 @@ struct CssPresentationEntry {
     bool listItem;
 
     bool originates;                // the element has a ::first-line or ::first-letter style (CssPresentation::firsts)
+
+    // For a size query container: the size in px of its content box that layout last styled its content for, in the
+    // physical axes of `querySized` (CssContainerAncestor); the conditions that the styles of its content evaluated
+    // against it, since the rule set was built; and the physical axes whose size, or whether layout gives one, the
+    // container-relative lengths of its content read (CssContainerRead). A new size that changes none of the truths of
+    // those conditions and none of those axes restyles nothing.
+    PrVec2 querySize;
+    CssContainerAxisFlags querySized;
+    RawArray<CssPresentationQueryRead> queryReads;
+    CssContainerAxisFlags lengthAxes;
+    bool queriesSelf;               // a style of one of its pseudo-elements read its size
+
+    // For a size query container: a restyle that would have restyled every element of its flat subtree left them to
+    // layout, which gives the container its size first if it lays the container out (restyleContents), so that they are
+    // styled once, at that size. `contentsRematch` says that they also match again, and `contentsMade` that the restyle
+    // made the container's box, whose children's boxes are then all to be found.
+    bool contentsDeferred;
+    bool contentsRematch;
+    bool contentsMade;
+
+    // The element's style, or one of its pseudo-elements', evaluated a container query or a container-relative length,
+    // so a new size of a query container, or a change to which ancestors are query containers, may restyle it. It stays
+    // set for as long as the entry lives, which costs at most a restyle or a layout that changes nothing.
+    bool queries;
 };
 
 // A feature by which the descendants of an element that carry it are restyled at the next update. The features of one
@@ -398,6 +462,11 @@ struct CssPresentationTextFonts {
 // the status that the set has for the face.
 struct CssPresentationFontFace {
     PrCssFontFace* face;            // the entry holds a reference
+
+    // The root of the shadow tree whose sheets hold the face, whose family the set holds it in by the tree's name for
+    // the family (cssAppendTreeFamilyScope), or null for a face of the document's. A face of a sheet that several trees
+    // share has an entry in each.
+    const PrDomNode* PR_NULLABLE tree;
     uint64_t key;                   // the set's key for the face, unique for the life of the presentation
     PrCssFontFaceStatus status;
     bool described;                 // true if the set holds the face, because it names a family
@@ -421,20 +490,22 @@ struct CssPresentation {
 
     RawArray<CssPresentationFontFace> fontFaces;
     KeyIndex fontFaceKeys;          // `fontFaces` by their keys
-    KeyIndex fontFaceAddresses;     // `fontFaces` by the addresses of their faces
+    HashIndex fontFaceSources;      // `fontFaces` by their faces and trees
     uint64_t nextFontFaceKey;       // key for the next face, starting from 1
     uint64_t fontsVersion;          // the document's fonts version when the set was last brought up to date
 
-    // The number of the document's faces that had not started loading at the last sync, and the document's
-    // fontSetVersion at that time. A face that has started loading since then leaves the count too high, which delays
-    // nothing past the next sync.
+    // The number of the faces, the document's and its shadow trees', that had not started loading at the last sync, and
+    // the document's fontSetVersion at that time. A face that has started loading since then leaves the count too high,
+    // which delays nothing past the next sync.
     uint32_t unloadedFaces;
     uint64_t unloadedFacesVersion;
 
     PrLayoutTree* tree;
 
-    // What scrolls the tree's containers for the document (pr/layout_scroller.h).
+    // What scrolls the tree's containers for the document (pr/layout_scroller.h), and the time of the window's clock at
+    // the last step of its smooth scrolls, at which a smooth scroll starts, or absent before the first.
     PrLayoutScroller* scroller;
+    PrClockTime scrollTime;
 
     PrLayoutNode root;                            // the box of the document's root, which the viewport lays out, or
                                                   // none
@@ -468,13 +539,15 @@ struct CssPresentation {
     HashIndex imageIndex;                              // `images` by hash of the URL
     RawArray<CssPresentationImageFetch*> imageFetches; // fetches in flight, whose presentation its destruction clears
 
-    // Scratch: an element's background layers, their images' gradient stops and filter items, the sources that the
-    // filter items name, which the presentation holds a reference to until the tree holds its own, and where each
-    // layer's stops and items start.
+    // Scratch: an element's background layers, their images' gradient stops, filter items and cross-fade items, the
+    // sources that the filter items name, which the presentation holds a reference to until the tree holds its own,
+    // where each cross-fade item's stops and items start, and where each layer's start.
     RawArray<PrLayoutBackgroundLayer> backgroundLayers;
     RawArray<PrLayoutColorStop> backgroundStops;
     RawArray<PrLayoutFilter> imageFilters;
     RawArray<PrLayoutSource> imageSources;
+    RawArray<PrLayoutCrossFadeItem> crossFadeItems;
+    RawArray<CssPresentationImageSpans> crossFadeSpans;  // by index of the item
     RawArray<CssPresentationImageSpans> backgroundSpans; // by index of the layer
 
     // Scratch: an element's mask layers, where each layer's stops and filter items start, a basic shape's points, and a
@@ -499,12 +572,42 @@ struct CssPresentation {
     bool rulesStale;                         // the rule set is out of date, except for the rules a change restyles by
                                              // feature
     bool layoutStale;                        // an update changed styles or boxes that no layout has laid out since
+
+    // A layout's restyle of a size query container's content left an element of the top layer, or a ::backdrop, to the
+    // restyle after the layout. Their boxes are roots that the layout lays out apart from the container's, which the
+    // restyle may not make or erase while the layout runs (deferLayered).
+    bool layeredStale;
     PrLayoutVec laidOutIn;                   // the viewport that the last layout laid the tree out in
-    bool sceneStale;                         // a layout on the caller's thread changed what the last scene shows
     bool paintersStale;                      // a painter of the tree may have a new revision (PrLayoutPainter)
+    bool settling;                           // a rendering update settles the presentation (prCssPresentationSettle)
+
+    // A compositor shows the composited effects of the animations, which the styles leave out. A presentation that lays
+    // its tree out in pages composites none, as its pages come from its layout alone (cssPresentationSetPagination).
+    bool compositing;
+
     bool readsViewport;                      // a computed style resolved a length relative to the viewport's extent
+
+    // The ancestors that container queries select from, which the entries describe (nextAncestor), and whether a style
+    // has read the size of a query container (CssPresentationEntry::queries), without which no container's size or
+    // change restyles anything.
+    CssContainerSource containers;
+    bool queried;
+    bool countsSiblings;                     // a tree-counting function read the structure (css-values-5)
+
+    // Counts the siblings of the targets of keyframes whose values hold tree-counting functions, as the cascade's
+    // scratches count those of the elements that they style. It forgets when they do.
+    CssSiblingCounter keyframeSiblings;
+    CssMediaReads mediaReads;                // the media features that the media() tests of an if() read
+    CssMediaEnvironment mediaRead;           // the environment that they read, if any were read
     bool readsOutside;                       // an entry's readsOutside is set
     const PrDomNode* PR_NULLABLE projecting; // the node whose record is being projected, which an image waits on
+
+    // The logical axes in which the style of the last record projected asks for the last remembered size
+    // (css-sizing-4/#last-remembered), which the projection of an element's box reads as it ends.
+    bool asksInline;
+    bool asksBlock;
+    bool contentBoxed; // the box of the last record projected has a content box of its own: it is not an inline box
+                       // that is not atomic
 
     // True once a provider has refined the record of an element (CssBoxProvider::record). Until then, no change to the
     // document reaches a record beyond those that it restyles, so no provider is asked what a change reaches.
@@ -520,22 +623,14 @@ struct CssPresentation {
 
     bool mediaStale;                         // the media environment changed since the rule set's media queries were
                                              // answered
-    bool holding;                            // the last restyle held new content back for a later restyle
     PrCssPresentationStats stats;            // stats of the last update
+    PrCssPresentationStats sinceTaken;       // stats of the updates since cssPresentationTakeFrameStats last took them
     PrCssPresentationStats accrued;          // stats of the work done since the last update
-    double jobBudget;                        // target duration of a job, in milliseconds, or 0 for no limit
-    double jobRate;                          // new elements taken in per millisecond by the jobs so far
-    double restyleRate;                      // new elements taken in per millisecond by the restyles ahead of jobs so
-                                             // far
-    uint32_t newLeft;                        // new elements that the updates before the next job may still take in
-    uint32_t newTaken;                       // new elements taken in since the last job started
-    uint32_t jobTaken;                       // new elements that the last started job took in
     RawArray<PrLayoutNode> erasing;          // layout nodes whose nodes left the document, which the next update erases
-    RawArray<PrLayoutNode> unmapping;        // those of `erasing` removed while the agent's worker held the tree
 
-    // The nodes whose boxes changed in the restyles since the tree was last brought up to date. The presentation's own
-    // thread applies the changes while it holds the tree. A listed node may have left the document since, and the
-    // entry's own state says what applying it does.
+    // The nodes whose boxes changed in the restyles since the tree was last brought up to date, which the next update
+    // applies before it lays out. A listed node may have left the document since, and the entry's own state says what
+    // applying it does.
     RawArray<const PrDomNode*> boxQueue;
 
     // The queued nodes whose entries were dropped, each with a reference, so that the queue's pointers stay valid until
@@ -563,21 +658,36 @@ struct CssPresentation {
     RawArray<CssPresentationSvg*> svgs;
     RawArray<CssPresentationSvg*> retiredSvgs;
 
-    // What lib/svg keeps for the presentation, and what the presentation notes for it while it does.
+    // What lib/svg keeps for the presentation, what brings the svg content up to date with the notes
+    // (cssPresentationSetSvgState), and what the presentation notes for it while it does.
     void* PR_NULLABLE svgState;
+    bool (*PR_NULLABLE svgUpdate)(PrCssPresentation* presentation);
     RawArray<CssPresentationSvgNote> svgNotes;
     bool svgInvalid;
+    bool svgStale;                  // a record is new or stale since lib/svg last brought the records up to date
 
     // What resolves the clipPaths, masks and filters that the boxes' effects name by URL, and the nodes whose records
     // name one of them. Those nodes take their sources again when what the sources draw may have changed.
     const CssPresentationReferences* PR_NULLABLE references;
     RawArray<const PrDomNode*> referencing;
 
+    // The elements whose sizes the rendering update records (cssPresentationRememberSizes), in no order: those whose
+    // box was last projected with a style that asks for the last remembered size (css-sizing-4/#last-remembered). A
+    // dropped entry leaves the list. The elements dropped with a last remembered size since the last rendering update,
+    // each holding a reference, which forgets the size of those it finds disconnected.
+    RawArray<const PrDomNode*> remembering;
+    RawArray<PrDomElement* PR_NONNULL> dropRemembered;
+
     // What the font properties of each typography group (CssStyleGroup_Typography) other than the initial one ask of
     // shaping, made when a projection first reads the group (cssFontFeatureSet), so that equal groups give one set.
     // Holds a reference to each group and set.
     RawArray<CssPresentationFeatures> featureSets;
     HashIndex featureSetIndex;      // `featureSets` by group
+
+    // The selectable text boxes that the range of the document's selection reached when its highlights were last marked
+    // (css_selection.h), in order, and whether the selection or its range changed since.
+    RawArray<PrLayoutNode> selected;
+    bool selectionStale;
 
     // The styles of the ::first-line and ::first-letter of each element that originates either, which few do.
     RawArray<CssPresentationFirsts> firsts;
@@ -599,13 +709,12 @@ struct CssPresentation {
     // between. A container that layouts moved and moved back has not scrolled, and gets no scroll event.
     RawArray<PrLayoutScrollAdjustment> anchorMoves;
 
-    // The host's scrolls made while the presentation's thread held the tree. They apply in order when the presentation
-    // takes the tree back.
-    RawArray<PrLayoutSceneScroll> pendingScrolls;
+    // The restyles of this update whose animations wait for its layout to settle (CssPresentationDeferredAnimation).
+    RawArray<CssPresentationDeferredAnimation> deferredAnimations;
 
-    // The offsets that the document's own scrolls set since the host last took them (prCssPresentationTakeScrolls),
-    // listed once for each container.
-    RawArray<PrLayoutSceneScroll> documentScrolls;
+    // The size query containers whose content a restyle left to layout (CssPresentationEntry::contentsDeferred), each
+    // retained. The update restyles after layout the content of those that layout did not lay out.
+    RawArray<PrDomElement* PR_NONNULL> deferredContents;
 
     // The boxes in the margins of a paged presentation's pages (css_presentation_page.h).
     CssPageMargins pageMargins;
@@ -623,6 +732,16 @@ inline const CssComputedStyle* PR_NULLABLE cssPresentationNodeStyle(const CssPre
         const PrDomNode* node) {
     uint32_t at = cssPresentationNodeEntry(presentation, node);
     return at != kHashMissing ? presentation->entries.data[at].style : nullptr;
+}
+
+// Returns the style of `node` without its animations, or null if the presentation has not styled it.
+inline const CssComputedStyle* PR_NULLABLE cssPresentationBaseStyle(const CssPresentation* presentation,
+        const PrDomNode* node) {
+    uint32_t at = cssPresentationNodeEntry(presentation, node);
+    if (at == kHashMissing)
+        return nullptr;
+    const CssPresentationEntry& entry = presentation->entries.data[at];
+    return entry.base != nullptr ? entry.base : entry.style;
 }
 
 // Records that the document changed in a way that can change any element's style, such as its sheets or its media
@@ -656,6 +775,10 @@ inline void cssPresentationMediaChanged(CssPresentation* presentation) {
 // selector of the rule can style any element, every element is restyled.
 void cssPresentationRuleChanged(PrCssPresentation* presentation, const CssRuleData* rule);
 
+// Records that the styles of the presentation's restyle read the structure of `reads`, whose change then restyles what
+// read it (CssPresentationEntry::structure).
+void cssPresentationReadStructure(PrCssPresentation* presentation, Span<const CssStructureRead> reads);
+
 // Records that a resource document that the document's references name has loaded (dom_resource.h). What the IDs of the
 // references name may have changed, and the uses that reference it are synchronized at the next restyle.
 void cssPresentationResourceLoaded(PrCssPresentation* presentation);
@@ -687,6 +810,15 @@ void cssPresentationShadowAttached(PrCssPresentation* presentation, PrDomElement
 // passive (PrLayoutWheelEvents).
 void cssPresentationWheelListenersChanged(PrCssPresentation* presentation, PrDomElement* element);
 
+// Restyles the element, whose place in its document's top layer changed: it was added, it was moved to the top, its
+// removal was requested, or it was removed (dom_top_layer.h). Its style follows whether it is in the top layer, and the
+// boxes of the top layer are laid out in its order.
+void cssPresentationTopLayerChanged(PrCssPresentation* presentation, PrDomElement* element);
+
+// Removes from the top layer each element pending removal whose presented overlay is none, or that is not rendered
+// (css-position-4/#process-top-layer-removals). An element whose overlay a transition keeps auto stays until it ends.
+void cssPresentationProcessTopLayerRemovals(PrCssPresentation* presentation);
+
 // Restyles the elements that a change to the element's states that no attribute decides can reach. Those states are
 // whether the element is defined as a custom element (:defined), and its custom states (:state()).
 void cssPresentationStatesChanged(PrCssPresentation* presentation, PrDomElement* element);
@@ -704,6 +836,13 @@ void cssPresentationHostStatesChanged(PrCssPresentation* presentation, PrDomHost
 // viewport or of its last update.
 void cssPresentationFlush(PrCssPresentation* presentation);
 
+// Brings the layout up to date, then records the last remembered size of each element in the presentation's
+// `remembering` whose box does not skip its contents, in each axis in which its style asks for it, and forgets that of
+// each element dropped since the last call that is no longer connected (css-sizing-4/#last-remembered), as the
+// rendering update does when it gathers resize observations. The size is the element's state, which outlasts its box. A
+// box's projection forgets the size in each axis in which the box's style does not ask for it.
+void cssPresentationRememberSizes(PrCssPresentation* presentation);
+
 // The two steps of prCssPresentationUpdate, between which the browsing context brings up to date what it draws in the
 // boxes, such as the content of svg elements (css_presentation_svg.h). The first brings the styles and the boxes up to
 // date. The second lays the boxes out if anything changed or the viewport's extent is not the one that they were last
@@ -711,15 +850,32 @@ void cssPresentationFlush(PrCssPresentation* presentation);
 void cssPresentationUpdateBoxes(PrCssPresentation* presentation, PrLayoutVec extent);
 bool cssPresentationUpdateLayout(PrCssPresentation* presentation, PrLayoutVec extent);
 
-// Takes the tree back from the layout thread, and returns true if the content of an svg element is stale for its box's
-// new extent, which the next update brings in.
+// Writes what the last layout gives a progress-based timeline: where it put the scroll of the scroll container that the
+// timeline follows, and the subject, and that container's element to `scroller`. Returns false if the timeline's
+// element has no box, or finds no scroll container, which makes the timeline inactive.
+bool cssPresentationMeasureTimeline(PrCssPresentation* presentation, const PrCssTimeline* timeline,
+    CssTimelineGeometry* out, PrDomElement* PR_NULLABLE* PR_NONNULL scroller);
+
+// Writes the scroll container that a progress-based timeline follows in the last layout, the layout node of its element
+// or kPrLayoutNodeNone for the viewport, and returns true, or returns false if it finds none (timelineGeometry).
+bool cssPresentationTimelineContainer(PrCssPresentation* presentation, const PrCssTimeline* timeline, PrLayoutNode* out);
+
+// Writes the scroll that a compositor follows for a progress-based timeline, from what the last layout gives it, and
+// returns true, or returns false if the timeline is inactive.
+bool cssPresentationTrackScroll(PrCssPresentation* presentation, const PrCssTimeline* timeline, PrLayoutTrackScroll* out);
+
+// Sets a progress-based timeline to what the last layout gives it (cssTimelineSample).
+void cssPresentationSampleTimeline(PrCssPresentation* presentation, PrCssTimeline* timeline);
+
+// Returns true if the content of an svg element is stale for its box's new extent, as of the last layout, which the
+// next update brings in.
 bool cssPresentationSvgsResized(PrCssPresentation* presentation);
 
 // Returns true if lib/svg has nothing to bring up to date in the presentation: it keeps no state for it, or the
-// presentation has no outermost svg element with a box, no notes, and nothing invalidated.
+// presentation has no record of an outermost svg element that is new or stale, no notes, and nothing invalidated.
 inline bool cssPresentationSvgIdle(const CssPresentation* presentation) {
     return presentation->svgState == nullptr ||
-        (presentation->svgs.count == 0 && presentation->svgNotes.count == 0 && !presentation->svgInvalid);
+        (!presentation->svgStale && presentation->svgNotes.count == 0 && !presentation->svgInvalid);
 }
 
 // Returns the layout node that presents `node`, which is an element or a text node, as of the last update, or
@@ -735,10 +891,11 @@ PrDomNode* PR_NULLABLE cssPresentationNodeFromLayout(const PrCssPresentation* pr
 
 // Appends the topmost `limit` nodes under `point`, in viewport coordinates as of the last layout, to `out`, topmost
 // first and each once. These are the nodes whose boxes are hit (prCssPresentationHitTest). A hit box may contribute no
-// node: a replaced element whose pointer-events is none contributes only the nodes of its content. The elements of an
-// outermost svg element's content that are hit come before the svg element, and the nodes of a foreignObject's content
-// come before the foreignObject. An element of a use element's shadow tree stands for itself. The hit test stops once
-// it has found `limit` nodes.
+// node: a replaced element whose pointer-events is none contributes only the nodes of its content, and a node that a
+// modal dialog makes inert contributes none (html/#blocked-by-a-modal-dialog). The elements of an outermost svg
+// element's content that are hit come before the svg element, and the nodes of a foreignObject's content come before
+// the foreignObject. An element of a use element's shadow tree stands for itself. The hit test stops once it has found
+// `limit` nodes.
 void cssPresentationHits(PrCssPresentation* presentation, PrLayoutVec point, uint32_t limit, RawArray<PrDomNode*>* out);
 
 // Returns the element's computed style as of the last update, or null if the presentation did not style it.
@@ -750,8 +907,25 @@ const CssComputedStyle* PR_NULLABLE cssPresentationStyle(const PrCssPresentation
 // new element included, as a synchronous query does.
 bool cssPresentationIsInteractive(PrCssPresentation* presentation, const PrDomElement* element);
 
+// Returns true if the element is inert (html/#inert, css-ui-4/#inertness): a modal dialog blocks it, or its
+// interactivity computes to inert. The presentation first styles the document, as cssPresentationIsInteractive does.
+bool cssPresentationIsInert(PrCssPresentation* presentation, const PrDomElement* element);
+
 // Returns the node of the document that the box `box` presents, or null for an anonymous box.
 const PrDomNode* PR_NULLABLE cssPresentationBoxNode(const PrCssPresentation* presentation, PrLayoutNode box);
+
+// Returns the Text node whose data the text box `text` shows part of, and writes to `start` the byte of the data that
+// the box's text starts at, or returns null for a box that shows no node's data, as generated content's does. The boxes
+// of a Text node show its data from its first byte, except where a ::first-letter takes the letter into a box of its
+// own, which shows the letter, and the node's box the rest.
+const PrDomNode* PR_NULLABLE cssPresentationTextSource(const PrCssPresentation* presentation, PrLayoutNode text,
+    uint32_t* start);
+
+// Writes to `out` the position in a text box that shows byte `offset` of the data of the Text node `text`, and returns
+// false if no box shows the node. Where the letter's box and the node's box meet, `upstream` chooses the letter's. A
+// byte that no box shows, before the letter, is at the start of the letter.
+bool cssPresentationTextBox(const PrCssPresentation* presentation, const PrDomNode* text, uint32_t offset, bool upstream,
+    PrLayoutTextPosition* out);
 
 // Returns the style of `element` matched where it is, but inheriting from `parent`, as an element of a use element's
 // shadow tree inherits (SVG2/struct.html#UseElement). `element` may be outside the document, as such a tree's elements
@@ -811,6 +985,11 @@ CssColorContext cssPresentationColorContext(PrCssPresentation* presentation, con
 // presentation next restyles. Called on the presentation's thread, outside a restyle.
 const CssComputedStyle* PR_NULLABLE cssPresentationStyleCurrent(PrCssPresentation* presentation, const PrDomElement* element);
 
+// Restyles the content that the last restyle left to layout (CssPresentationEntry::contentsDeferred), at the sizes that
+// layout gave the containers last, for a reader of the styles before the layout. Called after
+// cssPresentationUpdateBoxes, outside a restyle.
+void cssPresentationRestyleDeferredContents(PrCssPresentation* presentation);
+
 // Styles the element again at the next update, with its pseudo-elements, because an effect that targets one of them
 // changed (CssPresentationHooks::effectChanged).
 void cssPresentationEffectChanged(PrCssPresentation* presentation, const PrDomElement* element);
@@ -820,9 +999,6 @@ void cssPresentationAttributesAnimated(PrCssPresentation* presentation, PrDomEle
 
 // Samples the effects of the element, or of its pseudo-element `pseudo`, again at the next update.
 void cssPresentationAnimateTarget(PrCssPresentation* presentation, const PrDomElement* element, CssPseudo pseudo);
-
-// Returns the tree, which the caller's thread owns until the presentation next starts a worker.
-PrLayoutTree* cssPresentationOwnTree(PrCssPresentation* presentation);
 
 // Maps `count` points in place from the content box of the box of the replaced element `element`, from its top left, to
 // viewport coordinates as of the last layout, through every transform and scroll offset around the box. Points are in
@@ -835,7 +1011,7 @@ bool cssPresentationMapFromContent(PrCssPresentation* presentation, const PrDomE
 // reduced motion. A scroll stops a smooth scroll of the container that runs. If the offset changes, a scroll event is
 // due at each run of the scroll steps that moves it, and scrollend at the run that ends it, at the element or, for the
 // viewport, at the document. Does nothing for a node that is not a scroll container.
-void cssPresentationScrollTo(PrCssPresentation* presentation, PrLayoutNode node, PrLayoutVec offset, bool smooth);
+void cssPresentationScrollTo(PrCssPresentation* presentation, PrLayoutNode node, PrLayoutScrollVec offset, bool smooth);
 
 // Returns true if a scroll of `node`, or of the viewport for kPrLayoutNodeNone, that `behavior` asks for moves
 // smoothly: smooth, or auto where the box's element, or the root element for the viewport, has a scroll-behavior of
@@ -845,10 +1021,11 @@ bool cssPresentationScrollsSmoothly(PrCssPresentation* presentation, PrLayoutNod
 // Moves the scroll container `node` to `offset` within its range, and returns where it went, without anything that a
 // scroll does besides: no events, no smooth scroll. A scroll that is worked out from where earlier ones leave the
 // boxes, as scrolling into view is, tries each this way, and then puts it back and scrolls it.
-PrLayoutVec cssPresentationScrollTrial(PrCssPresentation* presentation, PrLayoutNode node, PrLayoutVec offset);
+PrLayoutScrollVec cssPresentationScrollTrial(PrCssPresentation* presentation, PrLayoutNode node, PrLayoutScrollVec offset);
 
-// Moves each smooth scroll to where it is at `milliseconds` on the document's timeline, which queues its scroll events.
-void cssPresentationStepSmoothScrolls(PrCssPresentation* presentation, double milliseconds);
+// Moves each smooth scroll to where it is at `time`, the time of the window's frame on its clock, which queues its
+// scroll events.
+void cssPresentationStepSmoothScrolls(PrCssPresentation* presentation, PrClockTime time);
 
 // Fires the scroll events, then the scrollend events, that are due (cssom-view-1/#document-run-the-scroll-steps). An
 // event at the document bubbles.
@@ -863,9 +1040,16 @@ void cssPresentationSendAnimationEvents(PrCssPresentation* presentation);
 const PrDomNode* PR_NULLABLE cssPresentationPseudoNode(const PrCssPresentation* presentation,
     const PrDomElement* element, CssPseudo pseudo);
 
-// Returns true if the presentation has work for the next rendering update: events of scrolls or of animations to fire,
-// a smooth scroll that runs, a change of the document whose styles it has yet to compute, or a layout to make that may
-// request fonts (cssPresentationAwaitsFontRequests).
+// Returns true if the presentation's last rendering update recorded its document as it now is: no change of the
+// document waits for its styles, no animation's play or pause waits for a frame, and nothing that the scene draws, its
+// painters, textures and fonts, changed since or waits for a layout that may request fonts
+// (cssPresentationAwaitsFontRequests). What changes with time, as running animations and smooth scrolls do, leaves it
+// current.
+bool cssPresentationIsCurrent(const PrCssPresentation* presentation);
+
+// Returns true if the presentation has work for the next rendering update: what makes it not current
+// (cssPresentationIsCurrent), events of scrolls or of animations to fire, a smooth scroll that runs, or a scene to
+// record again for the listeners that make the wheel wait over the viewport.
 bool cssPresentationHasWork(const PrCssPresentation* presentation);
 
 // Returns true if a layout of the presentation may request fonts that are not loaded. This is the case if the document
@@ -874,11 +1058,15 @@ bool cssPresentationHasWork(const PrCssPresentation* presentation);
 // (css-font-loading-3/#fontfaceset-pending-on-the-environment), and a rendering update lays the document out.
 bool cssPresentationAwaitsFontRequests(const PrCssPresentation* presentation);
 
-// Brings the presentation's styles up to date with the document, as a rendering update does before its host lays out
-// the document. Style changes start their transitions here. New content beyond the next job's share waits, in the same
-// way as in a job's restyle (prCssPresentationSetJobBudget). The tree takes the changes when the host next starts a job
-// or updates, so this function does not wait for the presentation's thread. Then the document's FontFaceSet switches to
-// loaded if it was waiting only for this update (cssFontsReadinessChanged).
+// Returns true if a face of a shadow tree's sheets is loading. The document's FontFaceSet holds no such face, and its
+// text's layout depends on the font, so the set is pending on the environment until the face settles
+// (css-font-loading-3/#fontfaceset-pending-on-the-environment).
+bool cssPresentationLoadsTreeFaces(const PrCssPresentation* presentation);
+
+// Brings the presentation's styles up to date with the document, for a query that reads styles and no layout, in the
+// extent that they were last computed for. Style changes start their transitions here. The tree takes the box changes
+// at the next update. Then the document's FontFaceSet switches to loaded if it was waiting only for this update
+// (cssFontsReadinessChanged).
 void cssPresentationUpdateStyle(PrCssPresentation* presentation);
 
 // Fills `out` with the computed style of the element, or of its pseudo-element `pseudo`, as declarations of the
@@ -913,14 +1101,11 @@ bool cssPresentationStyledValue(PrCssPresentation* presentation, const PrDomElem
 bool cssPresentationComputedCustomValue(PrCssPresentation* presentation, const PrDomElement* element, CssPseudo pseudo,
     PrStringView name, PrTextBuffer* out);
 
-// The two halves of prCssPresentationStart. The first brings the styles and the tree up to date and waits for the
-// agent's layout thread. The second posts the job, and then restyles the next job's content ahead. A host that presents
-// several documents can then take in the changes of each document before it posts any job, so that the jobs run back to
-// back, and brings up to date what it draws in the boxes in between. The styles' viewport is `extent`, and `viewport`
-// is the extent of the viewport that the layout's root is laid out in, which is the same but for a paginated tree's
-// (pr/layout_page.h).
-void cssPresentationPrepareJob(PrCssPresentation* presentation, PrLayoutVec extent);
-void cssPresentationPostJob(PrCssPresentation* presentation, PrLayoutVec extent, PrLayoutVec viewport);
+// Adds the work counts of `add` to `sum`.
+void cssPresentationStatsAdd(PrCssPresentationStats* sum, const PrCssPresentationStats* add);
+
+// Returns the work counts of the updates since the last call, summed, for a host that reports what each frame cost.
+PrCssPresentationStats cssPresentationTakeFrameStats(PrCssPresentation* presentation);
 
 // Returns true if the element's used color scheme is dark (css-color-adjust-1/#color-scheme-prop), as of the
 // presentation's last update. An element that the presentation has not styled uses the page's scheme.

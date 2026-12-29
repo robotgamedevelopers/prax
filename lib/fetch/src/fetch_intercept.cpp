@@ -4,6 +4,7 @@
 
 #include "pr/alloc.h"
 #include "pr/assert.h"
+#include "pr/atomic.h"
 #include "pr/fetch_backend.h"
 #include "pr/fetch_blob.h"
 #include "pr/mem.h"
@@ -21,8 +22,9 @@ struct InterceptFetcher : PrFetchNetwork {
     PrFetchInterceptRequestFn request;
     void* PR_NULLABLE context;
     PrFetchNetwork* PR_NULLABLE next;
-    PrRawString userAgent;         // the default User-Agent value
-    PrFetchClock clock;            // the clock that the fetches' moments are measured on, without the next fetcher's
+    PrRawString userAgent;            // the default User-Agent value
+    const PrClock* PR_NULLABLE clock; // the clock that the fetches' moments are measured on, without the next fetcher's
+    Atomic<uint32_t> fetches;         // the fetches that exist (prFetchNetworkFetchCount), which any thread may read
 };
 
 enum {
@@ -158,16 +160,24 @@ PrStringView fetcherUserAgent(const PrFetchNetwork* base) {
     return prRawStringView(&static_cast<const InterceptFetcher*>(base)->userAgent);
 }
 
-// The fetcher's own clock, or else the next fetcher's, so that a fetch measures on one clock whichever answers it.
-double fetcherNow(const PrFetchNetwork* base) {
+// The fetcher's own clock, or else the next fetcher's, so that a fetch measures on one clock whichever answers it, or
+// else its network's.
+const PrClock* fetcherClock(const PrFetchNetwork* base) {
     const InterceptFetcher* fetcher = static_cast<const InterceptFetcher*>(base);
-    if (fetcher->clock.now == nullptr && fetcher->next != nullptr)
-        return prFetchNetworkNow(fetcher->next);
-    return prFetchClockNow(fetcher->clock);
+    if (fetcher->clock != nullptr)
+        return fetcher->clock;
+    if (fetcher->next != nullptr)
+        return prFetchNetworkClock(fetcher->next);
+    return prNetClock(fetcher->net);
+}
+
+uint32_t fetcherFetchCount(const PrFetchNetwork* base) {
+    return static_cast<const InterceptFetcher*>(base)->fetches.load();
 }
 
 void destroyFetcher(PrFetchNetwork* base) {
     InterceptFetcher* fetcher = static_cast<InterceptFetcher*>(base);
+    PR_ASSERT(fetcher->fetches.load() == 0);
     prRawStringReset(&fetcher->userAgent);
     if (fetcher->next == nullptr)
         prFetchBlobStoreDestroy(fetcher->blobStore);
@@ -178,6 +188,7 @@ void destroyFetch(PrFetch* handle) {
     InterceptFetch* fetch = static_cast<InterceptFetch*>(handle);
     PR_ASSERT(!fetch->dead);
     fetch->dead = true;
+    fetch->fetcher->fetches.fetchSub(1);
     prFetchDestroy(fetch->passed);
     fetch->passed = nullptr;
     if (fetch->holds == 0)
@@ -296,12 +307,13 @@ PrStatus createFetch(PrFetchNetwork* base, const PrFetchRequestDesc* desc, PrFet
     fetch->desc.authorization = prRawStringView(&fetch->authorization);
     fetch->desc.headers = prFetchHeaderListItems(fetch->requestHeaders);
     fetch->desc.body = PrByteView{fetch->requestBody.data, fetch->requestBody.count};
-    fetch->timing.startTime = fetcherNow(fetch->fetcher);
+    fetch->timing.startTime = prClockNow(fetcherClock(fetch->fetcher));
     fetch->timing.postRedirectStart = fetch->timing.startTime;
     if (prFetchBlobIsUrl(fetch->desc.url))
         fetch->blob = prFetchBlobStoreResolve(fetch->fetcher->blobStore, fetch->desc.url);
     // The hold of the task that asks the host.
     fetch->holds = 1;
+    fetch->fetcher->fetches.fetchAdd(1);
     prNetPost(fetch->fetcher->net, ask, fetch);
     *out = fetch;
     return PrStatus_Ok;
@@ -321,7 +333,8 @@ PrFetchNetwork* prFetchInterceptCreate(const PrFetchInterceptDesc* desc) {
     fetcher->netFn = fetcherNet;
     fetcher->blobStoreFn = fetcherBlobStore;
     fetcher->userAgentFn = fetcherUserAgent;
-    fetcher->nowFn = fetcherNow;
+    fetcher->clockFn = fetcherClock;
+    fetcher->fetchCountFn = fetcherFetchCount;
     fetcher->net = desc->net;
     fetcher->clock = desc->clock;
     fetcher->blobStore = desc->next != nullptr ? desc->next->blobStoreFn(desc->next) : prFetchBlobStoreCreate();
@@ -349,7 +362,7 @@ void prFetchInterceptRequestRespond(PrFetchInterceptRequest* request, const PrFe
     if (response->url.data != nullptr)
         fetch->responseUrl = prRawStringCopy(response->url);
     prFetchHeaderListAppend(fetch->response, response->headers, response->headerCount);
-    fetch->timing.requestStart = fetcherNow(fetch->fetcher);
+    fetch->timing.requestStart = prClockNow(fetcherClock(fetch->fetcher));
     // The host answers as the network does, and main fetch checks its response as it checks any other.
     PrStringView origin = fetch->desc.origin.data != nullptr ? fetch->desc.origin : PrStringView{"null"};
     PrFetchResponseCheck check{
@@ -369,7 +382,7 @@ void prFetchInterceptRequestRespond(PrFetchInterceptRequest* request, const PrFe
         prFetchHeaderListClear(fetch->response);
         fetch->state = InterceptState_Failed;
         fetch->error = PrNetError_Blocked;
-        fetch->timing.endTime = fetcherNow(fetch->fetcher);
+        fetch->timing.endTime = prClockNow(fetcherClock(fetch->fetcher));
         deliver(fetch, PrFetchEvent_Fail);
         release(fetch);
         return;
@@ -383,7 +396,7 @@ void prFetchInterceptRequestRespond(PrFetchInterceptRequest* request, const PrFe
     deliver(fetch, PrFetchEvent_Response);
     if (fetch->content.count != 0)
         deliver(fetch, PrFetchEvent_Readable);
-    fetch->timing.endTime = fetcherNow(fetch->fetcher);
+    fetch->timing.endTime = prClockNow(fetcherClock(fetch->fetcher));
     deliver(fetch, PrFetchEvent_End);
     release(fetch);
 }
@@ -393,7 +406,7 @@ void prFetchInterceptRequestFail(PrFetchInterceptRequest* request, PrNetError er
     PR_ASSERT(fetch->state == InterceptState_Asked && error != PrNetError_None);
     fetch->state = InterceptState_Failed;
     fetch->error = error;
-    fetch->timing.endTime = fetcherNow(fetch->fetcher);
+    fetch->timing.endTime = prClockNow(fetcherClock(fetch->fetcher));
     deliver(fetch, PrFetchEvent_Fail);
     release(fetch);
 }

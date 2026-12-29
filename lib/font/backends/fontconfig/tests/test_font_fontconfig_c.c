@@ -1,10 +1,10 @@
 #include "pr/font_fontconfig.h"
 
-int prTestFontFontconfigCApi(void);
+int prTestFontFontconfigCApi(PrFileSystem* fs);
 
 // The public headers compile as C. A set that asks the system matches the system's sans-serif family.
-int prTestFontFontconfigCApi(void) {
-    PrFontSystem* system = prFontFontconfigCreate();
+int prTestFontFontconfigCApi(PrFileSystem* fs) {
+    PrFontSystem* system = prFontFontconfigCreate(fs);
     if (system == NULL)
         return 1;
     PrFontSet* set = prFontSetCreate(NULL);

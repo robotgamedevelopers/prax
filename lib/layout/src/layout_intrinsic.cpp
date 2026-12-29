@@ -98,10 +98,7 @@ PrLayoutUnit containedInline(LayoutState& state, LayoutNodeIndex node, const PrL
         const LayoutFaceMetrics& face = layoutFontFaces(state.styles, layoutTreeNode(state.tree, node).style).first;
         return face.averageAdvance * int32_t(box.intrinsicCharacters - 1) + face.maxAdvance;
     }
-    PrLayoutLength size = layoutIsHorizontal(mode) ? box.containIntrinsicWidth : box.containIntrinsicHeight;
-    if (layoutLengthIsFixed(size) && !layoutLengthReadsBase(size))
-        return layoutUnitMax(kLayoutUnitZero, layoutResolve(state.styles, size, kLayoutUnitZero));
-    return kLayoutUnitZero;
+    return layoutContainedSize(state.styles, box, layoutIsHorizontal(mode));
 }
 
 // Returns the intrinsic sizes of the block container `node`. For each kind, the size is the larger of the widest
@@ -131,9 +128,11 @@ LayoutIntrinsicSizes containerIntrinsic(LayoutState& state, LayoutNodeIndex node
             return content;
         PrLayoutUnit size = layoutAspectInline(aspect, base.size, layoutEdgesInline(e), layoutEdgesBlock(e));
         if (layoutLengthIsAuto(logical.minInlineSize) && !layoutIsScrollContainer(box))
-            size = layoutUnitMax(size, content.minContent);
+            size = layoutUnitMax(size, layoutSizedBy(state.styles, box, logical.minInlineSize, content.minContent,
+                layoutEdgesInline(e), layoutUnit(-1)));
         content.minContent = size;
         content.maxContent = size;
+        content.transferred = true;
         return content;
     };
     LayoutOuterMode mode = layoutNodeOuterMode(state.tree, node);
@@ -170,8 +169,19 @@ LayoutIntrinsicSizes containerIntrinsic(LayoutState& state, LayoutNodeIndex node
             state.viewport);
     }
     LayoutIntrinsicSizes sizes{};
-    // A box with inline-size containment measures no content in its inline axis.
+    // A box with inline-size containment measures no content in its inline axis. A grid container with no explicit
+    // intrinsic inner size there has the size of its explicit columns with none of its items.
     if (box.containInline && layoutIsHorizontal(mode.mode) == layoutIsHorizontal(input.mode)) {
+        if (layoutIsGridContainer(box) &&
+                !layoutIsDefinite(layoutExplicitInnerSize(state.styles, box, layoutIsHorizontal(input.mode)))) {
+            LayoutIntrinsicInput grid = children;
+            grid.subgrid = input.subgrid;
+            sizes = layoutGridIntrinsic(state, node, grid, true);
+            sizes.minContent = sizes.minContent + layoutEdgesInline(g);
+            sizes.maxContent = sizes.maxContent + layoutEdgesInline(g);
+            sizes.readsPercentBlock = false;
+            return transferred(sizes);
+        }
         PrLayoutUnit size = containedInline(state, node, box, input.mode) + layoutEdgesInline(g);
         sizes.minContent = size;
         sizes.maxContent = size;
@@ -193,7 +203,7 @@ LayoutIntrinsicSizes containerIntrinsic(LayoutState& state, LayoutNodeIndex node
         } else {
             LayoutIntrinsicInput grid = children;
             grid.subgrid = input.subgrid;
-            sizes = layoutGridIntrinsic(state, node, grid);
+            sizes = layoutGridIntrinsic(state, node, grid, false);
         }
         PrLayoutUnit edges = layoutEdgesInline(g);
         sizes.maxContent = sizes.maxContent + edges;
@@ -280,9 +290,16 @@ LayoutIntrinsicSizes computeIntrinsic(LayoutState& state, LayoutNodeIndex node, 
     bool replaced = kind == PrLayoutNodeKind_Replaced;
     if (replaced)
         sizes = layoutReplacedIntrinsic(state, node, input);
-    else if (layoutKindIsElement(kind))
+    else if (layoutKindIsElement(kind)) {
+        // A size query container whose size containment does not hold its inline axis is queried in no axis, so its
+        // content is in the styles of the one state that it has wherever layout reads it, here as when layout lays the
+        // container out (PrLayoutQueryState). A container that holds its inline axis gives intrinsic sizes that do not
+        // read its content.
+        const PrLayoutBoxStyle& box = layoutBoxStyle(state.styles, layoutTreeNode(state.tree, node).style);
+        if (layoutIsSizeContainer(box) && !box.containInline && state.tree->styler.styleContents != nullptr)
+            layoutStyleContents(state.tree, node, PrLayoutQueryState{});
         sizes = containerIntrinsic(state, node, input);
-    else
+    } else
         sizes = anonymousIntrinsic(state, node, layoutRunLast(state.tree, node), input);
     // The fallback that the content of a scroll container reads comes from the container's own sizes and the size of
     // the initial containing block.
@@ -318,7 +335,7 @@ LayoutIntrinsicSizes layoutIntrinsicSizes(LayoutState& state, LayoutNodeIndex no
     uint32_t hash = KeyIndex::hashOf(node);
     uint32_t at = s.intrinsicMemoIndex.find(hash, [&](uint32_t i) {
         const LayoutIntrinsicMemo& memo = s.intrinsicMemos.data[i];
-        return memo.node == node && sameInput(memo.input, input);
+        return memo.node == node && memo.edits == state.tree->edits && sameInput(memo.input, input);
     });
     if (at != kHashMissing) {
         sizes = s.intrinsicMemos.data[at].sizes;
@@ -327,7 +344,7 @@ LayoutIntrinsicSizes layoutIntrinsicSizes(LayoutState& state, LayoutNodeIndex no
     }
     sizes = computeIntrinsic(state, node, input);
     s.intrinsicMemoIndex.insert(hash, s.intrinsicMemos.count);
-    s.intrinsicMemos.push(LayoutIntrinsicMemo{node, input, sizes});
+    s.intrinsicMemos.push(LayoutIntrinsicMemo{node, input, sizes, state.tree->edits});
     return sizes;
 }
 
@@ -370,17 +387,24 @@ LayoutIntrinsicSizes layoutContribution(LayoutState& state, LayoutNodeIndex node
     for (uint32_t kind = 0; kind < 2; ++kind) {
         bool min = kind == 0;
         auto ofKind = [&](const LayoutIntrinsicSizes& of) { return min ? of.minContent : of.maxContent; };
-        // A keyword names an intrinsic size. In a contribution, fit-content is the size of the kind being computed.
-        auto keyword = [&](PrLayoutLength length) {
+        // A keyword names an intrinsic size. In a contribution, fit-content is the size of the kind being computed. A
+        // calc-size() based on a keyword makes its size of the keyword's, with its percentages of zero
+        // (css-values-5/#calc-size).
+        auto named = [&](PrLayoutLength length) {
             if (length.bits == prLayoutLengthMinContent().bits)
                 return intrinsic().minContent;
             if (length.bits == prLayoutLengthMaxContent().bits)
                 return intrinsic().maxContent;
             return ofKind(intrinsic());
         };
+        auto keyword = [&](PrLayoutLength length) {
+            if (!layoutLengthIsSized(length))
+                return named(length);
+            return layoutSizedBy(state.styles, box, length, named(layoutLengthActsAs(length)), edges, layoutUnit(-1));
+        };
         PrLayoutLength preferred = logical.inlineSize;
         PrLayoutUnit size = kLayoutUnitZero;
-        if (layoutLengthIsFixed(preferred) && !layoutLengthReadsBase(preferred))
+        if (layoutResolves(preferred, layoutUnit(-1)))
             size = layoutBorderSize(box, layoutResolve(state.styles, preferred, kLayoutUnitZero), edges);
         else if (layoutLengthIsContentBased(preferred))
             size = keyword(preferred);
@@ -392,11 +416,11 @@ LayoutIntrinsicSizes layoutContribution(LayoutState& state, LayoutNodeIndex node
         else if (replaced && layoutReplacedHasUnsizedRatio(state, node, logical, input, reads))
             size = edges;
         else
-            size = ofKind(intrinsic());
+            size = layoutLengthIsSized(preferred) ? keyword(preferred) : ofKind(intrinsic());
         // A maximum with a cyclic percentage counts as none, but at min-content it compresses a replaced box, as a
         // cyclic preferred size does. A minimum resolves its percentages against zero.
         PrLayoutLength maxLength = logical.maxInlineSize;
-        if (layoutLengthIsFixed(maxLength) && !layoutLengthReadsBase(maxLength))
+        if (layoutResolves(maxLength, layoutUnit(-1)))
             size = layoutUnitMin(size, layoutBorderSize(box, layoutResolve(state.styles, maxLength, kLayoutUnitZero), edges));
         else if (layoutLengthIsContentBased(maxLength))
             size = layoutUnitMin(size, keyword(maxLength));
@@ -408,6 +432,8 @@ LayoutIntrinsicSizes layoutContribution(LayoutState& state, LayoutNodeIndex node
             least = layoutBorderSize(box, layoutResolve(state.styles, minLength, kLayoutUnitZero), edges);
         else if (layoutLengthIsContentBased(minLength))
             least = keyword(minLength);
+        else if (layoutLengthIsSizedBy(minLength, PrLayoutSizeBasis_Auto))
+            least = layoutSizedBy(state.styles, box, minLength, edges, edges, layoutUnit(-1));
         size = layoutUnitMax(layoutUnitMax(size, least), edges) + margins;
         (min ? result.minContent : result.maxContent) = size;
     }

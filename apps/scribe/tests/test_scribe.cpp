@@ -3,6 +3,7 @@
 
 #include "pr/array.h"
 #include "pr/file.h"
+#include "pr/file_path.h"
 #include "pr/font_set.h"
 #include "pr/layout_query.h"
 #include "pr/layout_tree.h"
@@ -16,6 +17,8 @@
 #include "pr/url_file.h"
 
 #include "apps/scribe/scribe.h"
+#include "tools/harness/harness_clock.h"
+#include "tools/harness/harness_files.h"
 #include "tools/harness/kit_fixture.h"
 
 #include "tools/harness/test.h"
@@ -41,6 +44,8 @@ struct Editor {
         s.kit = f.kit;
         s.ui = f.ui;
         s.commands = prCommandRegistryCreate();
+        s.fs = systemFiles();
+        s.clock = systemClock();
         openEditor(s);
         if (!text.isEmpty() || !name.isEmpty())
             openText(s, text, name);
@@ -87,13 +92,13 @@ struct Editor {
         settle();
     }
 
-    // Returns the middle of the scrollbar's track, which runs along the port's right edge, or below it for vertical
-    // lines, 12 px across.
+    // Returns the middle of the port's scrollbar, which runs along its right edge, or along its bottom for vertical
+    // lines.
     PrVec2 trackMiddle() {
         PrRect box = portBox();
         if (options().writingMode != PrLayoutWritingMode_HorizontalTb)
-            return PrVec2{(box.left + box.right) / 2, box.bottom + 6};
-        return PrVec2{box.right + 6, (box.top + box.bottom) / 2};
+            return PrVec2{(box.left + box.right) / 2, box.bottom - 6};
+        return PrVec2{box.right - 6, (box.top + box.bottom) / 2};
     }
 
     PrTextEditorDocument* document() { return prTextEditorShown(s.editor); }
@@ -204,10 +209,10 @@ TEST_CASE("the terminal panel paints the terminal's background beneath its view,
 
 TEST_CASE("the first terminal starts in the document's workspace, and a new one where the shown one is") {
     String folder = format("{}/workspace", PrStringView(testFolder()));
-    REQUIRE(prFileCreateDirectory(format("{}/.git", folder)));
-    REQUIRE(prFileCreateDirectory(format("{}/sub", folder)));
+    REQUIRE(prFileDirectoryCreate(systemFiles(), format("{}/.git", folder), PrFileDirectoryMode_Shared));
+    REQUIRE(prFileDirectoryCreate(systemFiles(), format("{}/sub", folder), PrFileDirectoryMode_Shared));
     String path = format("{}/sub/notes.txt", folder);
-    REQUIRE(prFileWrite(path, prStringBytes("notes\n")));
+    REQUIRE(prFileWrite(systemFiles(), path, prStringBytes("notes\n")));
     Editor e("");
     REQUIRE(openDocument(e.s, path));
     prTextEditorShow(e.s.editor, prTextEditorDocumentFromPath(e.s.editor, path));
@@ -385,12 +390,18 @@ TEST_CASE("the View menu sets vertical lines, whose arrows, wheel and scrollbar 
         e.key(reversed ? PrAppKey_Right : PrAppKey_Left);
         CHECK(e.info().caret.line == 0);
 
-        // A wheel that turns one way moves through the document, since wrapped lines have nowhere to scroll along.
+        // A wheel across the port moves through the document, toward the side that the rows stack to. A wheel down it
+        // moves nothing, since wrapped lines have nowhere to scroll along, as a browser's vertical scroll container
+        // does.
         PrRect port = e.portBox();
         PrVec2 inside{(port.left + port.right) / 2, (port.top + port.bottom) / 2};
         e.f.move(inside);
         e.f.frame();
         e.f.push(PrAppEvent{.kind = PrAppEventKind_Scroll, .scroll = {.position = inside, .delta = PrVec2{0, 200}}});
+        e.settle();
+        CHECK(e.info().offset == 0);
+        PrVec2 across{reversed ? -200.0f : 200.0f, 0};
+        e.f.push(PrAppEvent{.kind = PrAppEventKind_Scroll, .scroll = {.position = inside, .delta = across}});
         e.settle();
         CHECK(e.info().offset == doctest::Approx(200.0));
 
@@ -513,7 +524,7 @@ TEST_CASE("Save waits for the load to finish") {
         program.append("int value = 1;\n");
     String folder = String(PrStringView(testFolder()));
     String path = format("{}/big.c", folder);
-    REQUIRE(prFileWrite(path, prStringBytes(program)));
+    REQUIRE(prFileWrite(systemFiles(), path, prStringBytes(program)));
     Editor e("");
     REQUIRE(openDocument(e.s, path));
     prTextEditorShow(e.s.editor, prTextEditorDocumentFromPath(e.s.editor, path));
@@ -533,7 +544,7 @@ TEST_CASE("a click with the primary modifier on a terminal's reference to a file
     String folder = String(PrStringView(testFolder()));
     String path = format("{}/linked.txt", folder);
     String text = document(5);
-    REQUIRE(prFileWrite(path, prStringBytes(text)));
+    REQUIRE(prFileWrite(systemFiles(), path, prStringBytes(text)));
     Editor e("hello");
     e.run("terminal.toggle");
     e.settle();

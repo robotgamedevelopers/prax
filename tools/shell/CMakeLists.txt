@@ -25,6 +25,11 @@ target_link_libraries(page_host PRIVATE prax::http_select)
 target_link_libraries(page_host PRIVATE prax::task_select)
 target_link_libraries(page_host PUBLIC prax::semantic PRIVATE prax::http prax::storage prax::net prax::task
                                                                prax::dom prax::dom_js)
+target_link_libraries(page_host PRIVATE prax::file harness_files harness_resources)
+if(WIN32)
+    # The server's control (server_control.cpp) reaches the server over Winsock and lists the process's connections.
+    target_link_libraries(page_host PRIVATE ws2_32 iphlpapi)
+endif()
 
 add_executable(pr_shell shell.cpp)
 target_link_libraries(pr_shell PRIVATE prax::gpu_select harness_png harness_streams page_host prax::draw_select
@@ -45,5 +50,6 @@ add_library(device_render STATIC device_render.cpp)
 target_include_directories(device_render PUBLIC ${PROJECT_SOURCE_DIR})
 target_link_libraries(device_render PUBLIC prax::gpu_select prax::draw prax::draw_select prax::texture
                                             prax::image prax::compress
-                                    PRIVATE prax::gpu prax::svg pr_warnings)
+                                    PRIVATE prax::gpu prax::svg harness_clock pr_warnings)
 target_link_libraries(pr_shell PRIVATE device_render)
+target_link_libraries(pr_shell PRIVATE prax::file harness_files)

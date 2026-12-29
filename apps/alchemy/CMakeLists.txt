@@ -7,14 +7,16 @@ add_library(alchemy_studio STATIC
     gallery.cpp
     image_cache.cpp
     models.cpp
+    profile.cpp
     prompt_text.cpp
     provenance.cpp
     recipes.cpp
     state.cpp
 )
 target_include_directories(alchemy_studio PUBLIC ${PROJECT_SOURCE_DIR})
-target_link_libraries(alchemy_studio PUBLIC prax::png prax::json prax::image prax::compress prax::net prax::http prax::websocket
-                                            prax::texture prax::task prax::components_kit prax::core_cpp
+target_link_libraries(alchemy_studio PUBLIC prax::file prax::png prax::json prax::image prax::compress prax::net
+                                            prax::http prax::websocket prax::texture prax::task prax::components_kit
+                                            prax::core_cpp
                                      PRIVATE pr_warnings)
 
 # The application: alchemy's interface over the library, composed in main().
@@ -31,6 +33,7 @@ target_link_libraries(alchemy PRIVATE prax::compress_select prax::image_select a
 target_link_libraries(alchemy PRIVATE prax::font_select)
 target_link_libraries(alchemy PRIVATE prax::text_select)
 target_link_libraries(alchemy PRIVATE prax::tls_select)
+target_link_libraries(alchemy PRIVATE prax::file prax::file_select)
 target_link_libraries(alchemy PRIVATE prax::net_select)
 target_link_libraries(alchemy PRIVATE prax::websocket_select)
 target_link_libraries(alchemy PRIVATE prax::http_select)
@@ -41,13 +44,14 @@ if (PR_DEVELOP)
     pr_module_tests(alchemy_studio
         tests/test_dimensions.cpp
         tests/test_models.cpp
+        tests/test_profile.cpp
         tests/test_prompt_text.cpp
         tests/test_provenance.cpp
         tests/test_recipes.cpp
         tests/test_state.cpp
     )
     target_link_libraries(alchemy_studio_tests PRIVATE prax::compress_select prax::image_select prax::json prax::image
-                                                       prax::compress)
+                                                       prax::compress prax::file harness_files)
 
     # The client's tests, which talk to the fake ComfyUI server of tools/harness/net_peer.py.
     pr_net_tests(alchemy_comfy_tests tests/test_comfy_client.cpp)

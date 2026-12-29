@@ -107,13 +107,10 @@ struct LayoutTextures {
     LayoutPainterDrawings drawings;
 };
 
-// One interned list of background layers. Its layers' gradients point into `stops`, and their filter lists into
-// `filters`, which the entry owns.
+// One interned list of background layers. Their images point to copies that the entry owns (layoutImageCopy).
 struct LayoutBackground {
     PrLayoutBackgroundLayer* PR_NULLABLE layers;    // null while the entry is free, and for the empty list at index 0
     uint32_t count;
-    PrLayoutColorStop* PR_NULLABLE stops;
-    PrLayoutFilter* PR_NULLABLE filters;
     RawArray<uint8_t> key;                             // the bytes that equal lists share (backgroundKey)
     uint32_t hash;
     uint32_t references;                            // number of decoration groups that name it
@@ -229,21 +226,16 @@ bool layoutBackgroundPaintLayer(LayoutTextures* PR_NULLABLE textures, const Layo
 PrDrawList* layoutBackgroundLayerList(LayoutTextures* PR_NULLABLE textures, const LayoutCompounds* compounds,
     const PrLayoutBackgroundLayer& layer, const LayoutBackgroundBoxes& boxes);
 
-// Asks the cache for a texture of `image` as `ask` describes. Returns true and writes the region of the texture to
-// `out` if a texture has arrived. That texture is the version that the ask needs, or a smaller version while the needed
-// one is on its way. If the needed version has not arrived, the ask joins the asks that the tree waits for. Without a
-// cache, no image arrives.
+// Asks the cache for a texture of `image` as `ask` describes. Returns true and writes the texture, with a reference for
+// the caller, to `*out` if a version has arrived. It holds the version that the ask needs, or a smaller version while
+// the needed one is on its way. If the needed version has not arrived, the ask joins the asks that the tree waits for.
+// Without a cache, no image arrives, and `*out` is null.
 //
-// If `plays` is set, an image that changes over time, such as an animated one, plays: the region is of the picture that
-// the image shows at the time of the cache, and the ask stays among the asks that the tree waits for, so that the tree
-// records again when the image shows another picture.
-//
-// `*held` is the source whose texture the region is, with a reference for the caller: the image, or the picture of it
-// that shows. The caller makes the list that draws the region hold it (prDrawListHoldSource), and releases its own
-// reference. It is null if the function returns false.
+// If `plays` is set, an image that changes over time, such as an animated one, plays: the texture holds the picture
+// that the image shows at the time of the cache, and follows the image from then on, so that a recording that draws it
+// shows each picture without being recorded again.
 bool layoutTextureOf(LayoutTextures* PR_NULLABLE textures, const PrTextureSource* image, PrTextureCacheAsk ask,
-    bool plays, const PrTextureTimeline* PR_NULLABLE timeline, PrTextureRegion* out,
-    const PrTextureSource* PR_NULLABLE* PR_NONNULL held);
+    bool plays, const PrTextureTimeline* PR_NULLABLE timeline, const PrTexture* PR_NULLABLE* PR_NONNULL out);
 
 // Returns the cache's count of arrivals, which a caller reads before a painter draws, or zero without a cache.
 uint64_t layoutTexturesArrivals(const LayoutTextures* PR_NULLABLE textures);
@@ -281,24 +273,49 @@ void layoutPainterDrawingsErasePlaced(LayoutPainterDrawings* drawings, uint32_t 
 // Drops every kept drawing and every kept list of a mask layer, keeping the storage.
 void layoutPainterDrawingsClear(LayoutPainterDrawings* drawings);
 
-// Copies the filter items of `image` into `filters` from `next`, points the image at the copy, and advances `next`.
-void layoutImageTakeFilters(PrLayoutBackgroundLayer& image, PrLayoutFilter* PR_NULLABLE filters, uint32_t* next);
+// The image of a background, mask or mask border layer, or of an item of a cross-fade, is the part of a
+// PrLayoutBackgroundLayer that describes what draws: its kind, rendering, orientation, natural dimensions, limit,
+// filter list and what its kind draws. The functions below read that part alone, and recurse into a cross-fade's items.
+
+// Appends the bytes that identify `image` to `key`: a gradient's stops, a filter list's items and a cross-fade's items
+// in place of the pointers to them, an image's or list's address, and a painter's function and context. Equal images
+// append equal bytes.
+void layoutImageKey(RawArray<uint8_t>& key, const PrLayoutBackgroundLayer& image);
+
+// Adds `delta` to the references of what `image` names: its images and lists, the contexts of its painters that share
+// them, the sources of its filter lists, and the compounds of its gradients' lengths unless `compounds` is null. A list
+// is frozen when it gains a reference.
+void layoutImageCount(LayoutCompounds* PR_NULLABLE compounds, const PrLayoutBackgroundLayer& image, uint32_t delta);
+
+// Points `image` at copies of the arrays that it points to, which layoutImageFree frees: its filter items, its
+// gradient's stops and its cross-fade's items, with copies of theirs.
+void layoutImageCopy(PrLayoutBackgroundLayer& image);
+void layoutImageFree(PrLayoutBackgroundLayer& image);
+
+// Calls `visit` with each painter that draws `image`, its own or one of an image that it cross-fades.
+template <typename Visit>
+void layoutImageEachPainter(const PrLayoutBackgroundLayer& image, Visit visit) {
+    if (image.kind == PrLayoutImageKind_Painter) {
+        visit(image.painter);
+    } else if (image.kind == PrLayoutImageKind_CrossFade) {
+        for (uint32_t i = 0; i < image.crossFade.itemCount; ++i)
+            layoutImageEachPainter(image.crossFade.items[i].image, visit);
+    }
+}
 
 // Returns the source of the image of `layer` drawn at its concrete object size `size`, in pixels, filtered by its
 // filter list. The source covers the rectangle from the origin to `size`, or the image's own extent if it is unfiltered
 // and is scaled to `size`. A list that the source reads may be written to `drawn`, which the caller releases.
 //
 // An image is drawn from `textures`. If its texture has not arrived, the source is not valid (prDrawSourceIsValid), and
-// the caller records nothing with it. `into` is the list that the caller records the source into. It must not be
-// frozen. If the source is a region of a texture, `into` holds a reference to the image.
+// the caller records nothing with it. The list that records the source holds its texture or list.
 //
 // An image is asked for at the detail that `size` shows in target pixels. `sampling` receives the sampling that draws
 // the source over `size`: from mip levels if the image is smooth and the cache made its levels, which it does where the
 // image is minified (PrTextureCacheFlag_Levels), and otherwise as the layer's rendering says. An image drawn at the
 // size of a replaced element's image therefore samples as that image does.
 PrDrawSource layoutImageSource(LayoutTextures* PR_NULLABLE textures, const LayoutCompounds* PR_NULLABLE compounds,
-    const PrLayoutBackgroundLayer& layer, PrVec2 size, PrDrawList* into, PrDrawList* PR_NULLABLE* PR_NONNULL drawn,
-    PrDrawSampling* sampling);
+    const PrLayoutBackgroundLayer& layer, PrVec2 size, PrDrawList* PR_NULLABLE* PR_NONNULL drawn, PrDrawSampling* sampling);
 
 // Returns true if one of `count` layers composites onto the layers below it otherwise than normally and source-over, so
 // that the background is an isolated group (compositing-1/#background-blend-mode).

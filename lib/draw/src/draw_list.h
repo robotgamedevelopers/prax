@@ -33,12 +33,13 @@ struct DrawRecording {
     RawArray<const PrFont*> fonts;
     RawArray<const PrDrawList*> lists;
     RawArray<const PrDrawFilter*> filters;
-    RawArray<const PrTextureSource*> sources;
+    RawArray<const PrTexture*> textures;     // of the Texture sources that commands draw, each holding a reference
     RawArray<DrawHeld> held;
     RawArray<PrDrawAwaited> awaited;         // each holds a reference to its source
 
     // True if the commands hold what keeps the list from being settled (prDrawListIsSettled), other than an awaited
-    // ask: a source, a list or a filter that is not settled, or a group that draws into the host's texture.
+    // ask: a texture that animates, a list or a filter that is not settled, or a group that draws into the host's
+    // texture.
     bool unsettled;
 };
 
@@ -55,10 +56,11 @@ struct DrawList {
     bool readsBackdrop;             // once frozen: prDrawListReadsBackdrop
     bool settled;                   // once frozen: prDrawListIsSettled
 
-    // Once frozen: whether it reads the destination under any transform, whether it has a Clear that is not opaque
-    // within a clip, which reads the destination under some, and whether it has such a Clear at all, which a clip of a
-    // list that plays it may hold (prDrawListReadsDestination).
+    // Once frozen: whether it reads the destination under any transform, whether it reads one that does not clamp its
+    // channels, whether it has a Clear that is not opaque within a clip, which reads the destination under some, and
+    // whether it has such a Clear at all, which a clip of a list that plays it may hold (prDrawListReadsDestination).
     bool readsDestination;
+    bool readsUnclamped;
     bool clearsInClips;
     bool clears;
 

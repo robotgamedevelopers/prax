@@ -14,6 +14,7 @@
 #pragma once
 
 #include "pr/base.h"
+#include "pr/clock.h"
 #include "pr/dom_event_handler.h"
 #include "pr/dom_input_type.h"
 #include "pr/dom_tag.h"
@@ -81,14 +82,18 @@ enum {
 };
 typedef uint8_t PrDomEventPhase;
 
-// The members of EventInit (dom/#dictdef-eventinit).
+// The members of EventInit (dom/#dictdef-eventinit), and the time at which the event is created
+// (dom/#dom-event-timestamp), which its creator reads from the clock of the event's relevant global: a realm's
+// (prJsRealmClock) for script, or a window's for the engine, or the time that the platform gave an input. Every event
+// has one.
 typedef struct PrDomEventInit {
     bool bubbles;
     bool cancelable;
     bool composed;
+    PrClockTime timeStamp;
 } PrDomEventInit;
 
-// Returns an init with every member false.
+// Returns an init with every member false, and the absent time, which its creator sets.
 static inline PrDomEventInit prDomEventInitDefault(void) {
     PrDomEventInit value = {};
     return value;
@@ -117,6 +122,8 @@ enum {
     PrDomEventKind_Clipboard,          // clipboard-apis/#clipboardevent
     PrDomEventKind_PopState,           // html/#popstateevent
     PrDomEventKind_HashChange,         // html/#hashchangeevent
+    PrDomEventKind_PageTransition,     // html/#pagetransitionevent
+    PrDomEventKind_BeforeUnload,       // html/#beforeunloadevent
     PrDomEventKind_Submit,             // html/#submitevent
     PrDomEventKind_FormData,           // html/#formdataevent
     PrDomEventKind_Toggle,             // html/#toggleevent
@@ -127,12 +134,12 @@ enum {
 };
 typedef uint8_t PrDomEventKind;
 
-// Creates an event of `type`, with one reference that the caller holds. A null `init` means prDomEventInitDefault.
-PrDomEvent* prDomEventCreate(PrStringView type, const PrDomEventInit* PR_NULLABLE init);
+// Creates an event of `type`, with one reference that the caller holds.
+PrDomEvent* prDomEventCreate(PrStringView type, const PrDomEventInit* init);
 
-// Creates an uninitialized event of `kind`, with one reference that the caller holds (dom/#dom-document-createevent).
-// Returns NotSupported for a kind that createEvent does not create.
-PrStatus prDomEventCreateUninitialized(PrDomEventKind kind, PrDomEvent* PR_NULLABLE* PR_NONNULL out);
+// Creates an uninitialized event of `kind`, created at `timeStamp` (PrDomEventInit), with one reference that the caller
+// holds (dom/#dom-document-createevent). Returns NotSupported for a kind that createEvent does not create.
+PrStatus prDomEventCreateUninitialized(PrDomEventKind kind, PrClockTime timeStamp, PrDomEvent* PR_NULLABLE* PR_NONNULL out);
 
 // Writes the kind that createEvent's `interface` names, matched ASCII case-insensitively, including legacy names.
 // Returns false for the name of an interface that the engine lacks, and leaves `out` unchanged.
@@ -192,8 +199,8 @@ bool prDomEventComposed(const PrDomEvent* event);
 // Returns true if the engine fired the event, rather than a caller or a script (dom/#dom-event-istrusted).
 bool prDomEventIsTrusted(const PrDomEvent* event);
 
-// Returns the time at which the event was created, in milliseconds of the engine's monotonic clock.
-double prDomEventTimeStamp(const PrDomEvent* event);
+// Returns the time at which the event was created, as its creator gave it (PrDomEventInit).
+PrClockTime prDomEventTimeStamp(const PrDomEvent* event);
 
 // Sets the event's type, bubbles and cancelable, and clears its target and the flags of a previous dispatch
 // (dom/#dom-event-initevent). Does nothing while the event is being dispatched.
@@ -214,7 +221,7 @@ PR_HANDLE_UPCAST(DomCustomEvent, DomEvent, Event)
 PrDomCustomEvent* PR_NULLABLE prDomCustomEventQuery(PrDomEvent* PR_NULLABLE object);
 
 // Creates a CustomEvent of `type`, in the same way as prDomEventCreate.
-PrDomCustomEvent* prDomCustomEventCreate(PrStringView type, const PrDomEventInit* PR_NULLABLE init);
+PrDomCustomEvent* prDomCustomEventCreate(PrStringView type, const PrDomEventInit* init);
 
 // Initializes the event in the same way as prDomEventInitEvent (dom/#dom-customevent-initcustomevent). If this returns
 // true, the caller sets the detail. Returns false while the event is being dispatched.
@@ -246,8 +253,8 @@ static inline PrDomUiEventInit prDomUiEventInitDefault(void) {
 // Returns an Event as a UIEvent, or null if it is not one.
 PrDomUiEvent* PR_NULLABLE prDomUiEventQuery(PrDomEvent* PR_NULLABLE object);
 
-// Creates a UIEvent of `type`, with one reference that the caller holds. A null `init` means prDomUiEventInitDefault.
-PrDomUiEvent* prDomUiEventCreate(PrStringView type, const PrDomUiEventInit* PR_NULLABLE init);
+// Creates a UIEvent of `type`, with one reference that the caller holds.
+PrDomUiEvent* prDomUiEventCreate(PrStringView type, const PrDomUiEventInit* init);
 
 // Return the event's view, or null if it has none, and its detail.
 PrDomEventTarget* PR_NULLABLE prDomUiEventView(PrDomUiEvent* event);
@@ -286,9 +293,8 @@ static inline PrDomFocusEventInit prDomFocusEventInitDefault(void) {
 // Returns an Event as a FocusEvent, or null if it is not one.
 PrDomFocusEvent* PR_NULLABLE prDomFocusEventQuery(PrDomEvent* PR_NULLABLE object);
 
-// Creates a FocusEvent of `type`, with one reference that the caller holds. A null `init` means
-// prDomFocusEventInitDefault.
-PrDomFocusEvent* prDomFocusEventCreate(PrStringView type, const PrDomFocusEventInit* PR_NULLABLE init);
+// Creates a FocusEvent of `type`, with one reference that the caller holds.
+PrDomFocusEvent* prDomFocusEventCreate(PrStringView type, const PrDomFocusEventInit* init);
 
 // Returns the related target, as the current dispatch retargets it, or null if there is none.
 PrDomEventTarget* PR_NULLABLE prDomFocusEventRelatedTarget(PrDomFocusEvent* event);
@@ -355,9 +361,8 @@ static inline PrDomMouseEventInit prDomMouseEventInitDefault(void) {
 // Returns an Event as a MouseEvent, or null if it is not one.
 PrDomMouseEvent* PR_NULLABLE prDomMouseEventQuery(PrDomEvent* PR_NULLABLE object);
 
-// Creates a MouseEvent of `type`, with one reference that the caller holds. A null `init` means
-// prDomMouseEventInitDefault.
-PrDomMouseEvent* prDomMouseEventCreate(PrStringView type, const PrDomMouseEventInit* PR_NULLABLE init);
+// Creates a MouseEvent of `type`, with one reference that the caller holds.
+PrDomMouseEvent* prDomMouseEventCreate(PrStringView type, const PrDomMouseEventInit* init);
 
 // Returns the event's members, as its init gave them. The related target is retargeted by the current dispatch.
 PrDomMouseEventInit prDomMouseEventMembers(PrDomMouseEvent* event);
@@ -426,9 +431,8 @@ static inline PrDomWheelEventInit prDomWheelEventInitDefault(void) {
 // Returns an Event as a WheelEvent, or null if it is not one.
 PrDomWheelEvent* PR_NULLABLE prDomWheelEventQuery(PrDomEvent* PR_NULLABLE object);
 
-// Creates a WheelEvent of `type`, with one reference that the caller holds. A null `init` means
-// prDomWheelEventInitDefault.
-PrDomWheelEvent* prDomWheelEventCreate(PrStringView type, const PrDomWheelEventInit* PR_NULLABLE init);
+// Creates a WheelEvent of `type`, with one reference that the caller holds.
+PrDomWheelEvent* prDomWheelEventCreate(PrStringView type, const PrDomWheelEventInit* init);
 
 // Returns the event's members, as its init gave them. The related target is retargeted by the current dispatch.
 PrDomWheelEventInit prDomWheelEventMembers(PrDomWheelEvent* event);
@@ -484,8 +488,8 @@ static inline PrDomPointerEventInit prDomPointerEventInitDefault(void) {
 PrDomPointerEvent* PR_NULLABLE prDomPointerEventQuery(PrDomEvent* PR_NULLABLE object);
 
 // Creates a PointerEvent of `type`, with one reference that the caller holds. The event holds a reference to each of
-// its coalesced and predicted events. A null `init` means prDomPointerEventInitDefault.
-PrDomPointerEvent* prDomPointerEventCreate(PrStringView type, const PrDomPointerEventInit* PR_NULLABLE init);
+// its coalesced and predicted events.
+PrDomPointerEvent* prDomPointerEventCreate(PrStringView type, const PrDomPointerEventInit* init);
 
 // Returns the event's members, with both forms of its orientation. The pointer type is valid as long as the event is.
 // The returned init leaves the coalesced and predicted events empty.
@@ -546,9 +550,8 @@ static inline PrDomKeyboardEventInit prDomKeyboardEventInitDefault(void) {
 // Returns an Event as a KeyboardEvent, or null if it is not one.
 PrDomKeyboardEvent* PR_NULLABLE prDomKeyboardEventQuery(PrDomEvent* PR_NULLABLE object);
 
-// Creates a KeyboardEvent of `type`, with one reference that the caller holds. A null `init` means
-// prDomKeyboardEventInitDefault.
-PrDomKeyboardEvent* prDomKeyboardEventCreate(PrStringView type, const PrDomKeyboardEventInit* PR_NULLABLE init);
+// Creates a KeyboardEvent of `type`, with one reference that the caller holds.
+PrDomKeyboardEvent* prDomKeyboardEventCreate(PrStringView type, const PrDomKeyboardEventInit* init);
 
 // Returns the event's members, as its init gave them. The key and the code are valid until the event changes.
 PrDomKeyboardEventInit prDomKeyboardEventMembers(PrDomKeyboardEvent* event);
@@ -570,7 +573,7 @@ PR_HANDLE_UPCAST(DomClipboardEvent, DomEvent, Event)
 PrDomClipboardEvent* PR_NULLABLE prDomClipboardEventQuery(PrDomEvent* PR_NULLABLE object);
 
 // Creates a ClipboardEvent of `type` whose transfer holds `text`.
-PrDomClipboardEvent* prDomClipboardEventCreate(PrStringView type, const PrDomEventInit* PR_NULLABLE init, PrStringView text);
+PrDomClipboardEvent* prDomClipboardEventCreate(PrStringView type, const PrDomEventInit* init, PrStringView text);
 
 // Returns the event's transfer, which the event holds a reference to.
 PrDomDataTransfer* prDomClipboardEventClipboardData(const PrDomClipboardEvent* event);
@@ -595,7 +598,7 @@ PR_HANDLE_UPCAST(DomInputEvent, DomEvent, Event)
 PrDomInputEvent* PR_NULLABLE prDomInputEventQuery(PrDomEvent* PR_NULLABLE object);
 
 // Creates an InputEvent of `type` (uievents/#dictdef-inputeventinit). A null `data` is a null data attribute.
-PrDomInputEvent* prDomInputEventCreate(PrStringView type, const PrDomUiEventInit* PR_NULLABLE init, PrStringView data,
+PrDomInputEvent* prDomInputEventCreate(PrStringView type, const PrDomUiEventInit* init, PrStringView data,
     PrStringView inputType, bool isComposing);
 
 // The attributes of the event. `data` is the null view if the event has no data.
@@ -613,9 +616,8 @@ PR_HANDLE_UPCAST(DomCompositionEvent, DomEvent, Event)
 PrDomCompositionEvent* PR_NULLABLE prDomCompositionEventQuery(PrDomEvent* PR_NULLABLE object);
 
 // Creates a CompositionEvent of `type` whose data is `data` (uievents/#dictdef-compositioneventinit), with one
-// reference that the caller holds. A null `init` means prDomUiEventInitDefault.
-PrDomCompositionEvent* prDomCompositionEventCreate(PrStringView type, const PrDomUiEventInit* PR_NULLABLE init,
-    PrStringView data);
+// reference that the caller holds.
+PrDomCompositionEvent* prDomCompositionEventCreate(PrStringView type, const PrDomUiEventInit* init, PrStringView data);
 
 // Returns the text that the input method generates, valid until the event changes.
 PrStringView prDomCompositionEventData(const PrDomCompositionEvent* event);
@@ -728,19 +730,33 @@ PrStatus prDomEventTargetDispatchEvent(PrDomEventTarget* target, PrDomEvent* eve
 // from null to a callback adds a listener for its events to the end of the target's list. That listener runs whatever
 // callback the handler holds at the time. Setting it to null removes that listener.
 
-// The value that an event handler's callback returns, as the processing algorithm reads it
+// How an event handler's callback is called, as the processing algorithm calls it
 // (html/#the-event-handler-processing-algorithm).
+enum {
+    PrDomEventHandlerCall_Event, // with the event
+    PrDomEventHandlerCall_Error, // with an ErrorEvent's message, filename, lineno, colno and error, as a Window's
+                                 // handler receives an ErrorEvent of type error
+
+    // With the event, as an OnBeforeUnloadEventHandler, whose return value is a DOMString?
+    PrDomEventHandlerCall_BeforeUnload,
+};
+typedef uint8_t PrDomEventHandlerCall;
+
+// The value that an event handler's callback returns, as the processing algorithm reads it. A callback called as an
+// OnBeforeUnloadEventHandler returns Null or String, and any other returns Other, True or False.
 enum {
     PrDomEventHandlerResult_Other,
     PrDomEventHandlerResult_True,
     PrDomEventHandlerResult_False,
+    PrDomEventHandlerResult_Null,
+    PrDomEventHandlerResult_String,
 };
 typedef uint8_t PrDomEventHandlerResult;
 
-// Called with each event that the handler receives. `error` is set when the handler belongs to a Window and the event
-// is an ErrorEvent of type error. A script callback then receives the event's message, filename, lineno, colno and
-// error instead of the event.
-typedef PrDomEventHandlerResult (*PrDomEventHandlerFn)(void* PR_NULLABLE context, PrDomEvent* event, bool error);
+// Called with each event that the handler receives, as `call` says. A callback that returns String writes the string to
+// `string`, which the caller owns.
+typedef PrDomEventHandlerResult (*PrDomEventHandlerFn)(void* PR_NULLABLE context, PrDomEvent* event,
+    PrDomEventHandlerCall call, PrRawString* string);
 
 // The callback of an event handler. The target keeps a copy, and calls retain and release on the copy's context if they
 // are given.
@@ -1099,6 +1115,39 @@ PrStatus prDomDocumentSetBody(PrDomDocument* document, PrDomElement* PR_NULLABLE
 // Returns the head element, which is the first head child of an html document element, or null
 // (html/#dom-document-head).
 PrDomElement* PR_NULLABLE prDomDocumentHead(PrDomDocument* document);
+
+// Returns the document's top layer (css-position-4/#document-top-layer) and writes the number of its elements to
+// `count`: the elements that render above the rest of the document, the last on top, such as HTML's modal dialogs. An
+// element whose removal is pending stays among them while its overlay keeps it rendered there (prDomElementInTopLayer).
+// The list is valid until the document next changes.
+PrDomElement* PR_NONNULL const* PR_NULLABLE prDomDocumentTopLayer(const PrDomDocument* document, uint32_t* count);
+
+// Returns true if the element is in its document's top layer and not pending removal
+// (css-position-4/#in-the-top-layer).
+bool prDomElementInTopLayer(const PrDomElement* element);
+
+// The changes to a document's top layer that a language makes for its elements, as HTML does for its modal dialogs.
+// Each is reported to what presents the document, which renders an element in the top layer while its overlay is auto
+// (css-position-4/#overlay). The language keeps whatever else the element's showing means, such as which pseudo-classes
+// it matches.
+//
+// prDomElementAddToTopLayer adds the element to the top of its document's top layer
+// (css-position-4/#add-an-element-to-the-top-layer). An element that the top layer holds pending removal moves to the
+// top and is no longer pending. Returns InvalidState for an element that is not connected, or that is in the top layer
+// and not pending removal.
+//
+// prDomElementRequestTopLayerRemoval requests the element's removal from the top layer
+// (css-position-4/#request-an-element-to-be-removed-from-the-top-layer). The element stays there, pending removal,
+// until the rendering update processes the removals: while its overlay keeps it rendered there, as an overlay
+// transition does, and no longer. Returns InvalidState for an element that is not in the top layer, or that is pending
+// removal already.
+//
+// prDomElementRemoveFromTopLayer removes the element from the top layer at once, pending removal or not
+// (css-position-4/#remove-an-element-from-the-top-layer-immediately). Returns InvalidState for an element that the top
+// layer does not hold. An element that leaves its document leaves the top layer at once.
+PrStatus prDomElementAddToTopLayer(PrDomElement* element);
+PrStatus prDomElementRequestTopLayerRemoval(PrDomElement* element);
+PrStatus prDomElementRemoveFromTopLayer(PrDomElement* element);
 
 // Returns the document's doctype, which is its first child that is a doctype, or null (dom/#dom-document-doctype).
 PrDomDocumentType* PR_NULLABLE prDomDocumentDoctype(PrDomDocument* document);
@@ -1628,7 +1677,9 @@ void prDomTokenListDestroy(PrDomTokenList* PR_NULLABLE list);
 // MutationObserver (dom)
 //
 // An observer is reference counted. Its caller and each node that it observes hold a reference. The observer's records
-// are delivered in a microtask, which the host of the changed node's document queues.
+// are delivered in a microtask of the agent of the changed node's document, or for a document that a DOMImplementation
+// or a DOMParser made, of its creator's. A document with neither has no agent, and its observers keep their records
+// until taken (prDomMutationObserverTakeRecord).
 
 // The kind of change that a record describes (dom/#dom-mutationrecord-type).
 enum {
@@ -1639,7 +1690,7 @@ enum {
 typedef uint8_t PrDomMutationType;
 
 // The members of MutationObserverInit (dom/#dictdef-mutationobserverinit). The `has` flags say whether each member was
-// given.
+// given. An old value that is true is given whatever its flag says.
 typedef struct PrDomMutationObserverInit {
     bool childList;
     bool attributes;
@@ -1648,7 +1699,9 @@ typedef struct PrDomMutationObserverInit {
     bool hasCharacterData;
     bool subtree;
     bool attributeOldValue;
+    bool hasAttributeOldValue;
     bool characterDataOldValue;
+    bool hasCharacterDataOldValue;
     bool hasAttributeFilter;
 } PrDomMutationObserverInit;
 
@@ -1693,8 +1746,8 @@ void* PR_NULLABLE prDomMutationObserverContext(const PrDomMutationObserver* obse
 // Returns true if a delivery of the observer's records is queued.
 bool prDomMutationObserverPending(const PrDomMutationObserver* observer);
 
-// Return the number of the observer's registrations, and the node of the one at `index`. A node that the observer is
-// registered on keeps it, as a script reaches it (dom/#registered-observer-list).
+// Return the number of the observer's registrations, transient ones included, and the node of the one at `index`. A
+// node that the observer is registered on keeps it, as a script reaches it (dom/#registered-observer-list).
 uint32_t prDomMutationObserverRegistrationCount(const PrDomMutationObserver* observer);
 PrDomNode* prDomMutationObserverRegistrationNode(const PrDomMutationObserver* observer, uint32_t index);
 
@@ -1943,9 +1996,6 @@ void prDomSelectionDeleteFromDocument(PrDomSelection* selection);
 // (selection-api/#dom-selection-containsnode).
 bool prDomSelectionContainsNode(const PrDomSelection* selection, PrDomNode* node, bool allowPartialContainment);
 
-// Returns the text within the selection's range, or the empty string if there is no range.
-PrRawString prDomSelectionToString(const PrDomSelection* selection);
-
 // Writes the range with each boundary point moved out of the shadow trees whose roots are not in `roots`, as a static
 // range that the caller holds (selection-api/#dom-selection-getcomposedranges). Writes none for an empty selection.
 // Returns the number written, which is zero or one.
@@ -2029,11 +2079,6 @@ typedef struct PrDomCustomElementRegistry {
     // Invokes a callback reaction of the element, and reports any exception it throws.
     void (*PR_NONNULL invoke)(void* PR_NULLABLE context, PrDomElement* element, void* definition,
         const PrDomCustomReaction* reaction);
-
-    // Runs `run` with `data` in a microtask (html/#queue-a-microtask), or `drop` with `data` if the microtask never
-    // runs. The DOM runs the reactions queued outside any [CEReactions] member in such a microtask.
-    void (*PR_NONNULL queueMicrotask)(void* PR_NULLABLE context, void (*PR_NONNULL run)(void* data),
-        void (*PR_NONNULL drop)(void* data), void* data);
 } PrDomCustomElementRegistry;
 
 // Returns true if `name` is a valid custom element name (html/#valid-custom-element-name). A name with a lone surrogate
@@ -2095,15 +2140,21 @@ typedef struct PrDomAgentOptions {
     PrTaskPool* PR_NULLABLE restylePool;
 } PrDomAgentOptions;
 
-// Returns the default options, which restyle on the agent's thread alone.
+// Returns the options that restyle on the agent's thread alone.
 PrDomAgentOptions prDomAgentOptionsDefault(void);
 
 // Creates an agent (html/#similar-origin-window-agent), which holds the state that the windows of one event loop share.
-// That state is the custom element reactions stack, and the threads that its documents' presentations run on
-// (PrCssPresentation). A null `options` means the defaults. The agent must outlive the documents that use it.
-PrDomAgent* prDomAgentCreate(const PrDomAgentOptions* PR_NULLABLE options);
+// That state is the custom element reactions stack, and the pool that its documents' presentations restyle on
+// (PrCssPresentation). The agent must outlive the documents that use it.
+//
+// `clock` is the clock that the agent's event loop runs on, which times its runs (prDomAgentRun) and is its pages'
+// clock unless their hosts give one (PrHtmlHost). It must outlive the agent. A null `options` means the defaults.
+PrDomAgent* prDomAgentCreate(const PrClock* clock, const PrDomAgentOptions* PR_NULLABLE options);
 
-// Frees the agent, and drops the reactions queued for a microtask. No [CEReactions] member may be running.
+// Returns the clock that the agent's event loop runs on (prDomAgentCreate).
+const PrClock* prDomAgentClock(const PrDomAgent* agent);
+
+// Frees the agent, and drops its queued microtasks. No [CEReactions] member may be running.
 void prDomAgentDestroy(PrDomAgent* PR_NULLABLE agent);
 
 // Returns the number of milliseconds until a task of the agent's event loop (html/#event-loop) can run. Returns zero if
@@ -2122,9 +2173,10 @@ double prDomAgentNextTaskDelay(PrDomAgent* agent);
 bool prDomAgentIsIdle(PrDomAgent* agent);
 
 // Runs at most one task of the agent's event loop: a posted task, or else a task of a window whose task can run now.
-// The windows take turns. In a window, the task queued first runs, or else the earliest due timer or animation frame.
-// Returns true if a task ran, and does not wait. Returns false during a task, and for a window whose document is
-// loading, except when called from its settle hook.
+// The windows take turns. In a window, the task queued first runs, or else the earliest due timer or animation frame. A
+// microtask checkpoint comes before the task, for what was queued outside one, and after it. Returns true if a task
+// ran, and does not wait. Returns false during a task, and for a window whose document is loading, except when called
+// from its settle hook.
 bool prDomAgentRunTask(PrDomAgent* agent);
 
 // Runs at most one task as prDomAgentRunTask does, during a task too, which waits for it as a task does that spins the
@@ -2147,39 +2199,64 @@ typedef void (*PrDomAgentWakeFn)(void* PR_NULLABLE context);
 // state of an agent. Any thread may call it.
 void prDomAgentSetWake(PrDomAgent* agent, PrDomAgentWakeFn PR_NULLABLE wake, void* PR_NULLABLE context);
 
-// Called on the agent's layout thread as it finishes the jobs that the presentations of its documents started
-// (prCssPresentationStart), at the point where waiting for them would no longer block. It must not call the agent or
-// its presentations. A host that waits for its next frame uses it to wake and start the next jobs, so that the layout
-// thread lays out what is ready without waiting for the frame.
-typedef void (*PrDomAgentLayoutDoneFn)(void* PR_NULLABLE context);
+// Called on the agent's thread with the data that a microtask was queued with.
+typedef void (*PrDomMicrotaskFn)(void* PR_NULLABLE data);
 
-// Sets the function that is called from now on as the agent's layout thread finishes its jobs. Null means no function,
-// which is the initial state of an agent.
-void prDomAgentSetLayoutDone(PrDomAgent* agent, PrDomAgentLayoutDoneFn PR_NULLABLE done, void* PR_NULLABLE context);
+// Queues a microtask (html/#queue-a-microtask) on the agent's microtask queue, which every window of the agent, its DOM
+// and the script engine of its realms share: `run` is called with `data` at the agent's next microtask checkpoint,
+// after the microtasks queued before it. If the agent is destroyed first, `drop`, unless it is null, is called with
+// `data` in its place. Call on the agent's thread.
+void prDomAgentQueueMicrotask(PrDomAgent* agent, PrDomMicrotaskFn run, PrDomMicrotaskFn PR_NULLABLE drop,
+    void* PR_NULLABLE data);
 
-// Called on the agent's thread with the context that it was added with (prDomAgentAddCheckpoint, prDomAgentAddUpdate).
+// Performs a microtask checkpoint (html/#perform-a-microtask-checkpoint): runs the queued microtasks, and those that
+// they queue, until the queue is empty, then calls each script engine's step (PrDomAgentScript), and does both again
+// while the steps leave the queue with microtasks. A checkpoint that one performs while it runs does nothing. The agent
+// performs one after each task. A host that calls the DOM outside a task performs one once it is done, unless the
+// agent's script runs (prDomAgentScriptRunning), so that what the calls queued, such as a mutation observer's
+// notification, runs then (html/#clean-up-after-running-script). Call on the agent's thread.
+void prDomAgentPerformMicrotaskCheckpoint(PrDomAgent* agent);
+
+// A script engine whose realms run on the agent: its execution contexts are on the agent's JavaScript execution context
+// stack while its script runs, and its step ends each of the agent's microtask checkpoints, in which HTML notifies
+// about rejected promises and clears kept objects (html/#perform-a-microtask-checkpoint).
+typedef struct PrDomAgentScript {
+    // Returns true while the engine's script runs.
+    bool (*running)(void* PR_NULLABLE context);
+
+    // Called once a checkpoint's queue is empty, with the agent whose checkpoint it is. It may queue microtasks, which
+    // the checkpoint runs before it ends.
+    void (*checkpointed)(void* PR_NULLABLE context, PrDomAgent* agent);
+    void* PR_NULLABLE context;
+} PrDomAgentScript;
+
+// Adds a script engine to the agent, or removes the one that `context` names. Checkpoints call the steps of the agent's
+// script engines in the order they were added. Call on the agent's thread.
+void prDomAgentAddScript(PrDomAgent* agent, const PrDomAgentScript* script);
+void prDomAgentRemoveScript(PrDomAgent* agent, const void* PR_NULLABLE context);
+
+// Returns true while the script of one of the agent's script engines runs: the agent's JavaScript execution context
+// stack is not empty, and the checkpoints that HTML performs only once it is empty wait.
+bool prDomAgentScriptRunning(const PrDomAgent* agent);
+
+// Called on the agent's thread with the context that it was added with (prDomAgentAddUpdate).
 typedef void (*PrDomAgentHookFn)(void* PR_NULLABLE context);
 
-// Adds or removes a microtask checkpoint (html/#perform-a-microtask-checkpoint), which prDomAgentRun performs after
-// each task, in the order the checkpoints were added. A script engine adds one for each agent that its realms run on.
-// Call on the agent's thread.
-void prDomAgentAddCheckpoint(PrDomAgent* agent, PrDomAgentHookFn fn, void* PR_NULLABLE context);
-void prDomAgentRemoveCheckpoint(PrDomAgent* agent, PrDomAgentHookFn fn, void* PR_NULLABLE context);
-
 // Adds or removes an update, which prDomAgentRun calls once the tasks that it ran are done, in the order the updates
-// were added. A view adds one to bring its document's rendering to its host's screen. Call on the agent's thread.
+// were added. A host that waits on what the tasks did, such as a print job on its document's load, adds one to check.
+// Call on the agent's thread.
 void prDomAgentAddUpdate(PrDomAgent* agent, PrDomAgentHookFn fn, void* PR_NULLABLE context);
 void prDomAgentRemoveUpdate(PrDomAgent* agent, PrDomAgentHookFn fn, void* PR_NULLABLE context);
 
-// Runs the tasks of the agent's event loop that can run, each followed by the checkpoints, until none can run or
-// `milliseconds` have passed, then calls the updates. A long load runs in turns of a few milliseconds each, so that
-// what it does reaches the screen as it goes, and a budget of zero runs one task. Returns true if a task ran. Call on
-// the agent's thread, outside any task.
+// Performs a microtask checkpoint, for what the host queued outside a task, then runs the tasks of the agent's event
+// loop that can run, each followed by a checkpoint, until none can run or `milliseconds` have passed on the agent's
+// clock, then calls the updates. A long load runs in turns of a few milliseconds each, so that the host's other work
+// goes on between them, and a budget of zero runs one task. Returns true if a task ran. Call on the agent's thread,
+// outside any task.
 bool prDomAgentRun(PrDomAgent* agent, double milliseconds);
 
-// Waits on the agent's thread until a task can run, a task is posted, the agent's layout thread finishes its jobs,
-// prDomAgentWake is called, or `milliseconds` pass. A negative `milliseconds` waits without a limit. Returns false once
-// prDomAgentStop has been called, at once.
+// Waits on the agent's thread until a task can run, a task is posted, prDomAgentWake is called, or `milliseconds` pass.
+// A negative `milliseconds` waits without a limit. Returns false once prDomAgentStop has been called, at once.
 bool prDomAgentWait(PrDomAgent* agent, double milliseconds);
 
 // Ends the agent's wait, or the next one if none is in progress. Any thread may call it, such as a host's window when

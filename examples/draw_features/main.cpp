@@ -20,11 +20,14 @@
 #include "pr/draw_list.h"
 #include "pr/draw_renderer.h"
 #include "pr/draw_select.h"
+#include "pr/file.h"
+#include "pr/file_select.h"
 #include "pr/gpu.h"
 #include "pr/gpu_select.h"
 #include "pr/image_select.h"
 #include "pr/net_select.h"
 #include "pr/print.h"
+#include "pr/resource_select.h"
 #include "pr/status.h"
 #include "pr/string.h"
 #include "pr/string_ops.h"
@@ -51,6 +54,9 @@ constexpr float kCaptionHeight = 28;
 // The drawings in a window, and the device that they render on.
 struct Window {
     const char* PR_NULLABLE word = nullptr;     // a word of the name of the drawing to open on
+    PrFileSystem* PR_NULLABLE files = nullptr;
+    PrClock* PR_NULLABLE appClock = nullptr;
+    PrResources* PR_NULLABLE resources = nullptr;
     Array<Drawing> drawings;
     uint32_t drawing = 0;
     double clock = 0;           // the drawing's time, in seconds, which stands while paused
@@ -179,7 +185,7 @@ PrAppOutput frame(void* context, PrAppWindow*, const PrAppFrame* f) {
         return PrAppOutput{.wantsFrame = creatingDevice(w)};
     prDrawPresenterWait(w.presenter);
     if (!w.paused)
-        w.clock += f->delta;
+        w.clock += f->delta / 1000;
 
     // The drawing draws in logical pixels above the caption, and the list's transform takes them to the display's
     // target pixels. The caption is a label, which the drawing draws over what it drew.
@@ -227,23 +233,34 @@ void capture(void* context, PrAppCapturedFn captured, void* capturedContext) {
         captured(capturedContext, PrPixelView{});
 }
 
-// Composes the window: the host, the pool, the codecs, the drawings, the shaper and the list. The device is created on
-// the pool while the drawings load and the window opens. The window renders once the device is ready, and its close
-// stops the application.
+// Composes the window: the files and resources that the drawings read fonts from, the host, the pool, the codecs, the
+// drawings, the shaper and the list. The device is created on the pool while the drawings load and the window opens.
+// The window renders once the device is ready, and its close stops the application.
 bool start(void* context, PrApp* app) {
     Window& w = *static_cast<Window*>(context);
     w.app = app;
+    w.files = prFileSystemCreate(PrFileBackend_Default);
+    w.appClock = prAppClock(app);
+    w.resources = prResourcesCreate(PrResourceBackend_Default);
+    if (w.files == nullptr || w.resources == nullptr) {
+        printError("draw_features: the build has no file system, or the program has no resources\n");
+        prAppExit(app, 1);
+        return false;
+    }
     w.compressCodec = prCompressCodecSetCreateDefault();
     w.commands = prCommandRegistryCreate();
-    w.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default) : nullptr;
+    w.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default, w.appClock) : nullptr;
     PrAppHostDesc host{
         .app = app,
+        .clock = w.appClock,
         .name = "draw_features",
         .commands = w.commands,
         .net = w.net,
+        .files = w.files,
         .compress = w.compressCodec,
     };
     w.host = prAppHostCreate(&host);
+    setDrawingFiles(w.files, w.resources);
     w.pool = prTaskPoolCreate(PrTaskPoolBackend_Default, 1);
     w.imageCodec = prImageCodecSetCreateDefault(w.compressCodec);
     requestDevice(w);
@@ -292,6 +309,8 @@ void shutdown(void* context, PrApp*) {
     prNetDestroy(w.net);
     prCommandRegistryDestroy(w.commands);
     prCompressCodecSetDestroy(w.compressCodec);
+    prResourcesDestroy(w.resources);
+    prFileSystemDestroy(w.files);
 }
 
 } // namespace

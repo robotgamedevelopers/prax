@@ -4,9 +4,13 @@
 #include "pr/text_edit.h"
 #include "pr/text_edit_command.h"
 
+#include "tools/harness/harness_clock.h"
+
 #include "tools/harness/test.h"
 
 extern "C" int prTestTextEditCApi(void);
+
+using namespace harness;
 
 namespace pr_impl {
 
@@ -108,18 +112,22 @@ TEST_CASE("the public header compiles as C") {
 }
 
 TEST_CASE("a caret shows for half a second from its last move, then hides for half a second") {
-    PrTextEditCaretBlink blink = prTextEditCaretBlinkAt(10, 10);
+    PrTextEditCaretBlink blink = prTextEditCaretBlinkAt(manualTime(10000), manualTime(10000));
     CHECK(blink.on);
-    CHECK(blink.next == 10.5);
-    blink = prTextEditCaretBlinkAt(10, 10.75);
+    CHECK(blink.next == manualTime(10500));
+    blink = prTextEditCaretBlinkAt(manualTime(10000), manualTime(10750));
     CHECK(!blink.on);
-    CHECK(blink.next == 11);
-    blink = prTextEditCaretBlinkAt(10, 11.25);
+    CHECK(blink.next == manualTime(11000));
+    blink = prTextEditCaretBlinkAt(manualTime(10000), manualTime(11250));
     CHECK(blink.on);
-    CHECK(blink.next == 11.5);
-    blink = prTextEditCaretBlinkAt(10, 9);
+    CHECK(blink.next == manualTime(11500));
+    blink = prTextEditCaretBlinkAt(manualTime(10000), manualTime(9000));
     CHECK(blink.on);
-    CHECK(blink.next == 10.5);
+    CHECK(blink.next == manualTime(10500));
+    // A caret that never moved blinks from now.
+    blink = prTextEditCaretBlinkAt(prClockTimeNone(), manualTime(3000));
+    CHECK(blink.on);
+    CHECK(blink.next == manualTime(3500));
 }
 
 TEST_CASE("a buffer reads back through chunks wherever the gap stands") {
@@ -891,26 +899,6 @@ TEST_CASE("many edits at scattered places agree with a plain string") {
     prTextEditBufferDestroy(b);
 }
 
-TEST_CASE("an editor's units follow its text's clusters, words and lines") {
-    PrStringView text = "one two\nthree";
-    CHECK(prTextEditWordAfter(text, 0) == 3);
-    CHECK(prTextEditWordAfter(text, 3) == 7);
-    CHECK(prTextEditWordBefore(text, 7) == 4);
-    CHECK(prTextEditLineStart(text, 10) == 8);
-    CHECK(prTextEditLineEnd(text, 2) == 7);
-    uint32_t low = 0;
-    uint32_t high = 0;
-    prTextEditUnitAround(text, 5, PrTextEditUnit_Word, &low, &high);
-    CHECK(low == 4);
-    CHECK(high == 7);
-    prTextEditUnitAround(text, 9, PrTextEditUnit_Line, &low, &high);
-    CHECK(low == 8);
-    CHECK(high == 13);
-    PrStringView accent = "e\xcc\x81x";
-    CHECK(prTextEditClusterAfter(accent, 0) == 3);
-    CHECK(prTextEditClusterBefore(accent, 3) == 0);
-}
-
 TEST_CASE("a key press names a command") {
     bool extend = false;
     PrAppEvent left{.kind = PrAppEventKind_KeyDown, .keyboard = {.key = PrAppKey_Left}};
@@ -925,30 +913,6 @@ TEST_CASE("a key press names a command") {
     CHECK(prTextEditCommandFromKey(&undo, &extend) == PrTextEditCommand_Redo);
     PrAppEvent letter{.kind = PrAppEventKind_KeyDown, .keyboard = {.key = 'Z'}};
     CHECK(prTextEditCommandFromKey(&letter, &extend) == PrTextEditCommand_None);
-}
-
-TEST_CASE("an editor's words are UAX #29's, with runs of Han and of Hiragana whole") {
-    uint32_t low = 0;
-    uint32_t high = 0;
-    PrStringView english = "don't stop, 3.14 now";
-    prTextEditUnitAround(english, 1, PrTextEditUnit_Word, &low, &high);
-    CHECK(low == 0);
-    CHECK(high == 5);
-    prTextEditUnitAround(english, 13, PrTextEditUnit_Word, &low, &high);
-    CHECK(low == 12);
-    CHECK(high == 16);
-    CHECK(prTextEditWordAfter(english, 0) == 5);
-    CHECK(prTextEditWordBefore(english, 12) == 6);
-    // Katakana, then Han, then Hiragana: each script's run is its own word.
-    PrStringView japanese = "\xe3\x82\xab\xe3\x82\xbf\xe6\xbc\xa2\xe5\xad\x97\xe3\x81\xb2\xe3\x82\x89";
-    prTextEditUnitAround(japanese, 0, PrTextEditUnit_Word, &low, &high);
-    CHECK(low == 0);
-    CHECK(high == 6);
-    prTextEditUnitAround(japanese, 6, PrTextEditUnit_Word, &low, &high);
-    CHECK(low == 6);
-    CHECK(high == 12);
-    CHECK(prTextEditWordAfter(japanese, 12) == 18);
-    CHECK(prTextEditWordBefore(japanese, 18) == 12);
 }
 
 TEST_CASE("a buffer with no styles has no runs, and setting style zero back removes them") {

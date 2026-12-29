@@ -11,6 +11,7 @@
 #include "pr/sort.h"
 #include "pr/text_buffer.h"
 
+#include "css/src/css_animate.h"
 #include "css/src/css_at_rule.h"
 #include "css/src/css_counter.h"
 #include "css/src/css_counter_pass.h"
@@ -178,7 +179,7 @@ PrStringView nameOf(CssValueRun run, uint32_t at) {
 
 // Notes what the content of a margin box reads of the document.
 void noteReads(Pass& p, const CssComputedStyle* style) {
-    CssValueRun content = cssComputedValue(style, PrCssProperty_Content);
+    CssValueRun content = cssValueTreeScoped(cssComputedValue(style, PrCssProperty_Content), nullptr);
     eachItem(content, [&](uint32_t i, const CssValueNode* item) {
         if (cssValueIsFunction(item, PrCssKeyword_String))
             p.readsStrings = true;
@@ -685,7 +686,7 @@ struct Piece {
 // `text`, and to `made` what it is made from.
 void piecesOf(Pass& p, uint32_t page, PrLayoutMarginBox which, const CssComputedStyle* style, RawArray<char>& text,
         RawArray<Piece>& pieces, RawArray<char>& made) {
-    CssValueRun content = cssComputedValue(style, PrCssProperty_Content);
+    CssValueRun content = cssValueTreeScoped(cssComputedValue(style, PrCssProperty_Content), nullptr);
     uint32_t run = text.count;
     auto endRun = [&]() {
         if (text.count != run)
@@ -800,7 +801,7 @@ PrLayoutNode makeBox(Pass& p, const CssComputedStyle* style, PrLayoutStyleIndex 
         const RawArray<Piece>& pieces) {
     PrCssPresentation* r = p.r;
     PrLayoutNode box = prLayoutNodeCreateElement(p.tree, r->root, record);
-    CssValueRun content = cssComputedValue(style, PrCssProperty_Content);
+    CssValueRun content = cssValueTreeScoped(cssComputedValue(style, PrCssProperty_Content), nullptr);
     for (const Piece& piece : pieces) {
         switch (piece.kind) {
             case PieceKind_Text:
@@ -880,6 +881,20 @@ void commit(PrCssPresentation* r, uint32_t pages) {
 }
 
 } // namespace
+
+void cssPresentationSetPagination(PrCssPresentation* presentation, const PrLayoutPagination* PR_NULLABLE pagination) {
+    prLayoutTreeSetPagination(presentation->tree, pagination);
+    bool compositing = pagination == nullptr;
+    if (compositing == presentation->compositing)
+        return;
+    presentation->compositing = compositing;
+    cssAnimateCompositingChanged(presentation);
+}
+
+void cssPresentationSettlePages(PrCssPresentation* presentation) {
+    cssAnimateSampleStaleAgain(presentation);
+    prCssPresentationSettle(presentation);
+}
 
 void cssPresentationSetPageMargins(PrCssPresentation* presentation, const CssPageBoxes& boxes, bool boxesChanged) {
     PrCssPresentation* r = presentation;

@@ -135,10 +135,13 @@ def check_public_includes(report, path, text):
 
 def declares_anything(text):
     """Returns true if a file has code, not just preprocessor lines. A header of only macros has no names to put in a
-    namespace."""
+    namespace. A preprocessor line continues onto the next while it ends in a backslash."""
+    directive = False
     for line in text.split("\n"):
         line = line.strip()
-        if not line or line.startswith(("#", "//", "/*", "*")):
+        continued = directive
+        directive = (continued or line.startswith("#")) and line.endswith("\\")
+        if continued or not line or line.startswith(("#", "//", "/*", "*")):
             continue
         return True
     return False
@@ -553,15 +556,16 @@ def check_linkage(report, path, text):
     """Only the public headers give C linkage. A definition takes it from the declaration that it implements, so
     internal code opens no extern "C" block and defines nothing with it. Internal code declares with C linkage only
     what C defines: a compiler intrinsic, whose name starts with an underscore, a function of the C library that
-    C_LIBRARY names, a tree-sitter grammar's function (tree_sitter_<grammar>), which its generated parser defines, or a
-    test's C translation unit, whose functions take the library's prefix because they reach the linker by their names
-    alone. Such a declaration is at global scope, where the name it declares lives."""
+    C_LIBRARY names, a tree-sitter grammar's function (tree_sitter_<grammar>), which its generated parser defines, a
+    function of dav1d that its public headers do not declare (dav1d_), or a test's C translation unit, whose functions
+    take the library's prefix because they reach the linker by their names alone. Such a declaration is at global
+    scope, where the name it declares lives."""
     code = mask_non_code(text)
     for match in re.finditer(r'^([ \t]*)extern "C" [^;{(]*?\b(\w+)\s*\(', text, re.M):
         if code[match.start(2)] == " ":
             continue
         name = match.group(2)
-        if not name.startswith(("pr", "_", "tree_sitter_")) and name not in C_LIBRARY:
+        if not name.startswith(("pr", "_", "tree_sitter_", "dav1d_")) and name not in C_LIBRARY:
             report.add(path, line_of(text, match.start()), "linkage",
                        'extern "C" %s has no prefix; a name with C linkage takes pr' % name)
         spans = namespace_spans(code, r"\w+") + namespace_spans(code.replace("namespace {", "namespace _ {"), "_")
@@ -680,10 +684,18 @@ def check_anonymous_namespace(report, path, text):
 # A system facility's header belongs in the source that wraps the facility, because the rest of the library reaches
 # the facility only through that source.
 WRAPPERS = {
+    "lib/app/backends/android/src/android_input.cpp": {"android/input.h", "android/keycodes.h"},
+    "lib/app/backends/android/src/app_android.cpp": {"android/choreographer.h", "android/configuration.h",
+                                                     "android/input.h", "android/log.h", "android/looper.h",
+                                                     "android/native_activity.h", "android/native_window.h",
+                                                     "android_native_app_glue.h", "pthread.h", "time.h"},
+    "lib/app/backends/android/tests/test_app_android_input.cpp": {"android/input.h", "android/keycodes.h"},
+    "lib/app/backends/appkit/src/app_appkit_data.mm": {"sys/xattr.h"},
     "lib/app/backends/shared/src/app_shared_freedesktop.cpp": {"errno.h", "fcntl.h", "spawn.h", "stdio.h", "stdlib.h",
                                                                "string.h", "sys/stat.h", "sys/wait.h", "time.h",
                                                                "unistd.h"},
-    "lib/app/backends/shared/src/app_shared_linux.cpp": {"errno.h", "fcntl.h", "sys/eventfd.h", "unistd.h"},
+    "lib/app/backends/shared/src/app_shared_linux.cpp": {"errno.h", "fcntl.h", "sys/eventfd.h", "time.h",
+                                                          "unistd.h"},
     "lib/app/backends/shared/src/app_shared_linux.h": {"poll.h"},
     "lib/app/backends/shared/src/app_shared_xkb.cpp": {"linux/input-event-codes.h", "locale.h", "stdlib.h"},
     "lib/app/backends/shared/src/app_shared_xkb.h": {"xkbcommon/xkbcommon-compose.h", "xkbcommon/xkbcommon.h"},
@@ -695,12 +707,6 @@ WRAPPERS = {
                                                            "sys/mman.h", "unistd.h"},
     "lib/app/backends/wayland/src/app_wayland_window.cpp": {"fcntl.h", "stdlib.h", "string.h", "unistd.h"},
     "lib/app/backends/web/src/app_web.cpp": {"emscripten/emscripten.h", "emscripten/eventloop.h", "emscripten/html5.h"},
-    "lib/app/backends/android/src/android_input.cpp": {"android/input.h", "android/keycodes.h"},
-    "lib/app/backends/android/src/app_android.cpp": {"android/choreographer.h", "android/configuration.h",
-                                                     "android/input.h", "android/log.h", "android/looper.h",
-                                                     "android/native_activity.h", "android/native_window.h",
-                                                     "android_native_app_glue.h", "pthread.h"},
-    "lib/app/backends/android/tests/test_app_android_input.cpp": {"android/input.h", "android/keycodes.h"},
     "lib/app/backends/win32/src/app_win32.h": {"dwmapi.h", "dxgi1_6.h", "imm.h", "objbase.h", "ole2.h", "shellapi.h",
                                                  "shellscalingapi.h", "shlobj.h", "shobjidl.h", "windows.h",
                                                  "wtsapi32.h"},
@@ -711,47 +717,57 @@ WRAPPERS = {
     "lib/app/backends/x11/src/app_x11_display.cpp": {"stdlib.h", "string.h"},
     "lib/app/backends/x11/src/app_x11_input.cpp": {"stdlib.h"},
     "lib/app/backends/x11/src/app_x11_window.cpp": {"fcntl.h", "stdlib.h", "string.h", "unistd.h", "xcb/shape.h"},
+    "lib/audio/backends/aaudio/src/audio_aaudio.cpp": {"aaudio/AAudio.h", "android/log.h"},
     "lib/audio/backends/apple/src/audio_apple.cpp": {"AudioToolbox/AudioToolbox.h", "CoreAudio/CoreAudio.h",
                                                      "TargetConditionals.h"},
-    "lib/audio/backends/aaudio/src/audio_aaudio.cpp": {"aaudio/AAudio.h", "android/log.h"},
     "lib/audio/backends/windows/src/audio_windows.cpp": {"audioclient.h", "avrt.h", "mmdeviceapi.h", "mmreg.h",
                                                          "objbase.h", "windows.h"},
+    "lib/clock/backends/apple/src/clock_apple.cpp": {"mach/mach_time.h", "time.h"},
+    "lib/clock/backends/posix/src/clock_posix.cpp": {"time.h"},
+    "lib/clock/backends/windows/src/clock_windows.cpp": {"windows.h"},
     "lib/compress/backends/apple/src/compress_apple.cpp": {"compression.h"},
-    "lib/core/backends/apple/src/core_apple_resource.mm": {"Foundation/Foundation.h"},
-    "lib/core/backends/apple/src/core_apple_time.cpp": {"mach/mach_time.h"},
+    "lib/core/backends/apple/src/core_apple_perf.cpp": {"mach/mach_time.h"},
     "lib/core/backends/libc/src/core_libc.cpp": {"malloc.h", "malloc/malloc.h", "stdlib.h"},
     "lib/core/backends/mimalloc/src/core_mimalloc.cpp": {"malloc.h", "malloc/malloc.h", "stdlib.h"},
     "lib/core/backends/posix/src/core_posix_environment.cpp": {"stdlib.h", "string.h", "unistd.h"},
-    "lib/core/backends/posix/src/core_posix_fail.cpp": {"TargetConditionals.h", "execinfo.h", "signal.h", "stdio.h",
-                                                        "stdlib.h", "string.h", "unistd.h"},
-    "lib/core/backends/posix/src/core_posix_file.cpp": {"dirent.h", "errno.h", "fcntl.h", "poll.h", "stdio.h",
-                                                        "stdlib.h", "string.h", "sys/event.h", "sys/inotify.h",
-                                                        "sys/mman.h", "sys/stat.h", "sys/syscall.h", "unistd.h"},
+    "lib/core/backends/posix/src/core_posix_fail.cpp": {"TargetConditionals.h", "signal.h", "stdio.h", "stdlib.h",
+                                                        "string.h", "unistd.h"},
+    "lib/core/backends/posix/src/core_posix_perf.cpp": {"time.h"},
     "lib/core/backends/posix/src/core_posix_random.cpp": {"stdlib.h", "unistd.h"},
-    "lib/core/backends/posix/src/core_posix_resource.cpp": {"limits.h", "unistd.h"},
+    "lib/core/backends/posix/src/core_posix_stack_trace.cpp": {"execinfo.h", "mach/mach.h", "pthread.h", "ptrauth.h",
+                                                               "stdio.h", "unistd.h"},
+    "lib/core/backends/posix/src/core_posix_stdio.cpp": {"errno.h", "unistd.h"},
     "lib/core/backends/posix/src/core_posix_thread.cpp": {"errno.h", "pthread.h", "stdlib.h", "time.h", "unistd.h"},
-    "lib/core/backends/posix/src/core_posix_time.cpp": {"time.h"},
     "lib/core/backends/posix/src/core_posix_vmem.cpp": {"sys/mman.h"},
-    "lib/core/backends/web/src/core_web_resource.cpp": {"stdlib.h", "string.h"},
     "lib/core/backends/windows/src/core_windows_environment.cpp": {"stdlib.h", "windows.h"},
-    "lib/core/backends/windows/src/core_windows_fail.cpp": {"stdio.h", "windows.h"},
-    "lib/core/backends/windows/src/core_windows_file.cpp": {"stdio.h", "stdlib.h", "windows.h"},
+    "lib/core/backends/windows/src/core_windows_fail.cpp": {"crtdbg.h", "stdio.h", "windows.h"},
+    "lib/core/backends/windows/src/core_windows_perf.cpp": {"windows.h"},
     "lib/core/backends/windows/src/core_windows_random.cpp": {"bcrypt.h", "windows.h"},
-    "lib/core/backends/windows/src/core_windows_resource.cpp": {"windows.h"},
+    "lib/core/backends/windows/src/core_windows_stack_trace.cpp": {"dbghelp.h", "stdio.h", "tlhelp32.h", "windows.h"},
+    "lib/core/backends/windows/src/core_windows_stdio.cpp": {"windows.h"},
     "lib/core/backends/windows/src/core_windows_thread.cpp": {"process.h", "stdlib.h", "windows.h"},
-    "lib/core/backends/windows/src/core_windows_time.cpp": {"windows.h"},
     "lib/core/backends/windows/src/core_windows_vmem.cpp": {"windows.h"},
     "lib/core/platform/apple/src/apple_string.mm": {"Foundation/Foundation.h"},
     "lib/core/platform/apple/tests/test_apple_string.mm": {"Foundation/Foundation.h"},
     "lib/core/platform/windows/src/windows_string.cpp": {"windows.h"},
     "lib/core/src/checksum.cpp": {"arm_acle.h", "immintrin.h"},
     "lib/core/src/thread.cpp": {"sanitizer/tsan_interface.h"},
+    "lib/credential/backends/keychain/src/credential_keychain.cpp": {"Security/Security.h"},
+    "lib/credential/backends/windows/src/credential_windows.cpp": {"wincred.h", "windows.h"},
+    "lib/dns/backends/apple/src/dns_apple.cpp": {"dispatch/dispatch.h", "dns_sd.h"},
+    "lib/dns/backends/posix/src/dns_posix.cpp": {"arpa/nameser.h", "netinet/in.h", "resolv.h"},
+    "lib/dns/backends/windows/src/dns_windows.cpp": {"windns.h", "windows.h"},
+    "lib/file/backends/posix/src/file_posix.cpp": {"dirent.h", "errno.h", "fcntl.h", "poll.h", "stdio.h", "stdlib.h",
+                                                   "string.h", "sys/event.h", "sys/file.h", "sys/inotify.h",
+                                                   "sys/mman.h", "sys/stat.h", "sys/syscall.h", "unistd.h"},
+    "lib/file/backends/windows/src/file_windows.cpp": {"stdio.h", "stdlib.h", "windows.h"},
+    "lib/font/backends/android/src/font_android.cpp": {"android/log.h"},
     "lib/font/backends/coretext/src/font_coretext.cpp": {"CoreText/CoreText.h"},
     "lib/font/backends/directwrite/src/font_directwrite.cpp": {"dwrite_3.h", "windows.h"},
-    "lib/font/backends/android/src/font_android.cpp": {"android/log.h"},
     "lib/font/backends/fontconfig/src/font_fontconfig.cpp": {"fontconfig/fontconfig.h"},
     "lib/gpu/backends/d3d11/src/gpu_d3d11.cpp": {"d3d11_4.h", "stdio.h"},
     "lib/gpu/backends/d3d12/src/gpu_d3d12.cpp": {"d3d12.h", "stdio.h"},
+    "lib/gpu/backends/d3d12/src/gpu_d3d12_video.cpp": {"d3d12.h", "d3d12video.h", "dxva.h", "windows.h"},
     "lib/gpu/backends/shared/src/gpu_shared_dxgi.h": {"dcomp.h", "dxgi1_6.h", "windows.h"},
     "lib/gpu/backends/vulkan/src/vulkan_features.h": {"vulkan/vulkan_core.h"},
     "lib/gpu/backends/vulkan/src/vulkan_platform.cpp": {"android/log.h", "dlfcn.h", "stdio.h", "stdlib.h",
@@ -765,8 +781,9 @@ WRAPPERS = {
         "CoreGraphics/CoreGraphics.h", "ImageIO/ImageIO.h"},
     "lib/image/backends/imageio/tests/test_image_imageio.cpp": {"CoreFoundation/CoreFoundation.h",
         "CoreGraphics/CoreGraphics.h", "ImageIO/ImageIO.h"},
-    "lib/media/backends/windows/src/media_windows.cpp": {"mfapi.h", "mferror.h", "mfidl.h", "mfreadwrite.h",
-                                                         "objbase.h", "shlwapi.h", "windows.h"},
+    "lib/media/backends/windows/src/media_windows.cpp": {"d3d11_4.h", "dxgi1_4.h", "mfapi.h", "mferror.h", "mfidl.h",
+                                                         "mfreadwrite.h", "mftransform.h", "objbase.h", "shlwapi.h",
+                                                         "windows.h", "wmcodecdsp.h"},
     "lib/net/backends/sockets/src/net_sockets_platform_posix.cpp": {"errno.h", "fcntl.h", "netdb.h", "netinet/in.h",
                                                                     "netinet/tcp.h", "poll.h", "sys/socket.h",
                                                                     "unistd.h"},
@@ -776,22 +793,28 @@ WRAPPERS = {
                                                          "sys/ioctl.h", "sys/syscall.h", "sys/sysctl.h",
                                                          "sys/wait.h", "termios.h", "unistd.h"},
     "lib/process/backends/windows/src/process_windows.cpp": {"windows.h"},
+    "lib/resource/backends/apple/src/resource_apple.cpp": {"CoreFoundation/CoreFoundation.h", "limits.h", "string.h"},
+    "lib/resource/backends/linux/src/resource_linux.cpp": {"limits.h", "unistd.h"},
+    "lib/resource/backends/shared/src/resource_shared_posix.cpp": {"fcntl.h", "sys/mman.h", "sys/stat.h", "unistd.h"},
+    "lib/resource/backends/web/src/resource_web.cpp": {"stdlib.h", "string.h"},
+    "lib/resource/backends/windows/src/resource_windows.cpp": {"windows.h"},
     "lib/text/backends/coretext/src/text_coretext.cpp": {"CoreText/CoreText.h"},
     "lib/tls/backends/apple/src/tls_apple.cpp": {"Network/Network.h", "Security/Security.h", "stdlib.h"},
     "lib/tls/backends/openssl/src/tls_openssl.cpp": {"openssl/err.h", "openssl/ssl.h", "openssl/x509v3.h"},
     "lib/tls/backends/schannel/src/tls_schannel.cpp": {"schannel.h", "security.h", "subauth.h", "wincrypt.h",
                                                        "windows.h"},
-    "lib/webview/backends/webview2/src/webview_webview2.cpp": {"WebView2EnvironmentOptions.h", "wincodec.h",
-                                                               "windows.h", "wrl.h"},
+    "lib/webview/backends/webview2/src/webview_webview2.cpp": {"combaseapi.h", "WebView2.h", "wincodec.h", "windows.h",
+                                                               "wrl.h"},
     "tools/harness/cpu_counters.cpp": {"libproc.h", "mach/mach_time.h", "TargetConditionals.h", "unistd.h",
                                        "windows.h"},
     "tools/harness/harness.cpp": {"arm_neon.h", "stdarg.h", "stdio.h", "stdlib.h"},
     "tools/harness/harness_streams.cpp": {"fcntl.h", "initializer_list", "io.h", "stdio.h", "unistd.h"},
     "tools/harness/net_peer.cpp": {"stdlib.h"},
-    "tools/viewer/source_pdf.cpp": {"CoreGraphics/CoreGraphics.h"},
     # The tests that check a backend against the facility that it wraps, which they reach directly.
-    "lib/core/backends/windows/tests/test_core_windows_file.cpp": {"windows.h"},
+    "lib/file/backends/posix/tests/test_file_posix.cpp": {"stdio.h", "sys/stat.h"},
+    "lib/file/backends/windows/tests/test_file_windows.cpp": {"windows.h"},
     "lib/gpu/backends/d3d12/tests/test_gpu_d3d12.cpp": {"d3d12.h", "windows.h"},
+    "lib/gpu/backends/shared/tests/test_gpu_shared_win32_handle.cpp": {"d3d11_1.h", "dxgi1_4.h", "windows.h"},
     "lib/gpu/backends/vulkan/tests/test_gpu_vulkan.cpp": {"vulkan/vulkan_core.h", "windows.h"},
     "lib/gpu/backends/vulkan/tests/test_gpu_vulkan_memory.cpp": {"vulkan/vulkan_core.h"},
     "lib/media/backends/windows/tests/test_media_windows.cpp": {"mfapi.h", "mfidl.h", "mfreadwrite.h", "objbase.h",
@@ -817,6 +840,16 @@ BUILTINS = {
     "lib/core/cpp/include/pr/bit_cast.h",
     "lib/layout/include/pr/layout_unit.h",
     "lib/layout/include/pr/layout_value.h",
+}
+
+# The headers of the compiler's vector intrinsics, which lib/simd's instruction sets wrap, by the instruction set's
+# header. Only the kernels that use SIMD include those headers, so the intrinsics reach no other client, though they are
+# public.
+INTRINSICS = {
+    "lib/simd/cpp/include/pr/simd_neon.h": {"arm_neon.h"},
+    "lib/simd/cpp/include/pr/simd_avx2.h": {"immintrin.h"},
+    "lib/simd/cpp/include/pr/simd_x86.h": {"immintrin.h"},
+    "lib/simd/cpp/include/pr/simd_wasm.h": {"wasm_simd128.h"},
 }
 
 # The one header that names the compiler's type intrinsics, which are its <type_traits>.
@@ -852,6 +885,7 @@ def check_stdlib(report, path, text):
         report.add(path, 1, "stdlib", "a public header cannot wrap a system facility; declare what it needs")
     else:
         allowed |= WRAPPERS.get(relative, set())
+    allowed |= INTRINSICS.get(relative, set())
     for match in re.finditer(r"#include <([^>]+)>", mask_non_code(text)):
         name = match.group(1)
         if name in allowed:
@@ -1266,39 +1300,34 @@ def is_managed_header(path):
     return any(posix(path).endswith("/lib/core/cpp/include/" + name) for name in MANAGED)
 
 
+# The C++ layers that are toolkits for implementations rather than APIs for applications: core's, which every
+# implementation is written with, and SIMD's, which an implementation's vector kernels are written with.
+TOOLKITS = ("core", "simd")
+
+
 def is_cpp_api_layer(path):
-    """Returns true for a file of a module's C++ layer, lib/<module>/cpp, other than core's toolkit, whose classes with
-    a constructor or destructor are the managed layer's. A C++ layer is an API for applications, whose classes own
-    their state as C++ classes do."""
+    """Returns true for a file of a module's C++ API, lib/<module>/cpp, rather than a toolkit (TOOLKITS). A C++ API is
+    for applications, and its classes own their state with constructors and destructors, as C++ classes do."""
     match = re.search(r"/lib/([\w/]+)/cpp/", posix(path))
-    return match is not None and match.group(1) != "core"
+    return match is not None and match.group(1) not in TOOLKITS
 
 
-# The files of lib that use a C++ layer's API, by the C++ layer's headers that each includes. A C++ layer is for
-# applications, so a library uses one only where its approval here says why.
-CPP_LAYER_USERS = {
-    # Studio Kit declares its group recipes as types (component_library.md, Records).
-    "lib/components/kit/src/kit.h": {"pr/ui_records.h"},
-}
-
-
-@functools.cache
-def cpp_layer_headers():
-    """Returns the public headers of the C++ layers other than core's toolkit, as they are included."""
-    found = set()
-    for header in glob.glob(os.path.join(ROOT, "lib", "**", "cpp", "include", "pr", "*.h"), recursive=True):
-        if is_cpp_api_layer(header):
-            found.add("pr/" + os.path.basename(header))
-    return found
+# The destructors that an implementation may declare, each of a type that owns nothing: a profiling scope's, which
+# records the end of its block (PR_PERF_SCOPE), since a scope that its block ends is what makes profiling quick to add
+# and remove.
+SCOPE_DESTRUCTORS = ("PerfScope",)
 
 
 def check_destructors(report, path, text):
     """An implementation manages memory explicitly: an owner resets what it owns, and no type runs code when it goes
-    away. So a file of lib declares no destructor, except a header of the managed layer and a file of a C++ layer."""
+    away. So a file of lib declares no destructor, except a header of the managed layer, a file of a C++ layer, and a
+    scope that owns nothing (SCOPE_DESTRUCTORS)."""
     if not is_implementation(path) or is_managed_header(path) or is_cpp_api_layer(path):
         return
     code = mask_non_code(text)
     for match in re.finditer(r"^[ \t]*(?:virtual[ \t]+)?(?:\w+::)?~[ \t]*(\w+)[ \t]*\([ \t]*\)", code, re.M):
+        if match.group(1) in SCOPE_DESTRUCTORS:
+            continue
         report.add(path, line_of(text, match.start(1)), "destructor",
                    "~%s is a destructor; an implementation resets what it owns explicitly" % match.group(1))
 
@@ -1312,21 +1341,6 @@ def check_managed_includes(report, path, text):
         if match.group(1) in MANAGED:
             report.add(path, line_of(text, match.start()), "managed-include",
                        "%s is the managed layer's, which applications and tests use" % match.group(1))
-
-
-def check_cpp_layer_includes(report, path, text):
-    """A C++ layer is an API for applications and tests. A file of lib includes a C++ layer's headers only from its own
-    layer, or where CPP_LAYER_USERS approves it."""
-    if not is_implementation(path) or is_cpp_api_layer(path):
-        return
-    relative = posix(os.path.relpath(path, ROOT))
-    approved = CPP_LAYER_USERS.get(relative, set())
-    for match in re.finditer(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', text, re.M):
-        header = match.group(1)
-        if header in cpp_layer_headers() and header not in approved:
-            report.add(path, line_of(text, match.start()), "cpp-layer-include",
-                       "%s is a C++ layer's, which applications use; a library uses it only where CPP_LAYER_USERS "
-                       "approves" % header)
 
 
 ALIASES = ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64",
@@ -1409,6 +1423,76 @@ def check_count_of(report, path, text):
     for match in re.finditer(pattern, code):
         report.add(path, line_of(text, match.start()), "count-of",
                    "%s is countOf's; use pr/count_of.h" % match.group(0).strip())
+
+
+# Parentheses with at most three levels of parentheses inside them.
+NESTED_PARENS = r"\([^()]*\)"
+for _ in range(3):
+    NESTED_PARENS = r"\((?:[^()]|%s)*\)" % NESTED_PARENS
+
+# A cast of what pr/memory.h allocates to a pointer to a type, whose size is the argument: its type, the allocator, and
+# the size.
+RAW_TYPED_ALLOCATION = re.compile(
+    r"static_cast<\s*(?P<type>[\w:]+(?:<[^<>()]*>)?)\s*\*\s*>\s*\(\s*(?P<allocator>prMemoryAlloc(?:Zeroed)?)\s*\("
+    r"(?P<size>(?:[^()]|%s)*)\)\s*\)" % NESTED_PARENS)
+
+
+def outside_parens(expression):
+    """Returns `expression` with what each outermost pair of parentheses holds left out."""
+    while True:
+        stripped = re.sub(r"\([^()]*\)", "", expression)
+        if stripped == expression:
+            return stripped
+        expression = stripped
+
+
+def wrapped(expression):
+    """Returns true if one pair of parentheses holds all of `expression`."""
+    return expression.startswith("(") and expression.endswith(")") and outside_parens(expression) == ""
+
+
+def typed_allocation(match):
+    """Returns the call of pr/alloc.h that a raw allocation's match stands for, or None if its size is not one `T` or
+    a count of `T`, as a record with a tail of another size is not."""
+    type_name = match.group("type")
+    zeroed = match.group("allocator") == "prMemoryAllocZeroed"
+    size = match.group("size").strip()
+    one = r"sizeof\s*\(\s*" + re.escape(type_name) + r"\s*\)"
+    if re.fullmatch(one, size):
+        return "%s<%s>()" % ("allocZeroed" if zeroed else "alloc", type_name)
+    array = re.fullmatch(one + r"\s*\*\s*(?P<after>.+)|(?P<before>.+?)\s*\*\s*" + one, size)
+    if array is None:
+        return None
+    count = (array.group("after") or array.group("before")).strip()
+    # Outside parentheses, a count holds only products: an operator that binds as loosely as `*` or more loosely, as a
+    # sum, a quotient or a comparison does, makes a size that is not a count of `T`, or one that means another count
+    # once it moves into the call. A member access is part of an operand.
+    if re.search(r"[/%+\-<>=&|^?:,!]", outside_parens(count).replace("->", ".")):
+        return None
+    if wrapped(count):
+        count = count[1:-1].strip()
+    return "%s<%s>(%s)" % ("allocZeroedArray" if zeroed else "allocArray", type_name, count)
+
+
+def reaches_typed_allocation(path):
+    """Returns true for C++ that can include pr/alloc.h: all but core's own sources, beneath the C++ layer that has it,
+    and pr/alloc.h itself."""
+    relative = os.path.relpath(path, ROOT).replace(os.sep, "/")
+    if path.endswith(".c") or relative == "lib/core/cpp/include/pr/alloc.h":
+        return False
+    return not relative.startswith("lib/core/") or relative.startswith("lib/core/cpp/")
+
+
+def check_typed_allocation(report, path, text):
+    """Storage for a type, or for a count of it, is allocated through pr/alloc.h, which names the type once. Casting
+    what pr/memory.h returns is a second way to say the same thing, which may name a size of another type."""
+    if not reaches_typed_allocation(path):
+        return
+    for match in RAW_TYPED_ALLOCATION.finditer(mask_non_code(text)):
+        call = typed_allocation(match)
+        if call is not None:
+            report.add(path, line_of(text, match.start()), "typed-allocation",
+                       "%s is %s; use pr/alloc.h" % (re.sub(r"\s+", " ", match.group(0)), call))
 
 
 # An operand of a rounding: anything on one line, with at most one level of parentheses inside it.
@@ -1502,6 +1586,34 @@ def enclosed_by_braces(code, at):
             before = code[:i].rstrip()
             return not (before == "" or before[-1] in "){};" or re.search(r"\b(else|do|try)$", before))
     return False
+
+
+# A designated initializer whose value is a ternary of two constants, as `.kind = c ? Kind_A : Kind_B`.
+CONSTANT_TERNARY = re.compile(r"(?:^|[{,])\s*\.\w+\s*=\s*[^,;{}()?]+\?\s*([A-Za-z_]\w*)\s*:\s*([A-Za-z_]\w*)\s*(?=[,}])",
+                              re.M)
+
+
+# An enum whose typedef names an unsigned type at least as wide as an int: `enum { A }; typedef uint32_t T;`.
+WIDE_ENUM = re.compile(r"\benum\s*\{[^{}]*\}\s*;\s*typedef\s+(?:uint32_t|uint64_t)\s+(\w+)\s*;", re.S)
+
+
+def wide_enum_typedefs(texts):
+    """Returns the typedefs of enums whose type is unsigned and at least as wide as an int."""
+    return {match.group(1) for text in texts for match in WIDE_ENUM.finditer(mask_non_code(text))}
+
+
+def check_enum_ternaries(report, path, text, constants, wide):
+    """A ternary of two enum constants has the enum's type, whose underlying type MSVC takes to be int. A braced
+    initializer rejects narrowing a value that is not a constant, and MSVC rejects the change of sign from an int to
+    an unsigned type as wide (C2397). So a designated initializer whose value is such a ternary, of an enum whose type
+    is `uint32_t` or `uint64_t`, casts an arm to that type, as `.states = c ? PrSemanticStateFlags(A) : B` does."""
+    code = mask_non_code(text)
+    for match in CONSTANT_TERNARY.finditer(code):
+        kind = constants.get(match.group(1))
+        if kind is not None and kind in wide and constants.get(match.group(2)) == kind:
+            report.add(path, line_of(text, match.start()), "enum-ternary",
+                       "a ternary of %s and %s in a braced initializer narrows on MSVC; cast an arm to %s"
+                       % (match.group(1), match.group(2), kind))
 
 
 # An enum's constants and the typedef that names its type: `enum { A, B }; typedef uint8_t T;`.
@@ -1606,22 +1718,28 @@ def in_lambda_parameters(code, at):
     return False
 
 
-COMPILER_ATTRIBUTES = re.compile(r"\[\[\s*(?:gnu|clang|msvc)::|\b__attribute__\b|\b__declspec\b")
+COMPILER_ATTRIBUTES = re.compile(r"\[\[\s*(?:gnu|clang|msvc)::|\b__attribute__\b|\b__declspec\b"
+                                 r"|\b_(?:Nullable|Nonnull|Null_unspecified)\b")
 
 # The header that spells the compiler's attributes, as core's macros.
 ATTRIBUTE_HEADER = "lib/core/include/pr/base.h"
 
 
 def check_compiler_attributes(report, path, text):
-    """A compiler's own attribute is spelled through core's macros (pr/base.h), such as PR_NOINLINE, which give each
-    compiler its spelling. Only that header writes one."""
+    """A compiler's own attribute or nullability qualifier is spelled through core's macros (pr/base.h), such as
+    PR_NOINLINE and PR_NULLABLE, which give each compiler its spelling, or none. Only that header writes one."""
     if os.path.relpath(path, ROOT).replace(os.sep, "/") == ATTRIBUTE_HEADER:
         return
     code = mask_non_code(text)
     for match in COMPILER_ATTRIBUTES.finditer(code):
         report.add(path, line_of(text, match.start()), "compiler-attribute",
-                   "a compiler's attribute is spelled through a macro of pr/base.h, such as PR_NOINLINE")
+                   "a compiler's attribute is spelled through a macro of pr/base.h, such as PR_NOINLINE or PR_NULLABLE")
 
+
+# The values that the web platform defines whose text names other implementations: the PDF viewer plugin names
+# (html/#pdf-viewer-plugin-names). A literal that holds one names an implementation as the platform fixes, and cites
+# nothing.
+PLATFORM_VALUES = re.compile(r"Chrome PDF Viewer|Chromium PDF Viewer|Microsoft Edge PDF Viewer|WebKit built-in PDF")
 
 # Other implementations. A CSS vendor prefix, such as -webkit-, is syntax and not a reference.
 IMPLEMENTATION = re.compile(r"(?<![-\w.])(Chrome|Chromium|Blink|Safari|WebKit|Firefox|Gecko|Servo|Ladybird|LayoutNG"
@@ -1631,7 +1749,9 @@ IMPLEMENTATION = re.compile(r"(?<![-\w.])(Chrome|Chromium|Blink|Safari|WebKit|Fi
                             r"|Skottie|lottie-web|rlottie|ThorVG|thorvg"
                             r"|Skia|tiny-skia|Cairo|Blend2D|Vello|NanoVG|Direct2D|CoreGraphics|Core Graphics|Quartz"
                             r"|resvg|librsvg"
-                            r"|libjpeg|libpng|font-rs|stb_truetype)(?![-\w])")
+                            r"|SQLite|LevelDB|RocksDB|LMDB"
+                            r"|libjpeg|libpng|font-rs|stb_truetype"
+                            r"|Tailwind|tailwindcss)(?![-\w])")
 
 # Matches other implementations as a group, cited for a behavior: "as the browsers do", "all three browsers agree".
 IMPLEMENTATIONS = re.compile(r"\b(?:(?:as|like) (?:the |all three |other |major )?(?:browsers|engines)"
@@ -1648,10 +1768,13 @@ def check_implementation_names(report, path, text):
     """The library's comments and literals cite specifications, not other implementations. The library's behavior is
     its own decision, and what another implementation does belongs to the plan that weighed it. A backend names what it
     wraps. A string literal that is the name alone is a value that the web platform defines, as navigator.product is
-    "Gecko", and cites nothing."""
+    "Gecko", and cites nothing, as does a name in a string literal that is part of such a value (PLATFORM_VALUES)."""
     for start, end, comment in c_literals(text):
+        values = [] if comment else [m.span() for m in PLATFORM_VALUES.finditer(text, start, end)]
         for match in IMPLEMENTATION.finditer(text, start, end):
             if not comment and text[start:end] == '"%s"' % match.group(1):
+                continue
+            if any(value[0] <= match.start() and match.end() <= value[1] for value in values):
                 continue
             report.add(path, line_of(text, match.start()), "implementation",
                        "%s is another implementation; state the engine's behavior and its reason" % match.group(1))
@@ -1761,7 +1884,8 @@ THIRD_PARTY = {
     "wayland-protocols/xdg-output-unstable-v1-client-protocol.h": ("lib/app/backends/wayland/src/app_wayland.h",),
     "wayland-protocols/xdg-shell-client-protocol.h": ("lib/app/backends/wayland/src/app_wayland.h",),
     "tools/harness/test.h": ("lib/*/tests/*", "examples/*/tests/*", "apps/*/tests/*", "tools/*/tests/*",
-                             "tools/harness/kit_fixture.h", "tools/harness/test.cpp"),
+                             "tools/harness/arimo_font.h", "tools/harness/kit_fixture.h", "tools/harness/test.cpp",
+                             "tools/harness/ui_fixture.h", "tools/harness/test_files.cpp"),
     "mimalloc.h": ("lib/core/backends/mimalloc/src/core_mimalloc.cpp",),
     "doctest/doctest.h": DOCTEST_OWNERS,
     "rlottie.h": ("compare/lottie/rlottie_reference.cpp",),
@@ -1777,11 +1901,11 @@ THIRD_PARTY = {
     "common/xxhash.h": ("compare/compress/compress_compare.cpp",),
     "hb.h": ("lib/text/backends/harfbuzz/src/text_harfbuzz.cpp",),
     "tree_sitter/api.h": ("lib/syntax/backends/treesitter/src/syntax_treesitter.cpp",),
-    "freetype/freetype.h": ("lib/font/backends/freetype/src/font_freetype.cpp", "tools/suite/font/font_compare.cpp"),
-    "freetype/ftadvanc.h": ("tools/suite/font/font_compare.cpp",),
-    "freetype/ftmm.h": ("lib/font/backends/freetype/src/font_freetype.cpp", "tools/suite/font/font_compare.cpp"),
+    "freetype/freetype.h": ("lib/font/backends/freetype/src/font_freetype.cpp", "compare/font/font_compare.cpp"),
+    "freetype/ftadvanc.h": ("compare/font/font_compare.cpp",),
+    "freetype/ftmm.h": ("lib/font/backends/freetype/src/font_freetype.cpp", "compare/font/font_compare.cpp"),
     "freetype/ftmodapi.h": ("lib/font/backends/freetype/src/font_freetype.cpp",),
-    "freetype/ftoutln.h": ("lib/font/backends/freetype/src/font_freetype.cpp", "tools/suite/font/font_compare.cpp"),
+    "freetype/ftoutln.h": ("lib/font/backends/freetype/src/font_freetype.cpp", "compare/font/font_compare.cpp"),
     "freetype/ftsizes.h": ("lib/font/backends/freetype/src/font_freetype.cpp",),
     "freetype/tttables.h": ("lib/font/backends/freetype/src/font_freetype.cpp",),
 }
@@ -2024,11 +2148,12 @@ def binding_layer(path):
 def check_binding_includes(report, path, text):
     """A binding reaches every module through its public API, its own module's too. It includes public headers, which
     include the language layers of core and of other modules, and its own layer's implementation, never a module's
-    implementation."""
+    implementation. Its tests also include the test harness, and the files and the clock that every test reads with."""
     layer = binding_layer(path)
+    harness = ("tools/harness/test.h", "tools/harness/test_files.h", "tools/harness/harness_clock.h")
     for match in re.finditer(r'^#include "([^"]+)"', text, re.M):
         header = match.group(1)
-        if not (header.startswith("pr/") or header.startswith(layer) or header == "tools/harness/test.h"):
+        if not (header.startswith("pr/") or header.startswith(layer) or header in harness):
             report.add(path, line_of(text, match.start()), "binding-include",
                        "a binding includes %s, which is not public API" % header)
 
@@ -2135,55 +2260,47 @@ def check_backend_includes(report, path, text):
                        "a backend includes %s, which is not public API" % header)
 
 
+# The modules that only programs use, beside the backends and selectors: a font bundle is the fonts that a program
+# ships, so a library that shows text takes its fonts from its caller's set.
+PROGRAM_MODULES = ("font_bundle",)
+
+
 @functools.cache
-def backend_headers():
-    """Returns the directory of the backend that declares each backend's public header, by the header's name:
-    pr/<name>.h maps to lib/<interface>/backends/<backend>/. What an interface's backends share is not a backend."""
+def program_headers():
+    """Returns the headers that only programs and tests include, by name, each with the directories whose files include
+    it too: a backend's pr/<name>.h its backend's and its module's selector's, a selector's its own, and a header of a
+    module of PROGRAM_MODULES its module's. What an interface's backends share is not a backend."""
     found = {}
     for header in glob.glob(os.path.join(ROOT, "lib/*/backends/*/include/pr/*.h")):
         parts = os.path.relpath(header, ROOT).replace(os.sep, "/").split("/")
         if parts[3] != "shared":
-            found[parts[-1]] = "lib/%s/backends/%s/" % (parts[1], parts[3])
-    return found
-
-
-@functools.cache
-def selector_headers():
-    """Returns the module directory of each selector's public header, by the header's name: pr/<name>.h maps to
-    lib/<module>/."""
-    found = {}
+            found[parts[-1]] = ("lib/%s/backends/%s/" % (parts[1], parts[3]), "lib/%s/select/" % parts[1])
     for header in glob.glob(os.path.join(ROOT, "lib/*/select/include/pr/*.h")):
         parts = os.path.relpath(header, ROOT).replace(os.sep, "/").split("/")
-        found[parts[-1]] = "lib/%s/" % parts[1]
+        found[parts[-1]] = ("lib/%s/select/" % parts[1],)
+    for module in PROGRAM_MODULES:
+        for header in glob.glob(os.path.join(ROOT, "lib", module, "include/pr/*.h")):
+            found[os.path.basename(header)] = ("lib/%s/" % module,)
     return found
 
 
-def check_backend_headers(report, path, text, headers, selectors=None):
-    """A library never creates a backend, so that a program chooses each backend or brings its own (README.md): it takes
-    its objects from its caller, and reaches them through their interfaces. Only a backend's own files and its module's
-    selector include a backend's header. A test is a host, so it is not checked. Core binds its platform's backends at
+def check_program_headers(report, path, text, headers):
+    """A library never chooses what a program is made of, so that a program chooses each backend, or brings its own,
+    and the fonts that it ships (README.md). A library takes its objects from its caller and reaches them through their
+    interfaces. So only programs, tests and the directories that program_headers names include a backend's header, a
+    selector's or a program module's. A test is a host, so it is not checked. Core binds its platform's backends at
     compile time instead (lib/core/src/config.h, PR_USER_CONFIG), as a call through a table of functions would cost too
     much for an operation as small as locking a mutex, so its own files are not checked either."""
     relative = os.path.relpath(path, ROOT).replace(os.sep, "/")
     if relative.startswith("lib/core/"):
         return
     for match in re.finditer(r'^#include "pr/([^"]+)"', text, re.M):
-        # A selector creates backends, so only programs and tests may include one; a library receives its
-        # objects from its caller. A selector's own files include its header.
-        module = (selectors or {}).get(match.group(1))
-        if module is not None and not relative.startswith(module + "select/"):
-            report.add(path, line_of(text, match.start()), "backend-header",
-                       "pr/%s is %sselect's; a library takes the object from its caller" % (match.group(1), module))
+        owners = headers.get(match.group(1))
+        if owners is None or relative.startswith(owners):
             continue
-        backend = headers.get(match.group(1))
-        if backend is None or relative.startswith(backend):
-            continue
-        module = backend[:backend.index("/backends/") + 1]
-        if relative.startswith(module + "select/"):
-            continue
-        report.add(path, line_of(text, match.start()), "backend-header",
-                   "pr/%s belongs to the backend %s; a library takes the object from its caller" %
-                   (match.group(1), backend[:-1]))
+        report.add(path, line_of(text, match.start()), "program-header",
+                   "pr/%s is %s's, which only programs include; a library takes the object from its caller" %
+                   (match.group(1), owners[0][:-1]))
 
 
 @functools.cache
@@ -2235,9 +2352,10 @@ def check_homes(report, headers, sources, texts):
 # as PrIRect is of PrRect, is a tag of its own.
 TAGS = {
     "lib/core": ("Adler32", "Ascii", "Base64", "Blob", "ByteView", "Condition", "Core", "Crash", "Crc32",
-                 "DVec2", "Environment", "F32", "F64", "Fail", "File", "Float16", "Hash", "I64", "IVec2", "Mem", "Memory",
-                 "Mutex", "Notifier", "Pixel", "Pixels", "Random", "RawString", "Resource", "Sha1", "Status", "String",
-                 "TextBuffer", "Thread", "Time", "U64", "UVec2", "Utf8", "Vec2", "Vec3", "Vmem", "Wtf8", "Xxh64"),
+                 "DVec2", "Environment", "F32", "F64", "Fail", "FilePath", "Float16", "Hash", "I64", "IVec2", "Mem",
+                 "Memory", "Mutex", "Notifier", "Perf", "Pixel", "Pixels", "Random", "RawString", "StackTrace", "Status",
+                 "Stdio", "String", "TextBuffer", "Thread", "Time", "U64", "UVec2", "Utf8", "Vec2", "Vec3", "Vmem", "Wtf8",
+                 "Xxh64"),
     "lib/date_time": ("DateTime", "TimeZone"),
     "lib/geom": ("Affine2", "Affine4", "Corner", "DAffine2", "DMatrix3", "DMatrix4", "IRect", "Matrix3", "Matrix4",
                  "Rect"),
@@ -2248,6 +2366,7 @@ TAGS = {
     "lib/webview": ("WebView",),
     "lib/mathml": ("MathMl",),
     "lib/icons": ("Icon",),
+    "lib/resource": ("Resource", "Resources"),
 }
 
 # The vocabulary modules, whose headers declare names of several tags rather than of their own.
@@ -2362,6 +2481,7 @@ def check_function_names(report, paths, texts):
 # The words that a module owns besides its tags: the formats that its implementation reads, whose names identify the
 # module as surely as its tag does.
 FORMAT_WORDS = {
+    "lib/text": ("ot", "aat"),
     "lib/font": ("sfnt", "cff", "colr", "glyf", "hvgl", "woff"),
     "lib/image": ("png", "gif", "jpeg", "ico", "tiff", "emjc"),
     "lib/webp": ("vp8", "vp8l"),
@@ -2594,7 +2714,7 @@ def spec_ids():
         spec = file[:-len(".json")]
         ids[spec] = without_legacy_ids({urllib.parse.unquote(url[url.index("#") + 1:]) for url in urls if "#" in url},
                                        spec_current_ids(spec))
-    ids.update(markdown_spec_ids())
+    ids.update(text_spec_ids())
     return standard_names(ids)
 
 
@@ -2616,30 +2736,42 @@ def without_legacy_ids(ids, current):
     return {i for i in ids if not i.startswith("sec-") or i in current}
 
 
-# The specifications of Markdown that webref does not extract, by shortname, with the checkouts that dev.sh fetches
-# them in.
-MARKDOWN_SPECS = {
-    "commonmark": ("commonmark", os.path.join(ROOT, "third_party", "commonmark-spec", "spec.txt")),
-    "gfm": ("cmark_gfm", os.path.join(ROOT, "third_party", "cmark-gfm", "test", "spec.txt")),
+def passage_id(text):
+    """Returns the id of a passage that a text spec names by `text`, as a Markdown heading's is made: its text in
+    lowercase with each run of spaces made a hyphen and any other character than a letter, a digit or a hyphen
+    dropped."""
+    return re.sub(r"[^a-z0-9-]", "", re.sub(r"\s+", "-", text.strip().lower()))
+
+
+def markdown_passages(text):
+    """Returns the names of the passages of a Markdown specification: its headings, and its definitions, each written
+    `[term](@)`."""
+    return re.findall(r"\[([^\]\n]+)\]\(@\)", text) + re.findall(r"^#{1,6} +(.+)$", text, re.M)
+
+
+def re2_passages(text):
+    """Returns the names of the sections of RE2's syntax reference: each is a line that ends in a colon and holds no
+    tab, which a table of the section's syntax follows, as "Empty strings:"."""
+    return [line[:-1] for line in text.split("\n") if line.endswith(":") and "\t" not in line]
+
+
+# The specifications that webref does not extract, by shortname: the checkout that dev.sh fetches each in, its file,
+# and what names its passages.
+TEXT_SPECS = {
+    "commonmark": ("commonmark", os.path.join(ROOT, "third_party", "commonmark-spec", "spec.txt"), markdown_passages),
+    "gfm": ("cmark_gfm", os.path.join(ROOT, "third_party", "cmark-gfm", "test", "spec.txt"), markdown_passages),
+    "re2": ("re2", os.path.join(ROOT, "third_party", "re2", "doc", "syntax.txt"), re2_passages),
 }
 
 
-def markdown_spec_ids():
-    """Returns the ids of the definitions and headings of each Markdown specification, by shortname. A definition is
-    written `[term](@)`, and its id, like a heading's, is its text in lowercase with each run of spaces made a hyphen
-    and any other character than a letter, a digit or a hyphen dropped."""
-    def identifier(text):
-        return re.sub(r"[^a-z0-9-]", "", re.sub(r"\s+", "-", text.strip().lower()))
-
+def text_spec_ids():
+    """Returns the ids of the passages of each specification of TEXT_SPECS, by shortname (passage_id)."""
     ids = {}
-    for spec, (checkout, path) in MARKDOWN_SPECS.items():
+    for spec, (checkout, path, passages) in TEXT_SPECS.items():
         if not os.path.isfile(path):
             sys.exit("no %s specification at %s; run ./dev.sh fetch %s" % (spec, path, checkout))
         with open(path, encoding="utf-8") as f:
-            text = f.read()
-        terms = re.findall(r"\[([^\]\n]+)\]\(@\)", text)
-        headings = re.findall(r"^#{1,6} +(.+)$", text, re.M)
-        ids[spec] = {identifier(term) for term in terms + headings}
+            ids[spec] = {passage_id(name) for name in passages(f.read())}
     return ids
 
 
@@ -2648,7 +2780,7 @@ def check_spec_references(report, path, text, ids):
         spec, anchor = match.group(1), match.group(2)
         if spec not in ids:
             report.add(path, line_of(text, match.start()), "spec-reference",
-                       "%s is not a spec webref extracts" % spec)
+                       "%s is not a spec that lint knows" % spec)
         elif anchor not in ids[spec]:
             report.add(path, line_of(text, match.start()), "spec-reference",
                        "%s has no passage #%s" % (spec, anchor))
@@ -2771,6 +2903,15 @@ def check_module_dependencies(report):
                         for name in re.findall(r'^#include "pr/([^"]+)"', header.read(), re.M):
                             if owners.get(name) is not None:
                                 used.add(owners[name])
+            # A shared header of the tools, such as a test fixture, uses the modules whose headers it includes for each
+            # target that includes it, since the target is what links them.
+            for match in re.finditer(r'^#include "(tools/[^"]+\.h)"', text, re.M):
+                shared = os.path.join(ROOT, match.group(1))
+                if os.path.exists(shared):
+                    with open(shared, encoding="utf-8") as header:
+                        for name in re.findall(r'^#include "pr/([^"]+)"', header.read(), re.M):
+                            if owners.get(name) is not None:
+                                used.add(owners[name])
             for match in re.finditer(r'^#include "pr/([^"]+)"', text, re.M):
                 owner = owners.get(match.group(1))
                 if owner is None or owner == target.name:
@@ -2794,36 +2935,6 @@ def check_module_dependencies(report):
             elif linked in owners.values() and linked not in used and linked not in FOUNDATION:
                 report.add(os.path.join(ROOT, cmake), line, "module-dependency",
                            "%s links %s, but includes none of its headers" % (target.name, linked))
-
-
-# The format libraries. Each holds the API of one format (docs/conventions.md, "Formats").
-FORMAT_LIBRARIES = ("basis", "bc", "bmp", "dds", "etc2", "exr", "hdr", "ktx", "lz4", "psd", "qoi", "tga", "webp", "zstd")
-
-# The interfaces that read formats. Their backends adapt the format libraries.
-FORMAT_INTERFACES = ("compress", "image", "texture")
-
-
-def check_format_dependencies(report):
-    """Only the backends of an interface reach a format. A file of an interface in FORMAT_INTERFACES that is outside
-    the interface's backends/ includes no header of a format library. The interface's own sources then depend on no
-    format, and a program carries only the adapters that it creates."""
-    graph = modules.targets(ROOT)
-    owners = modules.header_owners(ROOT, graph)
-    for name in FORMAT_INTERFACES:
-        target = graph.get(name)
-        if target is None:
-            continue
-        for path in sorted(modules.files(ROOT, target)):
-            if "/backends/" in posix(path):
-                continue
-            with open(path, encoding="utf-8") as f:
-                text = f.read()
-            for match in re.finditer(r'^#include "pr/([^"]+)"', text, re.M):
-                owner = owners.get(match.group(1))
-                if owner in FORMAT_LIBRARIES:
-                    report.add(path, line_of(text, match.start()), "format-dependency",
-                               "%s includes pr/%s, a header of the format library %s, outside its backends" %
-                               (name, match.group(1), owner))
 
 
 # The modules of tools/gen that drive the generators rather than generate: they run a generator, cache its run and
@@ -2899,10 +3010,13 @@ def check_code_file(path):
     elif not c_header:
         # Internal C++: its own names, its own types, and C++ spellings.
         check_internal_names(report, path, text, shared.names, shared.classes)
-        check_shadowed_types(report, path, text, shared.types, shared.bases)
+        # A C++ layer names its types for the C types that they are the C++ face of, as UiBuilder wraps PrUiBuilder.
+        if not is_cpp_api_layer(path):
+            check_shadowed_types(report, path, text, shared.types, shared.bases)
         check_parallel_enums(report, path, text)
         check_cpp_form(report, path, text)
         check_redundant_casts(report, path, text, shared.constants)
+        check_enum_ternaries(report, path, text, shared.constants, shared.wide_enums)
         check_auto(report, path, text)
     check_builtins(report, path, text)
     if header and not is_public(path) and "/src/" in posix(path) and not posix(path).startswith(
@@ -2924,7 +3038,6 @@ def check_code_file(path):
         check_allocation(report, path, text)
         check_destructors(report, path, text)
         check_managed_includes(report, path, text)
-        check_cpp_layer_includes(report, path, text)
         check_stdlib(report, path, text)
         if header and not c_header:
             check_namespace(report, path, text, False, namespace)
@@ -2978,6 +3091,7 @@ def check_any_source(path):
     if not path.endswith(".c") and not is_public(path):
         check_count_of(report, path, text)
         check_align_up(report, path, text)
+        check_typed_allocation(report, path, text)
     if not path.endswith(".c"):
         check_literal_views(report, path, text)
         check_container_views(report, path, text)
@@ -2986,7 +3100,7 @@ def check_any_source(path):
     if os.path.relpath(path, ROOT).replace(os.sep, "/").startswith("lib/"):
         check_example_includes(report, path, text)
         if not is_test(path):
-            check_backend_headers(report, path, text, backend_headers(), selector_headers())
+            check_program_headers(report, path, text, program_headers())
         backend = backend_of(path)
         if backend is None or backend.split("/")[-1] in OWN_BACKENDS:
             check_implementation_names(report, path, text)
@@ -3058,13 +3172,14 @@ def main():
     bases = handle_bases(texts.values())
     declared = declared_types(texts.values())
     constants = enum_constants(texts.values())
+    wide_enums = wide_enum_typedefs(texts.values())
     classes = objc_classes(texts.values())
 
     global shared
     shared = argparse.Namespace(texts=texts, headers=headers, public_bases=public_bases,
                                 cpp_api_homes=cpp_api_homes, names=names,
                                 typedefs=typedefs, types=types, bases=bases, declared=declared,
-                                constants=constants, classes=classes, defined=None)
+                                constants=constants, wide_enums=wide_enums, classes=classes, defined=None)
     check_each(report, check_code_file, headers + sources)
 
     # Every hand-written C and C++ file, including the harnesses of tools.
@@ -3136,7 +3251,6 @@ def main():
     check_function_names(report, public_headers, texts)
     check_unique_names(report, code_files("lib/**/*.[ch]", "lib/**/*.cpp", "lib/**/*.mm"))
     check_module_dependencies(report)
-    check_format_dependencies(report)
 
     # Every text file of the working tree, tracked or new, has the line endings that .gitattributes keeps. A file whose
     # extension .gitattributes marks binary is not text, whatever its bytes.

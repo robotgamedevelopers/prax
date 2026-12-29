@@ -98,6 +98,10 @@ endif()
 # languages that it keeps and skips the rest (./dev.sh build languages).
 set(PR_INTL_LANGUAGES "" CACHE STRING
     "The languages whose locale data lib/intl keeps, as en;ja, or every language's where empty")
+# The languages whose hyphenation rules lib/text builds in, by their language subtags (pr/text_hyphen.h). A program
+# adds the rules of any other language to a registry itself.
+set(PR_TEXT_HYPHEN_LANGUAGES "" CACHE STRING
+    "The languages whose hyphenation rules lib/text builds in, as en;de, or every language's where empty")
 
 # The platform's build configuration (docs/platform.md).
 set(PR_USER_CONFIG "" CACHE FILEPATH "A header that binds platform facilities at compile time")
@@ -105,6 +109,9 @@ option(PR_PLATFORM_MIMALLOC "Allocate with mimalloc where the build leaves memor
 # Assertions are checked without NDEBUG, as in a Debug build, and in every build with PR_ASSERTIONS, as in the
 # development build's default configuration (pr/assert.h).
 option(PR_ASSERTIONS "Check assertions whatever the build type" OFF)
+# Profiling's scopes are recorded in a build with PR_PERF, as in every configuration of the development build but release
+# and the sanitizers', and compile to nothing elsewhere (pr/perf.h).
+option(PR_PERF "Record profiling's scopes (pr/perf.h)" OFF)
 # The web runs a program on one thread unless its page has shared memory, which Prax does not ask of it.
 if (EMSCRIPTEN)
     set(PR_PLATFORM_THREADS_DEFAULT OFF)
@@ -148,13 +155,13 @@ set(CMAKE_POLICY_DEFAULT_CMP0069 NEW)
 option(PR_PROFILE "Keep line tables and frame pointers in an optimized build, for a profiler" OFF)
 if (PR_PROFILE)
     if (MSVC)
-        add_compile_options(/Z7)
-        add_link_options(/DEBUG)
+        list(APPEND PR_BUILD_COMPILE_OPTIONS /Z7)
+        list(APPEND PR_BUILD_LINK_OPTIONS /DEBUG)
     else()
-        add_compile_options(-gline-tables-only -fno-omit-frame-pointer)
+        list(APPEND PR_BUILD_COMPILE_OPTIONS -gline-tables-only -fno-omit-frame-pointer)
     endif()
     if (APPLE)
-        add_link_options("LINKER:-object_path_lto,${CMAKE_BINARY_DIR}/lto/$<TARGET_PROPERTY:NAME>")
+        list(APPEND PR_BUILD_LINK_OPTIONS "LINKER:-object_path_lto,${CMAKE_BINARY_DIR}/lto/$<TARGET_PROPERTY:NAME>")
         file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/lto")
     endif()
 endif()
@@ -172,16 +179,43 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         $<$<NOT:$<C_COMPILER_ID:MSVC>>:-mpclmul>)
 endif()
 
+# The option that keeps a compiler from fusing a multiply and an add into one operation, which rounds once, for code
+# that must round each as the source writes it: Clang's, through clang-cl's escape for it, and none for MSVC, which fuses
+# only where /fp:contract asks it to.
+if (CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+    set(PR_NO_FP_CONTRACT "")
+elseif (CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    set(PR_NO_FP_CONTRACT /clang:-ffp-contract=off)
+else()
+    set(PR_NO_FP_CONTRACT -ffp-contract=off)
+endif()
+
 # MSVC reads sources as UTF-8, preprocesses as the standard says, and lets an object hold more sections than its
 # default, which the generated tables pass.
 if (MSVC)
-    list(APPEND PR_BUILD_COMPILE_OPTIONS /utf-8 /Zc:preprocessor /bigobj)
+    # clang-cl's preprocessor conforms already.
+    list(APPEND PR_BUILD_COMPILE_OPTIONS /utf-8 $<$<C_COMPILER_ID:MSVC>:/Zc:preprocessor> /bigobj)
     # The C library's standard functions, such as fopen, and its POSIX ones, such as dup, are not deprecated in favor of
     # Microsoft's own.
     list(APPEND PR_BUILD_COMPILE_DEFINITIONS _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
     # A program's main thread gets 8 MB of stack on macOS and Linux, and 1 MB on Windows unless the program reserves
     # more. The build's programs reserve 8 MB, as the other platforms give.
     list(APPEND PR_BUILD_LINK_OPTIONS /STACK:8388608)
+    # clang-cl calls compiler-rt's builtins for what has no instruction, such as division of 128-bit integers and the
+    # conversion of a double to _Float16, which MSVC's runtime does not provide. Every program links them.
+    if (CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        execute_process(COMMAND ${CMAKE_C_COMPILER} /clang:--rtlib=compiler-rt /clang:-print-libgcc-file-name
+            OUTPUT_VARIABLE PR_CLANG_BUILTINS OUTPUT_STRIP_TRAILING_WHITESPACE)
+        if (NOT EXISTS "${PR_CLANG_BUILTINS}")
+            message(FATAL_ERROR "clang-cl names no compiler-rt builtins library: ${PR_CLANG_BUILTINS}")
+        endif()
+        list(APPEND PR_BUILD_LINK_OPTIONS "${PR_CLANG_BUILTINS}")
+    endif()
+    # The default build, RelWithDebInfo, inlines as the release build does. CMake's flags for it inline only what is
+    # marked inline (/Ob1), as Clang's do not, and a profile of it would not show where the release build's time goes.
+    foreach (language C CXX)
+        string(REPLACE "/Ob1" "/Ob2" CMAKE_${language}_FLAGS_RELWITHDEBINFO "${CMAKE_${language}_FLAGS_RELWITHDEBINFO}")
+    endforeach()
 endif()
 
 # A library that adapts a platform facility, such as lib/compress's codec of Apple's Compression library, links the
@@ -247,6 +281,43 @@ endif()
 if (NOT EMSCRIPTEN)
     set(PR_SOCKETS ON)
 endif()
+# The targets whose C library has a DNS resolver (res_ninit, res_nsend and res_nclose), in libc, as in glibc from
+# 2.34 and the BSDs, or in libresolv, as in Apple's and older glibc. Android's has none. It serves as the platform
+# resolver where the platform has no other. PR_POSIX_RESOLVER_LIBRARY names the library that holds it, if libc does
+# not.
+if (UNIX AND NOT EMSCRIPTEN)
+    include(CheckCSourceCompiles)
+    set(resolver_source "
+        #include <sys/types.h>
+        #include <netinet/in.h>
+        #include <arpa/nameser.h>
+        #include <resolv.h>
+        int main(void) {
+            struct __res_state state;
+            unsigned char query[512] = {0};
+            unsigned char answer[512];
+            if (res_ninit(&state) != 0)
+                return 1;
+            int size = res_nsend(&state, query, sizeof query, answer, sizeof answer);
+            res_nclose(&state);
+            return size < 0;
+        }")
+    check_c_source_compiles("${resolver_source}" PR_RESOLVER_IN_LIBC)
+    if (NOT PR_RESOLVER_IN_LIBC)
+        set(CMAKE_REQUIRED_LIBRARIES resolv)
+        check_c_source_compiles("${resolver_source}" PR_RESOLVER_IN_LIBRESOLV)
+        unset(CMAKE_REQUIRED_LIBRARIES)
+    endif()
+    if (PR_RESOLVER_IN_LIBC OR PR_RESOLVER_IN_LIBRESOLV)
+        set(PR_POSIX_RESOLVER ON)
+    endif()
+    if (PR_RESOLVER_IN_LIBRESOLV)
+        set(PR_POSIX_RESOLVER_LIBRARY resolv)
+    endif()
+endif()
+if (PR_UNIX_OTHER AND PR_POSIX_RESOLVER)
+    set(PR_POSIX_RESOLVER_DEFAULT ON)
+endif()
 # The desktop systems, whose Vulkan the Vulkan backend presents through.
 if (PR_MACOS OR WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(PR_DESKTOP ON)
@@ -271,6 +342,9 @@ pr_backend_option(PR_AUDIO_AAUDIO "lib/audio's AAudio backend" "${ANDROID}" "${A
 pr_backend_option(PR_AUDIO_MEMORY "lib/audio's memory backend" ON ON)
 pr_backend_option(PR_COMPRESS_BUILTIN "lib/compress's codecs of Prax's format libraries" ON ON)
 pr_backend_option(PR_COMPRESS_APPLE "lib/compress's codec of Apple's Compression library" "${APPLE}" "${APPLE}")
+pr_backend_option(PR_CREDENTIAL_KEYCHAIN "lib/credential's store in the Keychain" "${APPLE}" "${APPLE}")
+pr_backend_option(PR_CREDENTIAL_WINDOWS "lib/credential's store in the Credential Manager of Windows" "${WIN32}" "${WIN32}")
+pr_backend_option(PR_CREDENTIAL_MEMORY "lib/credential's store in memory" ON ON)
 pr_backend_option(PR_DRAW_CPU "lib/draw's CPU renderer" ON ON)
 pr_backend_option(PR_DRAW_CANVAS "lib/draw's Canvas 2D renderer" "${EMSCRIPTEN}" "${EMSCRIPTEN}")
 pr_backend_option(PR_DRAW_TRIANGLES "lib/draw's triangles renderer" ON ON)
@@ -291,9 +365,24 @@ pr_backend_option(PR_GPU_VULKAN "lib/gpu's Vulkan backend" "${PR_LINUX}" "${PR_D
 pr_backend_option(PR_GPU_MEMORY "lib/gpu's memory backend" ON ON)
 pr_backend_option(PR_IMAGE_BUILTIN "lib/image's codecs of Prax's format libraries" ON ON)
 pr_backend_option(PR_IMAGE_IMAGEIO "lib/image's codec of Apple's ImageIO" "${APPLE}" "${APPLE}")
+pr_backend_option(PR_IMAGE_SVG "lib/image's codec of SVG documents, drawn by lib/svg" ON ON)
 pr_backend_option(PR_GPU_CANVAS2D "lib/gpu's Canvas 2D backend" "${EMSCRIPTEN}" "${EMSCRIPTEN}")
 pr_backend_option(PR_GPU_WEBGPU "lib/gpu's WebGPU backend" "${EMSCRIPTEN}" "${EMSCRIPTEN}")
+pr_backend_option(PR_CLOCK_APPLE "lib/clock's clock of Apple's platforms" "${APPLE}" "${APPLE}")
+pr_backend_option(PR_CLOCK_POSIX "lib/clock's clock through POSIX" "${UNIX}" "${UNIX}")
+pr_backend_option(PR_CLOCK_WINDOWS "lib/clock's clock of Windows" "${WIN32}" "${WIN32}")
+pr_backend_option(PR_FILE_POSIX "lib/file's POSIX file system" "${UNIX}" "${UNIX}")
+pr_backend_option(PR_FILE_WINDOWS "lib/file's Windows file system" "${WIN32}" "${WIN32}")
+pr_backend_option(PR_RESOURCE_APPLE "lib/resource's resources in an Apple bundle" "${APPLE}" "${APPLE}")
+pr_backend_option(PR_RESOURCE_LINUX "lib/resource's resources beside a Linux executable" "${PR_LINUX}" "${PR_LINUX}")
+pr_backend_option(PR_RESOURCE_WEB "lib/resource's resources on the web" "${EMSCRIPTEN}" "${EMSCRIPTEN}")
+pr_backend_option(PR_RESOURCE_WINDOWS "lib/resource's resources beside a Windows executable" "${WIN32}" "${WIN32}")
 pr_backend_option(PR_HTTP_BUILTIN "lib/http's built-in backend" ON ON)
+pr_backend_option(PR_DNS_APPLE "lib/dns's resolver of DNS Service Discovery" "${APPLE}" "${APPLE}")
+pr_backend_option(PR_DNS_WINDOWS "lib/dns's resolver of the DNS Client service" "${WIN32}" "${WIN32}")
+pr_backend_option(PR_DNS_POSIX "lib/dns's resolver of the C library" "${PR_POSIX_RESOLVER_DEFAULT}"
+    "${PR_POSIX_RESOLVER}")
+pr_backend_option(PR_DNS_HTTPS "lib/dns's resolver over HTTPS" ON ON)
 pr_backend_option(PR_MEDIA_APPLE "lib/media's AVFoundation backend" "${APPLE}" "${APPLE}")
 pr_backend_option(PR_MEDIA_WINDOWS "lib/media's Media Foundation backend" "${WIN32}" "${WIN32}")
 pr_backend_option(PR_MEDIA_BUILTIN "lib/media's built-in backend" ON ON)
@@ -306,10 +395,10 @@ pr_backend_option(PR_SURFACE_COMPOSITOR_SERVICES "lib/surface's CompositorServic
                   "${PR_VISIONOS}" "${PR_VISIONOS}")
 pr_backend_option(PR_SYNTAX_TREESITTER "lib/syntax's tree-sitter languages" OFF ON)
 pr_backend_option(PR_TASK_BUILTIN "lib/task's built-in backend" ON ON)
+pr_backend_option(PR_TEXT_BUILTIN "lib/text's built-in shaper" ON ON)
 pr_backend_option(PR_TEXT_HARFBUZZ "lib/text's HarfBuzz shaper" OFF ON)
 pr_backend_option(PR_TEXT_KB "lib/text's kb shaper" OFF ON)
 pr_backend_option(PR_TEXT_CORETEXT "lib/text's CoreText shaper" "${APPLE}" "${APPLE}")
-pr_backend_option(PR_TEXT_SIMPLE "lib/text's simple shaper" ON ON)
 pr_backend_option(PR_TLS_APPLE "lib/tls's Network.framework backend" "${APPLE}" "${APPLE}")
 pr_backend_option(PR_TLS_SCHANNEL "lib/tls's SChannel backend" "${WIN32}" "${WIN32}")
 pr_backend_option(PR_TLS_OPENSSL "lib/tls's OpenSSL backend" "${PR_UNIX_OTHER}" "${OpenSSL_FOUND}")

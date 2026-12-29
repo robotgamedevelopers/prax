@@ -10,7 +10,7 @@ void prStorageDestroy(PrStorage* PR_NULLABLE storage) {
         storage->destroyFn(storage);
 }
 
-bool prStorageRead(PrStorage* storage, PrStringView key, PrStorageRecord* out) {
+PrStatus prStorageRead(PrStorage* storage, PrStringView key, PrStorageRecord* out) {
     *out = PrStorageRecord{PrByteView{nullptr, 0}, nullptr};
     return storage->readFn(storage, key, out);
 }
@@ -21,9 +21,10 @@ void prStorageRecordRelease(PrStorage* storage, PrStorageRecord* record) {
     *record = PrStorageRecord{PrByteView{nullptr, 0}, nullptr};
 }
 
-bool prStorageWrite(PrStorage* storage, PrStringView key, PrByteView bytes) {
+bool prStorageWrite(PrStorage* storage, PrStringView key, PrByteView bytes, PrTimeSystem expires) {
     PR_ASSERT(bytes.data != nullptr || bytes.size == 0);
-    return storage->writeFn(storage, key, bytes);
+    PR_ASSERT(storage->clock != nullptr || expires.ticks == kPrStorageNeverExpires.ticks);
+    return storage->writeFn(storage, key, bytes, expires);
 }
 
 void prStorageRemove(PrStorage* storage, PrStringView key) {
@@ -44,4 +45,12 @@ uint32_t prStorageCount(const PrStorage* storage) {
 
 PrRawString prStorageKey(const PrStorage* storage, uint32_t position) {
     return storage->keyFn(storage, position);
+}
+
+PrStatus prStorageStatus(const PrStorage* storage) {
+    return storage->statusFn(storage);
+}
+
+const PrClock* PR_NULLABLE prStorageClock(const PrStorage* storage) {
+    return storage->clock;
 }

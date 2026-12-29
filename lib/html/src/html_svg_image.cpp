@@ -60,10 +60,8 @@ struct HtmlSvgImageBuild {
 // An SVG image that reads the size it is laid out at (PrSvgEnvironmentFlag_Size), in one color scheme and embedding
 // environment. It holds a build for each size it is drawn at, because its layout depends on that size. A size is built
 // when layout places the image, or when a paint asks for a size that layout did not place, so the image draws at its
-// size from its first frame. A build runs on the thread that lays out or paints, and uses the codec, font set and
-// shaper of the page's host. The presentation uses those on one thread at a time: the layout thread while a job runs,
-// and the caller's thread otherwise (prCssPresentationStart). Each build parses a document of its own. Each painter
-// holds a reference.
+// size from its first frame. A build runs on the thread that lays out or paints, the page's thread, and uses the codec,
+// font set and shaper of the page's host. Each build parses a document of its own. Each painter holds a reference.
 struct HtmlSvgImageSized {
     Atomic<uint32_t> references;
     PrRawString bytes;
@@ -89,13 +87,12 @@ struct HtmlSvgImage {
     const PrSvgImage* still;            // the document as it is, drawn until the first scene
     SvgImageFit fit;
     SvgImageTimes times;
-    double origin;                      // the showing page's clock at the image's first update, or NaN before it
+    PrClockTime origin;                 // the showing page's clock at the image's first update, or absent before
     bool finished;                      // the image's time reached the end of its media fragment
 
     // What the painter plays: the last scene, the effects that the composited animations give its layers at the image's
-    // time, and a count of the changes to either (PrLayoutPainter::revision). A painter on a layout worker reads them
-    // while the next update writes them.
-    PrMutex mutex;
+    // time, and a count of the changes to either (PrLayoutPainter::revision). The painter runs as the showing page's
+    // tree lays out and records, on the agent's thread, which also updates them.
     const PrLayoutScene* PR_NULLABLE scene;
     RawArray<PrLayoutSceneEffect> effects;
     uint64_t revision;
@@ -240,19 +237,12 @@ void release(HtmlSvgImage* PR_NULLABLE image) {
     prLayoutSceneRelease(image->scene);
     image->effects.reset();
     prSvgImageRelease(image->still);
-    prMutexReset(&image->mutex);
     prMemoryFree(image);
 }
 
 void painterDraw(void* PR_NULLABLE context, PrVec2 extent, PrDrawList* list) {
-    HtmlSvgImage* image = static_cast<HtmlSvgImage*>(context);
-    prMutexLock(&image->mutex);
-    const PrLayoutScene* scene = image->scene;
-    if (scene != nullptr)
-        prLayoutSceneRetain(scene);
-    RawArray<PrLayoutSceneEffect> effects;
-    effects.append(image->effects.span());
-    prMutexUnlock(&image->mutex);
+    const HtmlSvgImage* image = static_cast<const HtmlSvgImage*>(context);
+    const PrLayoutScene* PR_NULLABLE scene = image->scene;
     if (scene == nullptr) {
         prSvgImageDraw(image->still, extent, list);
         return;
@@ -261,13 +251,11 @@ void painterDraw(void* PR_NULLABLE context, PrVec2 extent, PrDrawList* list) {
     prDrawListPushClipRect(list, PrRect{0, 0, extent.x, extent.y}, PrDrawEdges_Antialiased);
     prDrawListPushTransformAffine2(list, svgImageFitTransform(image->fit, extent));
     PrLayoutScenePlayOptions options = prLayoutScenePlayOptionsDefault();
-    options.effects = effects.data;
-    options.effectCount = effects.count;
+    options.effects = image->effects.data;
+    options.effectCount = image->effects.count;
     prLayoutScenePlay(scene, list, &options);
     prDrawListPopTransform(list);
     prDrawListPopClip(list);
-    prLayoutSceneRelease(scene);
-    effects.reset();
 }
 
 void painterRetain(void* PR_NULLABLE context) {
@@ -279,11 +267,7 @@ void painterRelease(void* PR_NULLABLE context) {
 }
 
 uint64_t painterRevision(void* PR_NULLABLE context) {
-    HtmlSvgImage* image = static_cast<HtmlSvgImage*>(context);
-    prMutexLock(&image->mutex);
-    uint64_t revision = image->revision;
-    prMutexUnlock(&image->mutex);
-    return revision;
+    return static_cast<const HtmlSvgImage*>(context)->revision;
 }
 
 // Returns a page that shows the SVG image `bytes` at `url` in secure animated mode
@@ -292,10 +276,8 @@ uint64_t painterRevision(void* PR_NULLABLE context) {
 // attribute: they run no script, have an opaque origin and navigate nowhere. Its host has no fetcher, so nothing but a
 // data: URL loads.
 PrHtmlPage* imagePage(PrHtmlPage* owner, PrStringView bytes, PrStringView url, bool dark) {
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(owner->window->clock);
     host.context = owner->host.context;
-    host.now = owner->host.now;
-    host.wallNow = owner->host.wallNow;
     host.agent = owner->window->agent;
     host.font = owner->host.font;
     host.shaper = owner->host.shaper;
@@ -312,18 +294,18 @@ PrHtmlPage* imagePage(PrHtmlPage* owner, PrStringView bytes, PrStringView url, b
     preferences.colorScheme = dark ? PrAppColorScheme_Dark : PrAppColorScheme_Light;
     prHtmlPageSetUserPreferences(page, &preferences);
     PrHtmlResponseHeaders headers{"image/svg+xml", {}, {}};
-    prHtmlPageLoad(page, bytes, url, &headers);
+    htmlPageLoad(page, bytes, url, &headers);
     // An image's canvas stays transparent (css-color-adjust-1/#color-scheme-effect).
     if (page->presentation != nullptr)
         page->presentation->embedding = PrCssPresentationEmbedding_Frame;
     return page;
 }
 
-// Runs the image's rendering update at `now` on the showing page's clock, lays its document out and records its scene.
-// Returns true if what the painter plays changed.
-bool update(HtmlSvgImage* image, double now) {
+// Runs the image's rendering update at `now` on the showing page's clock, which settles its document, and records its
+// scene. Returns true if what the painter plays changed.
+bool update(HtmlSvgImage* image, PrClockTime now) {
     PrHtmlWindow* window = image->page->window;
-    if (prF64IsNan(image->origin)) {
+    if (prClockTimeIsNone(image->origin)) {
         image->origin = now;
         // The document's animations begin at its first update (svg-animations/#DocumentBegin), from which the media
         // fragment's start is reached.
@@ -338,18 +320,20 @@ bool update(HtmlSvgImage* image, double now) {
     PrCssPresentation* presentation = image->page->presentation;
     if (presentation == nullptr)
         return false;
-    PrLayoutVec extent = prLayoutVecFromPx(image->fit.layout);
-    htmlPresentationUpdate(presentation, extent, extent);
     const PrLayoutScene* scene = prLayoutTreeScene(prCssPresentationTree(presentation));
     RawArray<PrLayoutTrack> tracks;
     tracks.resize(prCssPresentationTracks(presentation, nullptr, 0));
     prCssPresentationTracks(presentation, tracks.data, tracks.count);
     double at = htmlWindowFrameTime(window);
+    RawArray<PrLayoutSceneScroll> scrolls;
+    scrolls.resize(prLayoutSceneScrolls(prCssPresentationTree(presentation), scene, nullptr, 0));
+    prLayoutSceneScrolls(prCssPresentationTree(presentation), scene, scrolls.data, scrolls.count);
     RawArray<PrLayoutSceneEffect> effects;
-    effects.resize(prLayoutSceneSampleTracks(scene, tracks.data, tracks.count, at, nullptr, 0));
-    prLayoutSceneSampleTracks(scene, tracks.data, tracks.count, at, effects.data, effects.count);
+    effects.resize(prLayoutSceneSampleTracks(scene, tracks.data, tracks.count, at, scrolls.data, scrolls.count, nullptr, 0));
+    prLayoutSceneSampleTracks(scene, tracks.data, tracks.count, at, scrolls.data, scrolls.count, effects.data,
+        effects.count);
+    scrolls.reset();
     tracks.reset();
-    prMutexLock(&image->mutex);
     bool same = scene == image->scene && effects.count == image->effects.count;
     for (uint32_t i = 0; same && i < effects.count; ++i) {
         const PrLayoutSceneEffect& a = effects.data[i];
@@ -363,7 +347,6 @@ bool update(HtmlSvgImage* image, double now) {
     image->effects = effects;
     if (!same)
         ++image->revision;
-    prMutexUnlock(&image->mutex);
     prLayoutSceneRelease(old);
     return !same;
 }
@@ -530,13 +513,14 @@ PrLayoutPainter painterOf(PrHtmlPage* page, PrStringView bytes, PrStringView url
     HtmlSvgImage* image = allocZeroed<HtmlSvgImage>();
     image->references.storeRelaxed(2);      // the painter's and the showing page's
     image->still = still;
-    image->origin = kPrF64Nan;
+    image->origin = prClockTimeNone();
     image->times = svgImageTimes(fragment);
-    prMutexInit(&image->mutex);
     image->page = imagePage(page, bytes, url, dark);
     PrDomElement* root = prDomDocumentElement(image->page->window->document);
     if (root != nullptr && prSvgElementQuery(prDomElementAsEventTarget(root)) != nullptr)
         image->fit = svgImageApplyView(root, fragment, false);
+    // The image's rendering updates lay its document out at the extent that its view fits.
+    prHtmlPageSetViewport(image->page, image->fit.layout);
     page->svgImages.push(image);
     return PrLayoutPainter{
         .context = image,
@@ -633,13 +617,13 @@ DomImageVariants htmlSvgImageVariants(PrHtmlPage* page, PrStringView bytes, PrSt
 
 bool htmlSvgImagesWantFrame(const PrHtmlPage* page) {
     for (const HtmlSvgImage* image : page->svgImages) {
-        if (!image->finished && (prF64IsNan(image->origin) || htmlWindowWantsFrame(image->page->window)))
+        if (!image->finished && (prClockTimeIsNone(image->origin) || htmlWindowWantsFrame(image->page->window)))
             return true;
     }
     return false;
 }
 
-bool htmlSvgImagesFrame(PrHtmlPage* page, double now) {
+bool htmlSvgImagesFrame(PrHtmlPage* page, PrClockTime now) {
     // Variants that nothing shows any more are forgotten, as the page's reference is their last.
     for (uint32_t i = page->svgImageVariants.count; i-- > 0;) {
         HtmlSvgImageVariants* variants = page->svgImageVariants.data[i];
@@ -658,7 +642,7 @@ bool htmlSvgImagesFrame(PrHtmlPage* page, double now) {
             forget(image);
             continue;
         }
-        if (!image->finished && (prF64IsNan(image->origin) || htmlWindowWantsFrame(image->page->window)))
+        if (!image->finished && (prClockTimeIsNone(image->origin) || htmlWindowWantsFrame(image->page->window)))
             changed = update(image, now) || changed;
     }
     return changed;

@@ -5,12 +5,15 @@
 #include "pr/font.h"
 #include "pr/font_fontconfig.h"
 
+#include "tools/harness/harness_files.h"
+
 #include "tools/harness/test.h"
 
-extern "C" int prTestFontFontconfigCApi(void);
+extern "C" int prTestFontFontconfigCApi(PrFileSystem* fs);
 
 namespace pr_impl {
 
+using namespace harness;
 using namespace pr;
 
 namespace {
@@ -41,7 +44,7 @@ void release(const Array<PrFontFace>& faces) {
 
 // A set with no fonts of its own, which asks the fontconfig system for every family.
 struct SystemSet {
-    PrFontSystem* system = prFontFontconfigCreate();
+    PrFontSystem* system = prFontFontconfigCreate(systemFiles());
     PrFontSet* set = prFontSetCreate(nullptr);
 
     SystemSet() {
@@ -61,7 +64,7 @@ struct SystemSet {
 using namespace pr_impl;
 
 TEST_CASE("the public headers compile as C") {
-    CHECK(prTestFontFontconfigCApi() == 0);
+    CHECK(prTestFontFontconfigCApi(systemFiles()) == 0);
 }
 
 TEST_CASE("the generic families are the families that fontconfig's configuration prefers for them") {

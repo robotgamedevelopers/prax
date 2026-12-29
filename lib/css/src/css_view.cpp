@@ -6,21 +6,27 @@
 #include "pr/css_view.h"
 #include "css/src/css_view.h"
 
+#include "pr/css_presentation.h"
 #include "pr/float.h"
 #include "pr/layout_query.h"
 #include "pr/layout_style.h"
 #include "pr/layout_tree.h"
 #include "pr/raw_array.h"
+#include "pr/utf8.h"
 
 #include "css/src/css_animation.h"
 #include "css/src/css_boxes.h"
 #include "css/src/css_presentation.h"
 #include "css/src/css_presentation_hooks.h"
 #include "css/src/css_root.h"
+#include "css/src/css_selection.h"
 #include "css/src/css_style.h"
 #include "css/src/css_value.h"
+#include "dom/src/dom_control.h"
 #include "dom/src/dom_flat.h"
 #include "dom/src/dom_node.h"
+#include "dom/src/dom_range.h"
+#include "dom/src/dom_selection.h"
 
 namespace pr_impl {
 
@@ -52,6 +58,14 @@ double px(PrLayoutUnit unit) {
 }
 PrLayoutUnit units(double value) {
     return prLayoutUnitFromPxDouble(value);
+}
+
+// A scroll offset's component in pixels, and pixels as one.
+double px(int64_t raw) {
+    return double(raw) / double(kPrLayoutUnitsPerPx);
+}
+int64_t scrollUnits(double value) {
+    return prLayoutScrollVecFromPx(PrDVec2{value, 0}).x;
 }
 
 PrDomRect domRect(PrLayoutRect rect) {
@@ -116,13 +130,13 @@ bool measuresViewport(const PrDomElement* element) {
 // such box.
 bool scrollerInfoOf(PrCssPresentation* presentation, const PrDomElement* element, PrLayoutScrollInfo* out) {
     PrLayoutNode box = cssPresentationScrollBox(presentation, element);
-    return box != kPrLayoutNodeNone && prLayoutNodeScrollInfo(cssPresentationOwnTree(presentation), box, out);
+    return box != kPrLayoutNodeNone && prLayoutNodeScrollInfo(presentation->tree, box, out);
 }
 
 // Writes the scrolling of the element's block box. Returns false if the element generates no block box.
 bool scrollInfoOf(PrCssPresentation* presentation, PrDomElement* element, PrLayoutScrollInfo* out) {
     PrLayoutNode box = cssPresentationBox(presentation, element);
-    return box != kPrLayoutNodeNone && prLayoutNodeScrollInfo(cssPresentationOwnTree(presentation), box, out);
+    return box != kPrLayoutNodeNone && prLayoutNodeScrollInfo(presentation->tree, box, out);
 }
 
 // Scrolls the source of the element's scrolling to the offsets of `options` that are given. The offsets are relative to
@@ -142,13 +156,13 @@ void scrollElement(PrDomElement* element, const PrCssScrollToOptions* options, b
     if (scrolling == Scrolling_Own && node == kPrLayoutNodeNone)
         return;
     PrLayoutScrollInfo info{};
-    if (!prLayoutNodeScrollInfo(cssPresentationOwnTree(presentation), node, &info) || !info.scrollContainer)
+    if (!prLayoutNodeScrollInfo(presentation->tree, node, &info) || !info.scrollContainer)
         return;
-    PrLayoutVec to = info.offset;
+    PrLayoutScrollVec to = info.offset;
     if (options->hasLeft)
-        to.x = by ? to.x + units(finiteOr0(options->left)) : units(finiteOr0(options->left));
+        to.x = by ? to.x + scrollUnits(finiteOr0(options->left)) : scrollUnits(finiteOr0(options->left));
     if (options->hasTop)
-        to.y = by ? to.y + units(finiteOr0(options->top)) : units(finiteOr0(options->top));
+        to.y = by ? to.y + scrollUnits(finiteOr0(options->top)) : scrollUnits(finiteOr0(options->top));
     cssPresentationScrollTo(presentation, node, to,
         cssPresentationScrollsSmoothly(presentation, node, options->behavior));
 }
@@ -157,8 +171,7 @@ void scrollElement(PrDomElement* element, const PrCssScrollToOptions* options, b
 // false if the element has no box.
 bool firstBox(PrCssPresentation* presentation, const PrDomElement* element, PrLayoutRect* out) {
     PrLayoutNode box = cssPresentationBox(presentation, element);
-    return box != kPrLayoutNodeNone &&
-        prLayoutNodeBoxes(cssPresentationOwnTree(presentation), box, PrLayoutCoordinates_Positioned, out, 1) != 0;
+    return box != kPrLayoutNodeNone && prLayoutNodeBoxes(presentation->tree, box, PrLayoutCoordinates_Positioned, out, 1) != 0;
 }
 
 // What decides whether a box belongs to the text of an element.
@@ -204,14 +217,14 @@ double alignedScroll(PrCssScrollLogicalPosition position, double start, double e
 struct PlannedScroll {
     PrCssPresentation* presentation;
     PrLayoutNode node;
-    PrLayoutVec from;
-    PrLayoutVec to;
+    PrLayoutScrollVec from;
+    PrLayoutScrollVec to;
 };
 
 template <typename Target>
 bool scrollAround(PrCssPresentation* presentation, PrDomElement* subject, Target target,
         const PrCssScrollIntoViewOptions* options, RawArray<PlannedScroll>& planned) {
-    PrLayoutTree* tree = cssPresentationOwnTree(presentation);
+    PrLayoutTree* tree = presentation->tree;
     PrLayoutNode box = cssPresentationBox(presentation, subject);
     for (PrLayoutNode node = prLayoutNodeScrollContainer(tree, box);; node = prLayoutNodeScrollContainer(tree, node)) {
         bool viewport = node == kPrLayoutNodeNone;
@@ -262,17 +275,222 @@ bool scrollAround(PrCssPresentation* presentation, PrDomElement* subject, Target
         PrCssScrollLogicalPosition yPosition = vertical ? options->inlinePosition : options->block;
         double dx = along(xPosition, backwardX, rect.x, rect.x + rect.width, px(port.left), px(port.right));
         double dy = along(yPosition, backwardY, rect.y, rect.y + rect.height, px(port.top), px(port.bottom));
-        PrLayoutVec to = info.offset + PrLayoutVec{units(dx), units(dy)};
+        PrLayoutScrollVec to = info.offset + PrLayoutScrollVec{scrollUnits(dx), scrollUnits(dy)};
         // A smooth scroll is tried at once, so that the scrolls around it are worked out from where it ends, and starts
         // once they are.
         if (cssPresentationScrollsSmoothly(presentation, node, options->behavior))
             planned.push(PlannedScroll{presentation, node, info.offset, cssPresentationScrollTrial(presentation, node, to)});
         else
             cssPresentationScrollTo(presentation, node, to, false);
-        tree = cssPresentationOwnTree(presentation);
+        tree = presentation->tree;
         if (viewport || options->nearest)
             return true;
     }
+}
+
+// Appends the element's client rectangles (cssom-view-1/#dom-element-getclientrects) to `out`.
+void appendClientRects(PrCssPresentation* presentation, const PrDomElement* element, RawArray<PrDomRect>& out) {
+    PrLayoutNode box = cssPresentationBox(presentation, element);
+    // An element of SVG content has no box. Its one rectangle is its bounding box
+    // (cssom-view-1/#dom-element-getclientrects).
+    const CssPresentationSvg* around = box == kPrLayoutNodeNone ? svgAround(presentation, element) : nullptr;
+    if (around != nullptr) {
+        PrDomRect rect{};
+        if (around->functions->clientRect(around->content, element, &rect))
+            out.push(rect);
+        return;
+    }
+    if (box == kPrLayoutNodeNone)
+        return;
+    PrLayoutTree* tree = presentation->tree;
+    uint32_t count = prLayoutNodeBoxes(tree, box, PrLayoutCoordinates_Viewport, nullptr, 0);
+    RawArray<PrLayoutRect> rects;
+    rects.resize(count);
+    prLayoutNodeBoxes(tree, box, PrLayoutCoordinates_Viewport, rects.data, count);
+    // The content of a foreignObject is a layout root of its own, whose rectangles are measured from its containing
+    // block. The SVG content places that block on the page.
+    const PrDomElement* foreign = nullptr;
+    for (const PrDomNode* at = domFlatParent(element); at != nullptr && foreign == nullptr; at = domFlatParent(at)) {
+        const PrDomElement* ancestor = domElementFromNode(at);
+        if (ancestor != nullptr && ancestor->space == PrDomNamespace_Svg && ancestor->tag == PrDomTag_ForeignObject)
+            foreign = ancestor;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        PrDomRect rect = domRect(rects.data[i]);
+        const CssPresentationSvg* drawing = foreign != nullptr ? svgAround(presentation, foreign) : nullptr;
+        if (drawing != nullptr) {
+            PrDVec2 corners[4] = {
+                {rect.x, rect.y}, {rect.x + rect.width, rect.y},
+                {rect.x + rect.width, rect.y + rect.height}, {rect.x, rect.y + rect.height},
+            };
+            if (drawing->functions->foreignToClient(drawing->content, foreign, corners, 4)) {
+                double left = corners[0].x, top = corners[0].y, right = corners[0].x, bottom = corners[0].y;
+                for (const PrDVec2& corner : corners) {
+                    left = prF64Min(left, corner.x);
+                    top = prF64Min(top, corner.y);
+                    right = prF64Max(right, corner.x);
+                    bottom = prF64Max(bottom, corner.y);
+                }
+                rect = PrDomRect{left, top, right - left, bottom - top};
+            }
+        }
+        out.push(rect);
+    }
+    rects.reset();
+}
+
+// Returns the bounds of the rectangles that have an area, or the first if none has, or an empty rectangle if there are
+// none (cssom-view-1/#dom-element-getboundingclientrect).
+PrDomRect boundsOf(const RawArray<PrDomRect>& rects) {
+    if (rects.count == 0)
+        return PrDomRect{};
+    PrDomRect bounds = rects.data[0];
+    bool any = false;
+    for (const PrDomRect& r : rects) {
+        if (r.width == 0 || r.height == 0)
+            continue;
+        if (!any) {
+            bounds = r;
+            any = true;
+            continue;
+        }
+        double left = prF64Min(bounds.x, r.x);
+        double top = prF64Min(bounds.y, r.y);
+        double right = prF64Max(bounds.x + bounds.width, r.x + r.width);
+        double bottom = prF64Max(bounds.y + bounds.height, r.y + r.height);
+        bounds = PrDomRect{left, top, right - left, bottom - top};
+    }
+    return bounds;
+}
+
+// Writes up to `capacity` of `rects` to `out`, releases them, and returns their count.
+uint32_t takeRects(RawArray<PrDomRect>& rects, PrDomRect* PR_NULLABLE out, uint32_t capacity) {
+    for (uint32_t i = 0; i < rects.count && i < capacity; ++i)
+        out[i] = rects.data[i];
+    uint32_t count = rects.count;
+    rects.reset();
+    return count;
+}
+
+// Appends to `out` the boxes of the part of the Text node `text` from UTF-16 offset `start` to `end`, through every
+// transform, and for a part with no characters the caret there. The part takes in every code point that it holds part
+// of.
+void appendTextRects(PrCssPresentation* presentation, const PrDomNode* text, uint32_t start, uint32_t end,
+        RawArray<PrDomRect>& out) {
+    PrStringView data = prRawStringView(&static_cast<const PrDomCharacterData*>(text)->data);
+    PrLayoutTextPosition from{};
+    PrLayoutTextPosition to{};
+    if (!cssPresentationTextBox(presentation, text, cssBytesOfUnits(data, start, false), false, &from) ||
+            !cssPresentationTextBox(presentation, text, cssBytesOfUnits(data, end, true), true, &to))
+        return;
+    PrLayoutTree* tree = presentation->tree;
+    uint32_t before = out.count;
+    auto add = [&](PrLayoutNode node, uint32_t low, uint32_t high) {
+        uint32_t count = prLayoutNodeTextRangeBoxes(tree, node, low, high, PrLayoutCoordinates_Viewport, nullptr, 0);
+        RawArray<PrLayoutRect> rects;
+        rects.resize(count);
+        prLayoutNodeTextRangeBoxes(tree, node, low, high, PrLayoutCoordinates_Viewport, rects.data, count);
+        for (const PrLayoutRect& rect : rects)
+            out.push(domRect(rect));
+        rects.reset();
+    };
+    // A ::first-letter shows the start of the data in a box of its own.
+    if (from.node == to.node) {
+        add(from.node, from.offset, to.offset);
+    } else {
+        add(from.node, from.offset, uint32_t(prLayoutNodeText(tree, from.node).size));
+        add(to.node, 0, to.offset);
+    }
+    PrLayoutRect caret{};
+    if (out.count == before && start == end &&
+            prLayoutNodeTextCaret(tree, from.node, from.offset, PrTextAffinity_Downstream, PrLayoutCoordinates_Viewport,
+                &caret)) {
+        caret.right = caret.left;
+        out.push(domRect(caret));
+    }
+}
+
+// Appends the rectangles of the range from `start` to `end` (cssom-view-1/#dom-range-getclientrects) to `out`, in
+// content order: an element that the range contains, whose parent it does not, comes before the text in it.
+void appendRangeRects(PrCssPresentation* presentation, DomBoundary start, DomBoundary end, RawArray<PrDomRect>& out) {
+    const PrDomNode* root = domNodeRoot(start.node);
+    PrDomNode* node = start.node;
+    PrDomNodeType type = node->type;
+    bool characterData = type == PrDomNodeType_Text || type == PrDomNodeType_CdataSection ||
+        type == PrDomNodeType_Comment || type == PrDomNodeType_ProcessingInstruction;
+    // The offset of a boundary point in character data counts characters, and in any other node children.
+    if (!characterData) {
+        node = start.node->first;
+        for (uint32_t i = 0; node != nullptr && i < start.offset; ++i)
+            node = node->next;
+        if (node == nullptr)
+            node = domNodeNextSkipping(root, start.node);
+    }
+    for (; node != nullptr; node = domNodeNext(root, node)) {
+        // A node that starts at or after the end is past the range.
+        if (node->parent != nullptr && domBoundaryCompare(DomBoundary{node->parent, domNodeIndex(node)}, end) >= 0)
+            break;
+        if (domIsText(node)) {
+            uint32_t low = node == start.node ? start.offset : 0;
+            uint32_t high = node == end.node ? end.offset : domNodeLength(node);
+            appendTextRects(presentation, node, low, high, out);
+            continue;
+        }
+        PrDomElement* element = domElementFromNode(node);
+        // A node is contained if it lies wholly between the range's ends (dom/#contained).
+        auto contained = [&](const PrDomNode* at) {
+            PrDomNode* inside = const_cast<PrDomNode*>(at);
+            return at != nullptr && domNodeRoot(at) == root && domBoundaryCompare(DomBoundary{inside, 0}, start) > 0 &&
+                domBoundaryCompare(DomBoundary{inside, domNodeLength(at)}, end) < 0;
+        };
+        if (element != nullptr && contained(node) && !contained(node->parent))
+            appendClientRects(presentation, element, out);
+    }
+}
+
+// Returns the range's presentation, brought up to date, or null if it is not in a document that is rendered.
+PrCssPresentation* PR_NULLABLE rangePresentation(DomBoundary start, DomBoundary end) {
+    if (!domIsConnected(start.node) || !domIsConnected(end.node))
+        return nullptr;
+    return presentationFor(start.node);
+}
+
+// Returns the text control whose field the text box `text` is, or null.
+PrDomElement* PR_NULLABLE fieldOwner(PrCssPresentation* presentation, PrDomElement* PR_NULLABLE element, PrLayoutNode* field) {
+    for (PrDomElement* at = element; at != nullptr; at = domElementFromNode(domShadowIncludingParent(at))) {
+        *field = prCssPresentationFieldText(presentation, at);
+        if (*field != kPrLayoutNodeNone)
+            return at;
+    }
+    return nullptr;
+}
+
+// Returns the offset in a text control's value, in UTF-16 code units, of the byte `shown` of the text that its field
+// shows, which for a masked control is three bytes for each code point.
+uint32_t valueUnits(PrCssPresentation* presentation, PrDomElement* control, uint32_t shown) {
+    PrStringView value = domControlText(domTextControlSync(control));
+    if (!prCssPresentationFieldMasked(presentation, control))
+        return cssUnitsOfBytes(value, shown);
+    uint32_t points = shown / 3;
+    uint32_t units = 0;
+    for (size_t at = 0; at < value.size && points != 0; --points) {
+        uint32_t codePoint = 0;
+        at += prWtf8Decode(value, at, &codePoint);
+        units += codePoint > 0xffff ? 2 : 1;
+    }
+    return units;
+}
+
+// Returns the byte of the text that a text control's field shows at `units` UTF-16 code units of its value.
+uint32_t shownBytes(PrCssPresentation* presentation, PrDomElement* control, uint32_t units) {
+    PrStringView value = domControlText(domTextControlSync(control));
+    uint32_t bytes = cssBytesOfUnits(value, units, false);
+    if (!prCssPresentationFieldMasked(presentation, control))
+        return bytes;
+    uint32_t marks = 0;
+    for (uint32_t i = 0; i < bytes; ++i)
+        marks += (uint8_t(value.data[i]) & 0xc0) != 0x80 ? 1 : 0;
+    return 3 * marks;
 }
 
 } // namespace
@@ -280,7 +498,7 @@ bool scrollAround(PrCssPresentation* presentation, PrDomElement* subject, Target
 PrLayoutVec cssViewViewportExtent(PrDomDocument* document) {
     PrCssPresentation* presentation = presentationFor(document);
     PrLayoutScrollInfo info{};
-    if (presentation == nullptr || !prLayoutNodeScrollInfo(cssPresentationOwnTree(presentation), kPrLayoutNodeNone, &info))
+    if (presentation == nullptr || !prLayoutNodeScrollInfo(presentation->tree, kPrLayoutNodeNone, &info))
         return PrLayoutVec{};
     return info.extent;
 }
@@ -288,20 +506,20 @@ PrLayoutVec cssViewViewportExtent(PrDomDocument* document) {
 PrLayoutVec cssViewViewportPort(PrDomDocument* document) {
     PrCssPresentation* presentation = presentationFor(document);
     PrLayoutScrollInfo info{};
-    if (presentation == nullptr || !prLayoutNodeScrollInfo(cssPresentationOwnTree(presentation), kPrLayoutNodeNone, &info))
+    if (presentation == nullptr || !prLayoutNodeScrollInfo(presentation->tree, kPrLayoutNodeNone, &info))
         return PrLayoutVec{};
     return info.portExtent;
 }
 
-PrLayoutVec cssViewViewportScroll(PrDomDocument* document) {
+PrLayoutScrollVec cssViewViewportScroll(PrDomDocument* document) {
     PrCssPresentation* presentation = presentationFor(document);
     PrLayoutScrollInfo info{};
-    if (presentation == nullptr || !prLayoutNodeScrollInfo(cssPresentationOwnTree(presentation), kPrLayoutNodeNone, &info))
-        return PrLayoutVec{};
+    if (presentation == nullptr || !prLayoutNodeScrollInfo(presentation->tree, kPrLayoutNodeNone, &info))
+        return PrLayoutScrollVec{};
     return info.offset;
 }
 
-void cssViewScrollViewport(PrDomDocument* document, PrLayoutVec offset, PrCssScrollBehavior behavior) {
+void cssViewScrollViewport(PrDomDocument* document, PrLayoutScrollVec offset, PrCssScrollBehavior behavior) {
     if (PrCssPresentation* presentation = presentationFor(document)) {
         bool smooth = cssPresentationScrollsSmoothly(presentation, kPrLayoutNodeNone, behavior);
         cssPresentationScrollTo(presentation, kPrLayoutNodeNone, offset, smooth);
@@ -309,7 +527,7 @@ void cssViewScrollViewport(PrDomDocument* document, PrLayoutVec offset, PrCssScr
 }
 
 void cssViewScrollViewportBy(PrDomDocument* document, PrLayoutVec delta, PrCssScrollBehavior behavior) {
-    cssViewScrollViewport(document, cssViewViewportScroll(document) + delta, behavior);
+    cssViewScrollViewport(document, cssViewViewportScroll(document) + prLayoutScrollVecFromVec(delta), behavior);
 }
 
 bool cssViewIsRendered(PrDomElement* element) {
@@ -319,20 +537,16 @@ bool cssViewIsRendered(PrDomElement* element) {
     // A box that the last layout placed nothing for, as content that is laid out when it paints has none yet, is not
     // read.
     PrLayoutNode box = cssPresentationBox(presentation, element);
-    return box != kPrLayoutNodeNone && prLayoutNodeBoxes(cssPresentationOwnTree(presentation), box,
-        PrLayoutCoordinates_Layout, nullptr, 0) != 0;
+    return box != kPrLayoutNodeNone && prLayoutNodeBoxes(presentation->tree, box, PrLayoutCoordinates_Layout, nullptr, 0) != 0;
 }
 
 PrRawString cssViewRenderedText(PrDomElement* element) {
     PrCssPresentation* presentation = presentationFor(element);
     PR_ASSERT(presentation != nullptr);
     RenderedRoot root{presentation, domNodeRoot(element)};
-    PrLayoutRenderedTextDesc desc{
-        .context = &root,
-        .skips = element->document->slots != nullptr ? inOtherTree : nullptr,
-    };
-    PrLayoutTree* tree = cssPresentationOwnTree(presentation);
-    return prLayoutNodeRenderedText(tree, cssPresentationBox(presentation, element), &desc);
+    PrLayoutNodeFilter filter{.context = &root, .skips = element->document->slots != nullptr ? inOtherTree : nullptr};
+    PrLayoutTree* tree = presentation->tree;
+    return prLayoutNodeRenderedText(tree, cssPresentationBox(presentation, element), &filter);
 }
 
 PrDomElement* PR_NULLABLE cssViewOffsetParent(PrDomElement* element) {
@@ -345,7 +559,7 @@ PrDomElement* PR_NULLABLE cssViewOffsetParent(PrDomElement* element) {
     PrCssKeyword position = PrCssKeyword_Static;
     if (style != nullptr)
         position = cssComputedFirstKeyword(style, PrCssProperty_Position);
-    PrLayoutTree* tree = cssPresentationOwnTree(presentation);
+    PrLayoutTree* tree = presentation->tree;
     // The offset parent of a fixed box is the nearest containing block of fixed boxes, or none if no ancestor is one.
     // The offset parent of any other box is the nearest containing block of absolutely positioned boxes, or the body.
     // Layout decides which boxes are containing blocks.
@@ -377,7 +591,7 @@ PrDomRect cssViewOffsetRect(PrDomElement* element) {
     PrLayoutRect first{};
     if (box == kPrLayoutNodeNone || !firstBox(presentation, element, &first))
         return PrDomRect{};
-    PrLayoutTree* tree = cssPresentationOwnTree(presentation);
+    PrLayoutTree* tree = presentation->tree;
     PrLayoutRect bounds = prLayoutNodeBounds(tree, box, PrLayoutCoordinates_Layout);
     PrDomRect rect{px(first.left), px(first.top), px(bounds.right - bounds.left), px(bounds.bottom - bounds.top)};
     // The body's offset is zero, though it has a size (cssom-view-1/#dom-htmlelement-offsettop).
@@ -406,89 +620,18 @@ using namespace pr_impl;
 
 uint32_t prCssElementGetClientRects(PrDomElement* element, PrDomRect* PR_NULLABLE out, uint32_t capacity) {
     PrCssPresentation* presentation = presentationFor(element);
-    PrLayoutNode box;
+    RawArray<PrDomRect> rects;
     if (presentation != nullptr)
-        box = cssPresentationBox(presentation, element);
-    else
-        box = PrLayoutNode(kPrLayoutNodeNone);
-    // An element of SVG content has no box. Its one rectangle is its bounding box
-    // (cssom-view-1/#dom-element-getclientrects).
-    const CssPresentationSvg* around =
-        box == kPrLayoutNodeNone && presentation != nullptr ? svgAround(presentation, element) : nullptr;
-    if (around != nullptr) {
-        PrDomRect rect{};
-        if (!around->functions->clientRect(around->content, element, &rect))
-            return 0;
-        if (capacity != 0)
-            out[0] = rect;
-        return 1;
-    }
-    if (box == kPrLayoutNodeNone)
-        return 0;
-    PrLayoutTree* tree = cssPresentationOwnTree(presentation);
-    uint32_t count = prLayoutNodeBoxes(tree, box, PrLayoutCoordinates_Viewport, nullptr, 0);
-    RawArray<PrLayoutRect> rects;
-    rects.resize(count);
-    prLayoutNodeBoxes(tree, box, PrLayoutCoordinates_Viewport, rects.data, count);
-    // The content of a foreignObject is a layout root of its own, whose rectangles are measured from its containing
-    // block. The SVG content places that block on the page.
-    const PrDomElement* foreign = nullptr;
-    for (const PrDomNode* at = domFlatParent(element); at != nullptr && foreign == nullptr; at = domFlatParent(at)) {
-        const PrDomElement* ancestor = domElementFromNode(at);
-        if (ancestor != nullptr && ancestor->space == PrDomNamespace_Svg && ancestor->tag == PrDomTag_ForeignObject)
-            foreign = ancestor;
-    }
-    for (uint32_t i = 0; i < count && i < capacity; ++i) {
-        PrDomRect rect = domRect(rects.data[i]);
-        const CssPresentationSvg* drawing = foreign != nullptr ? svgAround(presentation, foreign) : nullptr;
-        if (drawing != nullptr) {
-            PrDVec2 corners[4] = {
-                {rect.x, rect.y}, {rect.x + rect.width, rect.y},
-                {rect.x + rect.width, rect.y + rect.height}, {rect.x, rect.y + rect.height},
-            };
-            if (drawing->functions->foreignToClient(drawing->content, foreign, corners, 4)) {
-                double left = corners[0].x, top = corners[0].y, right = corners[0].x, bottom = corners[0].y;
-                for (const PrDVec2& corner : corners) {
-                    left = prF64Min(left, corner.x);
-                    top = prF64Min(top, corner.y);
-                    right = prF64Max(right, corner.x);
-                    bottom = prF64Max(bottom, corner.y);
-                }
-                rect = PrDomRect{left, top, right - left, bottom - top};
-            }
-        }
-        out[i] = rect;
-    }
-    rects.reset();
-    return count;
+        appendClientRects(presentation, element, rects);
+    return takeRects(rects, out, capacity);
 }
 
 PrDomRect prCssElementGetBoundingClientRect(PrDomElement* element) {
-    uint32_t count = prCssElementGetClientRects(element, nullptr, 0);
-    if (count == 0)
-        return PrDomRect{};
+    PrCssPresentation* presentation = presentationFor(element);
     RawArray<PrDomRect> rects;
-    rects.resize(count);
-    prCssElementGetClientRects(element, rects.data, count);
-    PrDomRect bounds = rects.data[0];
-    bool any = false;
-    for (uint32_t i = 0; i < count; ++i) {
-        const PrDomRect& r = rects.data[i];
-        // A rect of zero width or height is skipped. If every rect is such a rect, the result is the first rect
-        // (cssom-view-1/#dom-element-getboundingclientrect).
-        if (r.width == 0 || r.height == 0)
-            continue;
-        if (!any) {
-            bounds = r;
-            any = true;
-            continue;
-        }
-        double left = prF64Min(bounds.x, r.x);
-        double top = prF64Min(bounds.y, r.y);
-        double right = prF64Max(bounds.x + bounds.width, r.x + r.width);
-        double bottom = prF64Max(bounds.y + bounds.height, r.y + r.height);
-        bounds = PrDomRect{left, top, right - left, bottom - top};
-    }
+    if (presentation != nullptr)
+        appendClientRects(presentation, element, rects);
+    PrDomRect bounds = boundsOf(rects);
     rects.reset();
     return bounds;
 }
@@ -567,7 +710,7 @@ void prCssElementScrollIntoView(PrDomElement* element, const PrCssScrollIntoView
     // stuck at an edge of the scrollport is shown already, and the scroll brings its place in flow into view.
     auto targetAt = [&](uint32_t level) {
         PrDomRect rect = prCssElementGetBoundingClientRect(element);
-        PrLayoutTree* own = cssPresentationOwnTree(presentation);
+        PrLayoutTree* own = presentation->tree;
         PrLayoutNode box = cssPresentationBox(presentation, element);
         PrLayoutRect laid = prLayoutNodeBounds(own, box, PrLayoutCoordinates_Layout);
         PrLayoutRect moved = prLayoutNodeBounds(own, box, PrLayoutCoordinates_Positioned);
@@ -580,7 +723,7 @@ void prCssElementScrollIntoView(PrDomElement* element, const PrCssScrollIntoView
         for (uint32_t i = 0; i < level; ++i) {
             PrCssPresentation* around = presentationFor(frames.data[i]);
             PrDomRect border = prCssElementGetBoundingClientRect(frames.data[i]);
-            PrLayoutRect content = prLayoutNodeReplacedContent(cssPresentationOwnTree(around),
+            PrLayoutRect content = prLayoutNodeReplacedContent(around->tree,
                 cssPresentationBox(around, frames.data[i]));
             rect.x += border.x + px(content.left);
             rect.y += border.y + px(content.top);
@@ -597,7 +740,7 @@ void prCssElementScrollIntoView(PrDomElement* element, const PrCssScrollIntoView
     // The tried scrolls go back, the outermost first, and then scroll smoothly to where they were tried.
     for (uint32_t i = planned.count; i-- > 0;) {
         const PlannedScroll& p = planned.data[i];
-        prLayoutNodeSetScroll(cssPresentationOwnTree(p.presentation), p.node, p.from);
+        prLayoutNodeSetScroll(p.presentation->tree, p.node, p.from);
     }
     for (const PlannedScroll& p : planned)
         cssPresentationScrollTo(p.presentation, p.node, p.to, true);
@@ -612,7 +755,7 @@ int32_t prCssElementScrollWidth(PrDomElement* element) {
     PrLayoutScrollInfo info{};
     bool found;
     if (measuresViewport(element))
-        found = prLayoutNodeScrollInfo(cssPresentationOwnTree(presentation), kPrLayoutNodeNone, &info);
+        found = prLayoutNodeScrollInfo(presentation->tree, kPrLayoutNodeNone, &info);
     else
         found = scrollerInfoOf(presentation, element, &info);
     if (!found)
@@ -632,7 +775,7 @@ int32_t prCssElementScrollHeight(PrDomElement* element) {
     PrLayoutScrollInfo info{};
     bool found;
     if (measuresViewport(element))
-        found = prLayoutNodeScrollInfo(cssPresentationOwnTree(presentation), kPrLayoutNodeNone, &info);
+        found = prLayoutNodeScrollInfo(presentation->tree, kPrLayoutNodeNone, &info);
     else
         found = scrollInfoOf(presentation, element, &info);
     return found ? integer(px(info.content.bottom - info.content.top)) : 0;
@@ -644,8 +787,7 @@ int32_t prCssElementClientTop(PrDomElement* element) {
     if (presentation == nullptr || !scrollInfoOf(presentation, element, &info))
         return 0;
     PrLayoutNode box = cssPresentationBox(presentation, element);
-    return integer(prLayoutUnitToPxDouble(
-        prLayoutNodeBorderWidth(cssPresentationOwnTree(presentation), box, PrRectSide_Top)));
+    return integer(prLayoutUnitToPxDouble(prLayoutNodeBorderWidth(presentation->tree, box, PrRectSide_Top)));
 }
 
 int32_t prCssElementClientLeft(PrDomElement* element) {
@@ -654,8 +796,7 @@ int32_t prCssElementClientLeft(PrDomElement* element) {
     if (presentation == nullptr || !scrollInfoOf(presentation, element, &info))
         return 0;
     PrLayoutNode box = cssPresentationBox(presentation, element);
-    return integer(prLayoutUnitToPxDouble(
-        prLayoutNodeBorderWidth(cssPresentationOwnTree(presentation), box, PrRectSide_Left)));
+    return integer(prLayoutUnitToPxDouble(prLayoutNodeBorderWidth(presentation->tree, box, PrRectSide_Left)));
 }
 
 int32_t prCssElementClientWidth(PrDomElement* element) {
@@ -696,7 +837,7 @@ uint32_t prCssDocumentElementsFromPoint(PrDomDocument* document, double x, doubl
     cssPresentationHits(presentation, PrLayoutVec{units(x), units(y)}, UINT32_MAX, &nodes);
     RawArray<PrDomElement*> elements;
     auto add = [&](PrDomElement* element) {
-        if (elements.find(element) == kArrayMissing)
+        if (!elements.contains(element))
             elements.push(element);
     };
     for (uint32_t i = 0; i < nodes.count; ++i) {
@@ -729,4 +870,120 @@ PrDomElement* PR_NULLABLE prCssDocumentElementFromPoint(PrDomDocument* document,
     PrDomElement* first = nullptr;
     prCssDocumentElementsFromPoint(document, x, y, &first, 1);
     return first;
+}
+
+bool prCssDocumentCaretPositionFromPoint(PrDomDocument* document, double x, double y,
+        PrDomShadowRoot* const PR_NONNULL* PR_NULLABLE shadowRoots, uint32_t count, PrCssCaretPosition* out) {
+    PrCssPresentation* presentation = presentationFor(document);
+    if (presentation == nullptr)
+        return false;
+    PrLayoutVec extent = cssViewViewportPort(document);
+    if (!(x >= 0 && y >= 0 && x <= px(extent.x) && y <= px(extent.y)))
+        return false;
+    PrLayoutVec point{units(x), units(y)};
+    PrLayoutTree* tree = presentation->tree;
+    RawArray<PrDomNode*> nodes;
+    cssPresentationHits(presentation, point, 1, &nodes);
+    PrDomNode* hit = nodes.count != 0 ? nodes.data[0] : nullptr;
+    nodes.reset();
+    PrDomElement* element = hit != nullptr ? domElementFromNode(hit) : nullptr;
+    if (hit != nullptr && element == nullptr)
+        element = domElementFromNode(hit->parent);
+    if (element == nullptr)
+        element = domDocumentElement(document);
+    if (element == nullptr)
+        return false;
+    PrLayoutNode field = kPrLayoutNodeNone;
+    PrDomElement* control = fieldOwner(presentation, element, &field);
+    PrCssCaretPosition found{prDomElementAsNode(element), 0};
+    uint32_t offset = 0;
+    PrTextAffinity affinity = PrTextAffinity_Downstream;
+    PrLayoutNodeFilter filter = cssPresentationTextFilter(presentation, CssText_Document);
+    PrLayoutNode box = cssPresentationBox(presentation, element);
+    PrLayoutTextPosition position{};
+    DomBoundary boundary{};
+    if (control != nullptr) {
+        // The caret of a text control is in its value.
+        found.node = prDomElementAsNode(control);
+        if (prLayoutTextOffsetNear(tree, field, point, &offset, &affinity))
+            found.offset = valueUnits(presentation, control, offset);
+    } else if (box != kPrLayoutNodeNone &&
+            prLayoutTextPositionFromPoint(tree, box, point, PrLayoutCoordinates_Viewport, &filter, &position) &&
+            cssPresentationBoundary(presentation, position, &boundary)) {
+        found = PrCssCaretPosition{boundary.node, boundary.offset};
+    }
+    // A media element's controls are a shadow tree of the engine's, which no caller can name, so a position over one
+    // moves out of it, before the element.
+    bool media = domIsHtml(element, PrDomTag_Audio) || domIsHtml(element, PrDomTag_Video);
+    if (control == nullptr && media && element->parent != nullptr)
+        found = PrCssCaretPosition{element->parent, domNodeIndex(element)};
+    // A position in a shadow tree that the caller did not name moves out to its host.
+    auto named = [&](const PrDomShadowRoot* shadow) {
+        for (uint32_t i = 0; i < count; ++i) {
+            for (const PrDomNode* at = shadowRoots[i]; at != nullptr; at = domShadowIncludingParent(at)) {
+                if (at == shadow)
+                    return true;
+            }
+        }
+        return false;
+    };
+    for (const PrDomShadowRoot* shadow = domNodeShadowRoot(domNodeRoot(found.node));
+            shadow != nullptr && !named(shadow) && shadow->host->parent != nullptr;
+            shadow = domNodeShadowRoot(domNodeRoot(found.node))) {
+        found = PrCssCaretPosition{shadow->host->parent, domNodeIndex(shadow->host)};
+    }
+    *out = found;
+    return true;
+}
+
+bool prCssCaretPositionGetClientRect(PrCssCaretPosition position, PrDomRect* out) {
+    *out = PrDomRect{};
+    PrDomElement* element = domElementFromNode(position.node);
+    PrCssPresentation* presentation = domIsConnected(position.node) ? presentationFor(position.node) : nullptr;
+    PrLayoutNode field = kPrLayoutNodeNone;
+    if (presentation != nullptr && element != nullptr)
+        field = prCssPresentationFieldText(presentation, element);
+    if (field != kPrLayoutNodeNone) {
+        PrLayoutRect caret{};
+        uint32_t shown = shownBytes(presentation, element, position.offset);
+        if (!prLayoutNodeTextCaret(presentation->tree, field, shown, PrTextAffinity_Downstream,
+                PrLayoutCoordinates_Viewport, &caret))
+            return false;
+        caret.right = caret.left;
+        *out = domRect(caret);
+        return true;
+    }
+    DomBoundary at{position.node, position.offset};
+    RawArray<PrDomRect> rects;
+    if (PrCssPresentation* shown = rangePresentation(at, at))
+        appendRangeRects(shown, at, at, rects);
+    *out = boundsOf(rects);
+    rects.reset();
+    return true;
+}
+
+uint32_t prCssRangeGetClientRects(PrDomRange* range, PrDomRect* PR_NULLABLE out, uint32_t capacity) {
+    RawArray<PrDomRect> rects;
+    if (PrCssPresentation* presentation = rangePresentation(range->start, range->end))
+        appendRangeRects(presentation, range->start, range->end, rects);
+    return takeRects(rects, out, capacity);
+}
+
+PrDomRect prCssRangeGetBoundingClientRect(PrDomRange* range) {
+    RawArray<PrDomRect> rects;
+    if (PrCssPresentation* presentation = rangePresentation(range->start, range->end))
+        appendRangeRects(presentation, range->start, range->end, rects);
+    PrDomRect bounds = boundsOf(rects);
+    rects.reset();
+    return bounds;
+}
+
+PrRawString prCssSelectionToString(PrDomSelection* selection) {
+    const PrDomRange* range = domSelectionRange(selection);
+    if (range == nullptr)
+        return prRawStringEmpty();
+    PrCssPresentation* presentation = rangePresentation(range->start, range->end);
+    if (presentation == nullptr)
+        return domRangeString(range);
+    return cssPresentationRangeText(presentation, range->start, range->end);
 }

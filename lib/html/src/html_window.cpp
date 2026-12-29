@@ -20,6 +20,7 @@
 #include "css/src/css_presentation_hooks.h"
 #include "css/src/css_root.h"
 #include "css/src/css_view.h"
+#include "dom/src/dom_agent.h"
 #include "dom/src/dom_collection.h"
 #include "dom/src/dom_element_state.h"
 #include "dom/src/dom_event.h"
@@ -33,8 +34,10 @@
 #include "html/src/html_media.h"
 #include "html/src/html_media_source.h"
 #include "html/src/html_page.h"
+#include "html/src/html_pdf.h"
 #include "html/src/html_render_blocking.h"
 #include "html/src/html_svg_image.h"
+#include "html/src/html_view.h"
 
 namespace pr_impl {
 
@@ -90,14 +93,8 @@ void release(const PrHtmlIdleRequestCallback& callback) {
         callback.release(callback.context);
 }
 
-// Coarsens a time to 100 microseconds, as hr-time-3/#dfn-coarsen-time specifies for a context that is not cross-origin
-// isolated.
-double coarsen(double milliseconds) {
-    return prF64Floor(milliseconds * 10) / 10;
-}
-
 // Returns the time of the next rendering opportunity. Any frame requests run at that time.
-double nextFrame(const PrHtmlWindow* window) {
+PrClockTime nextFrame(const PrHtmlWindow* window) {
     return window->lastFrame + kHtmlFrameInterval;
 }
 
@@ -133,14 +130,43 @@ bool showsNothingNew(const PrHtmlWindow* window, PrCssPresentation* presentation
         !awaitsRenderingSteps(window) && (page == nullptr || !htmlSvgImagesWantFrame(page));
 }
 
-// Returns the number of frame intervals from the last frame to the next rendering opportunity that runs a frame. This
-// is normally one, the next opportunity. Suppose that a frame would change nothing but the styles that animations
-// animate, and either the window runs only the frames that are observed (PrHtmlAnimationFrames_Observed) or a frame
-// would show nothing new (showsNothingNew), as when only an animation event ahead wants one. Then it is the number to
-// the last opportunity at or before the next animation event or timer, on the same grid, so that the frame that runs
-// then sees the same state that it would have seen otherwise. A frame whose rendering steps deliver observations
-// (awaitsRenderingSteps) runs the page's callbacks, so it is never put off.
-double framesToDue(const PrHtmlWindow* window) {
+// Returns the top-level window of the window's frame tree, whose rendering updates render the window's document.
+PrHtmlWindow* topOf(PrHtmlWindow* window) {
+    while (window->parent != nullptr)
+        window = window->parent;
+    return window;
+}
+const PrHtmlWindow* topOf(const PrHtmlWindow* window) {
+    return topOf(const_cast<PrHtmlWindow*>(window));
+}
+
+// Returns true if `fn` returns true for the window or for a window of its frames, or of theirs.
+template <typename Fn>
+bool anyInTree(const PrHtmlWindow* window, Fn fn) {
+    if (fn(window))
+        return true;
+    for (uint32_t i = 0; i < window->frames.count; ++i) {
+        if (anyInTree(window->frames.data[i].window, fn))
+            return true;
+    }
+    return false;
+}
+
+// Returns the view that shows the top-level window's browsing context (html_view.h), or null if none does.
+HtmlView* PR_NULLABLE viewOf(const PrHtmlWindow* top) {
+    const PrHtmlPage* page = top->document != nullptr ? htmlDocumentPage(top->document) : nullptr;
+    return page != nullptr ? page->view : nullptr;
+}
+
+// Returns the number of frame intervals from `lastFrame`, the last frame of the window's frame tree, to the next
+// rendering opportunity that runs a frame for the window's document. This is normally one, the next opportunity.
+// Suppose that a frame would change nothing but the styles that animations animate, and either the window runs only the
+// frames that are observed (PrHtmlAnimationFrames_Observed) or a frame would show nothing new (showsNothingNew), as
+// when only an animation event ahead wants one. Then it is the number to the last opportunity at or before the next
+// animation event or timer, on the same grid, so that the frame that runs then sees the same state that it would have
+// seen otherwise. A frame whose rendering steps deliver observations (awaitsRenderingSteps) runs the page's callbacks,
+// so it is never put off.
+double framesToDueOf(const PrHtmlWindow* window, PrClockTime lastFrame) {
     PrCssPresentation* presentation = presentationOf(window);
     if (window->frameRequests.count != 0 || window->revealing || window->taskHead != window->tasks.count ||
             presentation == nullptr || cssPresentationHasWork(presentation) || changedSinceFrame(window, presentation) ||
@@ -149,28 +175,22 @@ double framesToDue(const PrHtmlWindow* window) {
     if (window->animationFrames != PrHtmlAnimationFrames_Observed && !showsNothingNew(window, presentation))
         return 1;
     double event = cssAnimateNextEventTime(presentation->document);
-    double target = event >= 0 ? window->timeOrigin + event : -1;
+    PrClockTime target = event >= 0 ? window->timeOrigin + event : prClockTimeNone();
     uint32_t timer = nextTimerIndex(window);
-    if (timer != window->timers.count && (target < 0 || window->timers.data[timer].deadline < target))
-        target = window->timers.data[timer].deadline;
-    if (target < 0)
+    if (timer != window->timers.count)
+        target = prClockTimeEarliest(target, window->timers.data[timer].deadline);
+    if (prClockTimeIsNone(target))
         return 1;
-    double frames = prF64Floor((target - window->lastFrame) / kHtmlFrameInterval);
+    double frames = prF64Floor((target - lastFrame) / kHtmlFrameInterval);
     return frames > 1 ? frames : 1;
 }
 
-// Returns the time of the next rendering opportunity that runs a frame (framesToDue).
-double frameDue(const PrHtmlWindow* window) {
-    double frames = framesToDue(window);
-    return frames > 1 ? window->lastFrame + frames * kHtmlFrameInterval : nextFrame(window);
-}
-
-// Returns true if the next rendering opportunity updates the rendering. It does if there are frame requests, if the
-// document is to be revealed, if it awaits the steps of a rendering update (awaitsRenderingSteps), if its animations
-// are running or have an event ahead, such as an SVG animation's begin, if scroll or animation events are due, if a
-// canvas or a video shows a picture that is out of date, if an animated SVG image that it shows wants an update, or if
-// its styles changed, since the last update ended (changedSinceFrame). An opportunity before an animation event ahead
-// may run no frame (framesToDue).
+// Returns true if the next rendering opportunity updates the rendering of the window's document. It does if there are
+// frame requests, if the document is to be revealed, if it awaits the steps of a rendering update
+// (awaitsRenderingSteps), if its animations are running or have an event ahead, such as an SVG animation's begin, if
+// scroll or animation events are due, if a canvas or a video shows a picture that is out of date, if an animated SVG
+// image that it shows wants an update, or if its styles changed, since the last update ended (changedSinceFrame). An
+// opportunity before an animation event ahead may run no frame (framesToDueOf).
 bool rendersNext(const PrHtmlWindow* window) {
     if (htmlWindowRenderBlocked(window))
         return false;
@@ -183,10 +203,42 @@ bool rendersNext(const PrHtmlWindow* window) {
                 changedSinceFrame(window, presentation) || cssAnimateNextEventTime(presentation->document) >= 0));
 }
 
-// Returns true if the window's event loop runs a rendering update at its next rendering opportunity. A driven window's
-// loop runs none.
+// Returns true if the next rendering opportunity of the top-level window updates the rendering of a document of its
+// frame tree, or its view wants one, whether or not its event loop runs its updates (PrHtmlWindow::driven).
+bool treeRendersNext(const PrHtmlWindow* top) {
+    HtmlView* view = viewOf(top);
+    if (view != nullptr && htmlViewWantsFrame(view))
+        return true;
+    return anyInTree(top, [](const PrHtmlWindow* window) { return rendersNext(window); });
+}
+
+// Returns the number of frame intervals from the top-level window's last frame to the next rendering opportunity that
+// runs a frame: the least that a document of its frame tree waits (framesToDueOf), or one if its view wants a frame.
+double framesToDue(const PrHtmlWindow* top) {
+    HtmlView* view = viewOf(top);
+    if (view != nullptr && htmlViewWantsFrame(view))
+        return 1;
+    double least = -1;
+    anyInTree(top, [&](const PrHtmlWindow* window) {
+        if (!rendersNext(window))
+            return false;
+        double frames = framesToDueOf(window, top->lastFrame);
+        least = least < 0 || frames < least ? frames : least;
+        return least == 1;
+    });
+    return least > 1 ? least : 1;
+}
+
+// Returns the time of the next rendering opportunity of the top-level window that runs a frame (framesToDue).
+PrClockTime frameDue(const PrHtmlWindow* top) {
+    double frames = framesToDue(top);
+    return frames > 1 ? top->lastFrame + frames * kHtmlFrameInterval : nextFrame(top);
+}
+
+// Returns true if the window's event loop runs a rendering update at its next rendering opportunity. Only a top-level
+// window's loop runs them, each rendering its frames' documents too, and a driven window's loop runs none.
 bool wantsFrame(const PrHtmlWindow* window) {
-    return !window->driven && rendersNext(window);
+    return window->parent == nullptr && !window->driven && treeRendersNext(window);
 }
 
 // Implements html/#reveal: the first rendering update of a document notifies its window that the document is revealed.
@@ -194,8 +246,9 @@ void reveal(PrHtmlWindow* window) {
     if (!window->revealing)
         return;
     window->revealing = false;
-    PrHtmlPageRevealEvent* event =
-        domEventCreate<PrHtmlPageRevealEvent>("pagereveal", prDomEventInitDefault(), PrDomEventKind_PageReveal);
+    PrDomEventInit init = prDomEventInitDefault();
+    init.timeStamp = htmlWindowClockNow(window);
+    PrHtmlPageRevealEvent* event = domEventCreate<PrHtmlPageRevealEvent>("pagereveal", init, PrDomEventKind_PageReveal);
     event->trusted = true;
     domEventDispatch(window, event);
     domEventRelease(event);
@@ -206,6 +259,7 @@ void reveal(PrHtmlWindow* window) {
 void reportResizeLoopError(PrHtmlWindow* window) {
     PrHtmlErrorEventInit init = prHtmlErrorEventInitDefault();
     init.event.cancelable = true;
+    init.event.timeStamp = htmlWindowClockNow(window);
     init.message = "ResizeObserver loop completed with undelivered notifications.";
     PrHtmlErrorEvent* event = prHtmlErrorEventCreate("error", &init);
     event->trusted = true;
@@ -229,77 +283,165 @@ void updateScreenOrientation(PrHtmlWindow* window) {
     if (type == orientation->reported)
         return;
     orientation->reported = type;
-    domEventFire(orientation, "change");
+    domEventFire(orientation, "change", htmlWindowClockNow(window));
 }
 
-// Runs a rendering update (html/#update-the-rendering). The document is revealed, a top-level document flushes its
-// autofocus candidates, its screen orientation fires change if it changed, its scroll events are fired, and its
-// animations are updated and fire their events. Then html/#run-the-animation-frame-callbacks runs the callbacks that
-// were requested before the update started, each with the frame's time. A callback canceled before its turn does not
-// run. Last, the document's styles are computed, its resize observers are called with the boxes whose sizes changed, a
-// focused element that is no longer focusable loses the focus, its intersection observations are computed, and its host
-// lays it out afterward. The entries of the intersection observations wait for a task. A document with observations is
-// laid out to compute them, and a document whose text may request fonts is laid out so that the fonts start loading.
-void runFrame(PrHtmlWindow* window, double now) {
-    window->lastFrame = now;
-    reveal(window);
-    if (window->parent == nullptr && window->document != nullptr)
-        htmlFocusFlushAutofocus(window->document);
-    updateScreenOrientation(window);
+// Appends to `out` the windows whose documents a rendering update of the top-level window `top` renders
+// (html/#update-the-rendering's docs), each with a reference: `top`'s and those of its frames, and of theirs, each
+// after the window around it and in the shadow-including tree order of their iframes. A render-blocked document is left
+// out.
+void renderedWindows(PrHtmlWindow* top, RawArray<PrHtmlWindow*>& out) {
+    PrHtmlPage* page = top->document != nullptr ? htmlDocumentPage(top->document) : nullptr;
+    if (page == nullptr)
+        return;
+    RawArray<PrHtmlPage*> pages;
+    pages.push(page);
+    RawArray<PrHtmlPage*> frames;
+    while (pages.count != 0) {
+        PrHtmlPage* at = pages.last();
+        pages.pop();
+        if (!htmlWindowRenderBlocked(at->window)) {
+            domEventTargetRetain(at->window);
+            out.push(at->window);
+        }
+        frames.clear();
+        htmlPageFrames(at, &frames);
+        for (uint32_t i = frames.count; i-- != 0;)
+            pages.push(frames.data[i]);
+    }
+    frames.reset();
+    pages.reset();
+}
+
+// Returns true if the window's document is still rendered by the update that started with it: a step before may have
+// removed its frame, replaced its document, or blocked its rendering.
+bool stillRendered(const PrHtmlWindow* window) {
+    return window->document != nullptr && htmlWindowIsFullyActive(window) && !htmlWindowRenderBlocked(window);
+}
+
+// Runs a rendering update of the top-level window `top` (html/#update-the-rendering), which renders its document and
+// those of its frames, of theirs, and so on, together, so that a frame shows them all as of the same moment. Each step
+// runs for each document in turn (renderedWindows) before the next step starts. The view, if any, applies what it took
+// in. Each document is revealed, a top-level document flushes its autofocus candidates, its screen orientation fires
+// change if it changed, its scroll events are fired, and its animations are updated and fire their events. Then
+// html/#run-the-animation-frame-callbacks runs the callbacks that were requested before the update started, each with
+// the frame's time. A callback canceled before its turn does not run. Then each document is settled for the frame, a
+// frame's after the document around it, which sizes the frame's viewport: its styles and layout, its resize observers
+// with the boxes whose sizes changed, its stale timelines and the animations that the frame makes ready
+// (prCssPresentationSettle). Then in each document a focused element that is no longer focusable loses the focus. The
+// script that runs after a document settled, a frame's resize observer that changes the document around the frame or
+// the focus's blur, is settled again in every document before the intersection observations are computed, whose entries
+// wait for a task, and a PDF viewer finds the page most in view. No script runs after that, and the view shows the
+// documents as they now are.
+void runFrame(PrHtmlWindow* top, PrClockTime now) {
+    RawArray<PrHtmlWindow*> windows;
+    renderedWindows(top, windows);
+    top->lastFrame = now;
+    for (PrHtmlWindow* window : windows)
+        window->lastFrame = now;
+    HtmlView* view = viewOf(top);
+    if (view != nullptr)
+        htmlViewBeginFrame(view);
+    // Runs `step` for each window whose document the update still renders.
+    auto each = [&](auto step) {
+        for (PrHtmlWindow* window : windows) {
+            if (stillRendered(window))
+                step(window);
+        }
+    };
+    each([](PrHtmlWindow* window) { reveal(window); });
+    if (stillRendered(top))
+        htmlFocusFlushAutofocus(top->document);
+    each([](PrHtmlWindow* window) { updateScreenOrientation(window); });
     // The smooth scrolls move to the frame's time, and their scroll events are among those that the steps fire.
-    if (PrCssPresentation* presentation = presentationOf(window)) {
-        cssPresentationStepSmoothScrolls(presentation, htmlWindowFrameTime(window));
-        cssPresentationRunScrollSteps(presentation);
-    }
-    // The animated images that the document shows run their updates, and their painters draw again if they changed.
-    PrHtmlPage* page = window->document != nullptr ? htmlDocumentPage(window->document) : nullptr;
-    if (page != nullptr && htmlSvgImagesFrame(page, now)) {
-        if (PrCssPresentation* presentation = presentationOf(window))
+    each([](PrHtmlWindow* window) {
+        if (PrCssPresentation* presentation = presentationOf(window)) {
+            cssPresentationStepSmoothScrolls(presentation, window->lastFrame);
+            cssPresentationRunScrollSteps(presentation);
+        }
+    });
+    // The animated images that the documents show run their updates, and their painters draw again if they changed.
+    each([&](PrHtmlWindow* window) {
+        PrHtmlPage* page = htmlDocumentPage(window->document);
+        PrCssPresentation* presentation = presentationOf(window);
+        if (page != nullptr && htmlSvgImagesFrame(page, now) && presentation != nullptr)
             cssPresentationPaintersChanged(presentation);
-    }
-    double time = htmlWindowFrameTime(window);
-    // web-animations-1/#update-animations-and-send-events: the document's animations move to the frame's time, and fire
-    // the events for what that changed.
-    if (PrCssPresentation* presentation = presentationOf(window)) {
-        prCssPresentationSetTime(presentation, time);
-        cssPresentationSendAnimationEvents(presentation);
-    }
-    window->frameRunning = window->frameRequests;
-    window->frameRequests = {};
-    for (uint32_t i = 0; i < window->frameRunning.count; ++i) {
-        PrHtmlFrameRequestCallback callback = window->frameRunning.data[i].callback;
-        if (callback.invoke == nullptr)
-            continue;
-        window->frameRunning.data[i].callback.invoke = nullptr;
-        callback.invoke(callback.context, time);
-        release(callback);
-    }
-    window->frameRunning.reset();
+    });
+    // web-animations-1/#update-animations-and-send-events: the documents' animations move to the frame's time, and fire
+    // the events for what that changed. The microtasks that the update queued, as its finish notifications are, run
+    // before the events are sent.
+    each([](PrHtmlWindow* window) {
+        if (PrCssPresentation* presentation = presentationOf(window)) {
+            prCssPresentationSetTime(presentation, htmlWindowFrameTime(window));
+            prDomAgentPerformMicrotaskCheckpoint(window->agent);
+            cssPresentationSendAnimationEvents(presentation);
+        }
+    });
+    each([](PrHtmlWindow* window) {
+        double time = htmlWindowFrameTime(window);
+        window->frameRunning = window->frameRequests;
+        window->frameRequests = {};
+        for (uint32_t i = 0; i < window->frameRunning.count; ++i) {
+            PrHtmlFrameRequestCallback callback = window->frameRunning.data[i].callback;
+            if (callback.invoke == nullptr)
+                continue;
+            window->frameRunning.data[i].callback.invoke = nullptr;
+            callback.invoke(callback.context, time);
+            release(callback);
+        }
+        window->frameRunning.reset();
+    });
     // The canvases that the callbacks and the tasks before them drew show what they drew.
-    htmlCanvasShow(window);
-    htmlMediaShow(window);
-    htmlImagesShow(window);
-    // Styles are computed for the frame, in the same way as when the host lays out, which starts the transitions that
-    // style changes make. Computing styles does not wait for a presentation thread that is still laying out the last
-    // frame.
-    if (PrCssPresentation* presentation = presentationOf(window)) {
-        cssPresentationUpdateStyle(presentation);
+    each([](PrHtmlWindow* window) {
+        htmlCanvasShow(window);
+        htmlMediaShow(window);
+        htmlImagesShow(window);
+        htmlPdfFrame(window);
+        if (PrHtmlPage* page = htmlDocumentPage(window->document))
+            htmlPageRenderEmbeds(page);
+    });
+    // The resize observers see the settled layout, and what their callbacks change is settled again. The style changes
+    // start their transitions here.
+    each([](PrHtmlWindow* window) {
+        PrCssPresentation* presentation = presentationOf(window);
+        if (presentation == nullptr)
+            return;
+        prCssPresentationSettle(presentation);
         if (prCssDocumentBroadcastResizeObservations(window->document, prHtmlWindowDevicePixelRatio(window)))
             reportResizeLoopError(window);
-        htmlFocusFixup(window->document);
-        if (prCssDocumentUpdateIntersectionObservations(window->document, time))
-            htmlWindowQueueTask(window, notifyIntersectionObservers, window);
-        // The text requests the fonts that it uses as it is laid out (css-fonts-4/#font-matching-algorithm).
-        if (cssPresentationAwaitsFontRequests(presentation))
-            cssPresentationFlush(presentation);
-    }
-    if (window->rendered != nullptr) {
+        prCssPresentationSettle(presentation);
+    });
+    each([](PrHtmlWindow* window) { htmlFocusFixup(window->document); });
+    each([](PrHtmlWindow* window) {
         if (PrCssPresentation* presentation = presentationOf(window))
-            cssPresentationFlush(presentation);
-        window->rendered(window->renderedContext);
-    }
-    if (PrCssPresentation* presentation = presentationOf(window))
-        window->renderedVersion = presentation->version;
+            prCssPresentationSettle(presentation);
+    });
+    // The intersection observations see each document's last layout, which the update has rendered from then on
+    // (changedSinceFrame), before the view shows it.
+    each([](PrHtmlWindow* window) {
+        if (prCssDocumentUpdateIntersectionObservations(window->document, htmlWindowFrameTime(window)))
+            htmlWindowQueueTask(window, notifyIntersectionObservers, window);
+        htmlPdfFrameLaidOut(window);
+        if (PrCssPresentation* presentation = presentationOf(window))
+            window->renderedVersion = presentation->version;
+    });
+    if (view != nullptr && viewOf(top) == view)
+        htmlViewPresent(view);
+    // The elements pending removal from the top layer that the rendering no longer shows there leave it, last of the
+    // update's steps (html/#update-the-rendering).
+    each([](PrHtmlWindow* window) {
+        if (PrCssPresentation* presentation = presentationOf(window))
+            cssPresentationProcessTopLayerRemovals(presentation);
+    });
+    // Each page's host learns that the update rendered its document (PrHtmlHost::rendered).
+    each([](PrHtmlWindow* window) {
+        PrHtmlPage* page = htmlDocumentPage(window->document);
+        if (page != nullptr && page->host.rendered != nullptr)
+            page->host.rendered(page->host.context, page);
+    });
+    for (PrHtmlWindow* window : windows)
+        domEventTargetRelease(window);
+    windows.reset();
 }
 
 // Runs the first queued task, if there is one.
@@ -338,7 +480,7 @@ struct IdleTimeout {
 
 // Returns the first time after which the idle period must yield: `deadline`, or a timer of the page's own, or an
 // animation frame that the window wants. A request's own timeout does not end an idle period.
-double idleCap(const PrHtmlWindow* window, double deadline);
+PrClockTime idleCap(const PrHtmlWindow* window, PrClockTime deadline);
 
 // Removes the request `handle` from `list` and writes it to `out`. Returns false if the list does not hold it.
 bool takeIdleRequest(RawArray<HtmlIdleRequest>* list, uint32_t handle, HtmlIdleRequest* out) {
@@ -352,7 +494,7 @@ bool takeIdleRequest(RawArray<HtmlIdleRequest>* list, uint32_t handle, HtmlIdleR
     return false;
 }
 
-void invokeIdle(PrHtmlWindow* window, const HtmlIdleRequest& request, double deadline, bool didTimeout) {
+void invokeIdle(PrHtmlWindow* window, const HtmlIdleRequest& request, PrClockTime deadline, bool didTimeout) {
     bool running = window->runningIdle;
     uint32_t depth = window->runningIdleDepth;
     window->runningIdle = true;
@@ -371,31 +513,36 @@ void idleTimedOut(void* PR_NULLABLE context) {
     if (takeIdleRequest(&window->idleRequests, timeout->handle, &request) ||
             takeIdleRequest(&window->idleRunnable, timeout->handle, &request)) {
         request.timer = 0;
-        invokeIdle(window, request, htmlWindowClock(window), true);
+        invokeIdle(window, request, htmlWindowClockNow(window), true);
     }
+}
+
+// Returns true if the current idle period has not ended by `now`.
+bool periodRuns(const PrHtmlWindow* window, PrClockTime now) {
+    return !prClockTimeIsNone(window->idleDeadline) && now < window->idleDeadline;
 }
 
 // Returns the time at which an idle callback can run next: now, while the idle period has callbacks left, or else when
 // the period ends and the next one starts with the requests made since. A callback that requests another runs it in the
 // next period, not in its own (requestidlecallback/#start-an-idle-period-algorithm).
-double idleDue(const PrHtmlWindow* window, double now) {
-    return window->idleRunnable.count == 0 && now < window->idleDeadline ? window->idleDeadline : now;
+PrClockTime idleDue(const PrHtmlWindow* window, PrClockTime now) {
+    return window->idleRunnable.count == 0 && periodRuns(window, now) ? window->idleDeadline : now;
 }
 
 // Runs an idle callback, if the event loop has nothing else to do. An idle period starts once the last one has ended,
 // and takes the requests made so far. Returns false if no callback ran.
-bool runIdle(PrHtmlWindow* window, double now) {
+bool runIdle(PrHtmlWindow* window, PrClockTime now) {
     if (window->idleRunnable.count == 0 && window->idleRequests.count == 0)
         return false;
     if (idleDue(window, now) > now)
         return false;
-    if (now >= window->idleDeadline) {
+    if (!periodRuns(window, now)) {
         window->idleDeadline = idleCap(window, now + kIdleMaxPeriod);
         for (uint32_t i = 0; i < window->idleRequests.count; ++i)
             window->idleRunnable.push(window->idleRequests.data[i]);
         window->idleRequests.clear();
     }
-    if (window->idleRunnable.count == 0 || now >= window->idleDeadline)
+    if (window->idleRunnable.count == 0 || !periodRuns(window, now))
         return false;
     HtmlIdleRequest request = window->idleRunnable.data[0];
     window->idleRunnable.erase(0);
@@ -408,14 +555,16 @@ bool runIdle(PrHtmlWindow* window, double now) {
     return true;
 }
 
-double idleCap(const PrHtmlWindow* window, double deadline) {
+PrClockTime idleCap(const PrHtmlWindow* window, PrClockTime deadline) {
     for (uint32_t i = 0; i < window->timers.count; ++i) {
         const HtmlTimer& timer = window->timers.data[i];
         if (timer.handler.invoke != idleTimedOut && timer.deadline < deadline)
             deadline = timer.deadline;
     }
-    if (wantsFrame(window) && frameDue(window) < deadline)
-        deadline = frameDue(window);
+    // A frame's window yields to the rendering updates of its top-level window, which render its document.
+    const PrHtmlWindow* top = topOf(window);
+    if (wantsFrame(top) && frameDue(top) < deadline)
+        deadline = frameDue(top);
     return deadline;
 }
 
@@ -429,10 +578,11 @@ bool runNextTask(PrHtmlWindow* window) {
         return true;
     }
     uint32_t index = nextTimerIndex(window);
-    double now = htmlWindowClock(window);
+    PrClockTime now = htmlWindowClockNow(window);
     bool timer = index != window->timers.count && window->timers.data[index].deadline <= now;
-    double frameAt = frameDue(window);
-    bool frame = wantsFrame(window) && frameAt <= now;
+    bool wanted = wantsFrame(window);
+    PrClockTime frameAt = wanted ? frameDue(window) : prClockTimeNone();
+    bool frame = wanted && frameAt <= now;
     bool outer = window->runningTask;
     window->queuedRun = 0;
     if (frame && (!timer || frameAt <= window->timers.data[index].deadline)) {
@@ -464,7 +614,7 @@ bool runNextTask(PrHtmlWindow* window) {
     if (fired.interval >= 0 && !window->runningTimerCleared) {
         fired.nesting = fired.nesting + 1;
         int32_t timeout = fired.nesting > 5 && fired.interval < 4 ? 4 : fired.interval;
-        fired.deadline = htmlWindowClock(window) + double(timeout);
+        fired.deadline = htmlWindowClockNow(window) + double(timeout);
         window->timers.push(fired);
     } else {
         release(fired.handler);
@@ -547,42 +697,22 @@ const PrHtmlWindow* originSource(const PrHtmlWindow* window) {
 }
 
 // Sets the last activation timestamp of the descendants of `window` that have the origin of `origin` to `now`.
-void notifyDescendants(PrHtmlWindow* window, const PrHtmlWindow* origin, double now) {
+void notifyDescendants(PrHtmlWindow* window, const PrHtmlWindow* origin, PrClockTime now) {
     for (uint32_t i = 0; i < window->frames.count; ++i) {
         PrHtmlWindow* frame = window->frames.data[i].window;
-        if (htmlWindowIsSameOrigin(frame, origin))
+        if (htmlWindowIsSameOrigin(frame, origin)) {
             frame->lastActivation = now;
+            frame->activationConsumed = false;
+        }
         notifyDescendants(frame, origin, now);
     }
 }
 
 void consumeActivation(PrHtmlWindow* window) {
-    if (window->lastActivation != kPrF64Infinity)
-        window->lastActivation = -kPrF64Infinity;
+    if (!prClockTimeIsNone(window->lastActivation))
+        window->activationConsumed = true;
     for (uint32_t i = 0; i < window->frames.count; ++i)
         consumeActivation(window->frames.data[i].window);
-}
-
-// Returns the target of a hyperlink (html/#get-an-element's-target): its target attribute, or else that of the first
-// base element that has one. A value that looks like dangling markup means a new browsing context.
-PrStringView hyperlinkTarget(const PrDomDocument* document, const PrDomElement* element) {
-    PrStringView target = domAttributeValue(element, "target");
-    if (target.data == nullptr && document->baseElements != 0) {
-        const PrDomNode* node = domNodeNext(document, document);
-        while (target.data == nullptr && node != nullptr) {
-            const PrDomElement* base = domElementFromNode(node);
-            if (base != nullptr && domIsHtml(base, PrDomTag_Base))
-                target = domAttributeValue(base, "target");
-            node = domNodeNext(document, node);
-        }
-    }
-    bool hasBreak = false;
-    bool hasLess = false;
-    for (size_t i = 0; i < target.size; ++i) {
-        hasBreak = hasBreak || target.data[i] == '\t' || target.data[i] == '\n' || target.data[i] == '\r';
-        hasLess = hasLess || target.data[i] == '<';
-    }
-    return hasBreak && hasLess ? PrStringView{"_blank"} : target;
 }
 
 // Returns true if `ancestor` holds `window` through frames.
@@ -605,12 +735,13 @@ int32_t htmlWindowSetTimeout(PrHtmlWindow* window, const PrHtmlTimerHandler* han
     } while (timerIndex(window, id) != window->timers.count || id == window->runningTimer);
 
     // html/#timer-initialisation-steps: a timer set by a timer's handler is nested one deeper, and one set by a
-    // microtask is in no timer's task.
-    uint32_t nesting = window->runningTimer != 0 && !window->performingMicrotasks ? window->runningNesting + 1 : 0;
+    // microtask, which a checkpoint runs, is in no timer's task.
+    bool inTimer = window->runningTimer != 0 && !window->agent->performingCheckpoint;
+    uint32_t nesting = inTimer ? window->runningNesting + 1 : 0;
     timeout = timeout > 0 ? timeout : 0;
     if (nesting > 5 && timeout < 4)
         timeout = 4;
-    HtmlTimer timer{*handler, htmlWindowClock(window) + double(timeout), id, repeats ? timeout : -1, nesting, endless};
+    HtmlTimer timer{*handler, htmlWindowClockNow(window) + double(timeout), id, repeats ? timeout : -1, nesting, endless};
     if (window->workDropped)
         return id;
     if (timer.handler.retain != nullptr)
@@ -636,7 +767,7 @@ void htmlWindowRunAfterTimeout(PrHtmlWindow* window, const PrHtmlTimerHandler* h
         return;
     HtmlTimer timer{
         .handler = *handler,
-        .deadline = htmlWindowClock(window) + (milliseconds > 0 ? milliseconds : 0),
+        .deadline = htmlWindowClockNow(window) + (milliseconds > 0 ? milliseconds : 0),
         .id = 0,
         .interval = -1,
     };
@@ -656,8 +787,8 @@ bool htmlWindowRenderBlocked(const PrHtmlWindow* window) {
         cssDocumentBlocksRendering(document);
 }
 
-double htmlWindowClock(const PrHtmlWindow* window) {
-    return window->clock != nullptr ? window->clock(window->clockContext) : prTimeMonotonicMilliseconds();
+PrClockTime htmlWindowClockNow(const PrHtmlWindow* window) {
+    return prClockNow(window->clock);
 }
 
 PrHtmlWindow* htmlWindowCreate(void) {
@@ -665,7 +796,6 @@ PrHtmlWindow* htmlWindowCreate(void) {
     window->type = DomTargetType_Window;
     window->references = 1;
     window->destroy = freeWindow;
-    window->lastActivation = kPrF64Infinity;
     for (PrHtmlPreference preference = 0; preference < PrHtmlPreference_Count; ++preference) {
         PrHtmlPreferenceObject& object = window->preferences[preference];
         object.type = DomTargetType_Preference;
@@ -684,14 +814,14 @@ PrHtmlWindow* htmlWindowCreate(void) {
 }
 
 void htmlWindowStartClock(PrHtmlWindow* window) {
-    window->timeOrigin = htmlWindowClock(window);
-    window->timeOriginWall = prTimeSystemToUnixMilliseconds(prTimeSystemNow());
+    window->timeOrigin = htmlWindowClockNow(window);
+    window->timeOriginWall = prTimeSystemToUnixMilliseconds(prClockSystemNow(window->clock));
     window->lastFrame = window->timeOrigin;
 }
 
-void htmlWindowBackdateClock(PrHtmlWindow* window, double elapsed) {
-    window->timeOrigin -= elapsed;
-    window->timeOriginWall -= elapsed;
+void htmlWindowBackdateClock(PrHtmlWindow* window, PrClockTime origin) {
+    window->timeOriginWall -= window->timeOrigin - origin;
+    window->timeOrigin = origin;
 }
 
 void htmlWindowRevokeObjectUrls(PrHtmlWindow* window) {
@@ -709,19 +839,41 @@ void htmlWindowRevokeObjectUrls(PrHtmlWindow* window) {
 }
 
 double htmlWindowNow(const PrHtmlWindow* window) {
-    return coarsen(htmlWindowClock(window) - window->timeOrigin);
+    return htmlWindowTimeFromClock(window, htmlWindowClockNow(window));
+}
+
+double htmlCoarsen(double milliseconds) {
+    return prF64Floor(milliseconds * 10) / 10;
+}
+
+double htmlWindowTimeFromClock(const PrHtmlWindow* window, PrClockTime time) {
+    return htmlCoarsen(time - window->timeOrigin);
 }
 
 double htmlWindowFrameTime(const PrHtmlWindow* window) {
-    return coarsen(window->lastFrame - window->timeOrigin);
+    return htmlWindowTimeFromClock(window, window->lastFrame);
 }
 
 bool htmlWindowWantsFrame(const PrHtmlWindow* window) {
-    return rendersNext(window);
+    return treeRendersNext(topOf(window));
 }
 
-void htmlWindowRunFrame(PrHtmlWindow* window, double now) {
+void htmlWindowRunFrame(PrHtmlWindow* window, PrClockTime now) {
+    PR_ASSERT(window->parent == nullptr);
+    bool outer = window->runningTask;
+    window->runningTask = true;
     runFrame(window, now);
+    window->runningTask = outer;
+}
+
+bool htmlWindowSettled(const PrHtmlWindow* window) {
+    return !anyInTree(topOf(window), [](const PrHtmlWindow* w) {
+        if (htmlWindowRenderBlocked(w))
+            return true;
+        PrCssPresentation* presentation = presentationOf(w);
+        return w->revealing || awaitsRenderingSteps(w) || (presentation != nullptr &&
+            (!cssPresentationIsCurrent(presentation) || changedSinceFrame(w, presentation)));
+    });
 }
 
 void htmlWindowQueueTask(PrHtmlWindow* window, void (*run)(void* data), void* data,
@@ -754,7 +906,7 @@ PrRawString htmlWindowOrigin(const PrHtmlWindow* window) {
 }
 
 bool htmlWindowHasOwnOpaqueOrigin(const PrHtmlWindow* window) {
-    return (window->sandbox & HtmlSandboxFlag_Origin) != 0 || window->errorDocument;
+    return (window->sandbox & HtmlSandboxFlag_Origin) != 0 || window->inlineContent;
 }
 
 HtmlSandboxFlags htmlSandboxParse(PrStringView value) {
@@ -846,7 +998,20 @@ bool htmlWindowIsSameOrigin(const PrHtmlWindow* a, const PrHtmlWindow* b) {
     return same;
 }
 
-void htmlWindowNotifyDescendants(PrHtmlWindow* window, double now) {
+bool htmlWindowIsSameOriginAsUrl(const PrHtmlWindow* window, const PrUrl* url) {
+    const PrHtmlWindow* source = originSource(window);
+    // The documents of file: URLs share the origin of every file: URL, as they share one with each other.
+    if (prUrlScheme(source->document->url) == "file" && prUrlScheme(url) == "file")
+        return !htmlWindowHasOwnOpaqueOrigin(source);
+    PrRawString origin = htmlWindowOrigin(window);
+    PrRawString other = prUrlOrigin(url);
+    bool same = htmlOriginIsSame(prRawStringView(&origin), prRawStringView(&other));
+    prRawStringReset(&origin);
+    prRawStringReset(&other);
+    return same;
+}
+
+void htmlWindowNotifyDescendants(PrHtmlWindow* window, PrClockTime now) {
     notifyDescendants(window, window, now);
 }
 
@@ -896,18 +1061,19 @@ void htmlWindowCancelIdleCallback(PrHtmlWindow* window, uint32_t handle) {
     release(request.callback);
 }
 
-double htmlWindowIdleTimeRemaining(const PrHtmlWindow* window, double deadline) {
-    double now = htmlWindowClock(window);
+double htmlWindowIdleTimeRemaining(const PrHtmlWindow* window, PrClockTime deadline) {
+    PrClockTime now = htmlWindowClockNow(window);
     double remaining = idleCap(window, deadline) - now;
     // The time to the next frame is also measured from the last frame, which is no later than now. A frame's time
     // rounds by its magnitude, which can put it past its intervals from now, and the time left never exceeds them.
-    if (wantsFrame(window)) {
-        double toFrame = (window->lastFrame - now) + framesToDue(window) * kHtmlFrameInterval;
+    const PrHtmlWindow* top = topOf(window);
+    if (wantsFrame(top)) {
+        double toFrame = (top->lastFrame - now) + framesToDue(top) * kHtmlFrameInterval;
         remaining = toFrame < remaining ? toFrame : remaining;
     }
     // The time left is coarsened as the window's times are, which also drops what the sum of a period's start, or of a
     // timer's, and its length leaves past the length as it rounds.
-    return remaining > 0 ? coarsen(remaining) : 0;
+    return remaining > 0 ? htmlCoarsen(remaining) : 0;
 }
 
 uint32_t htmlWindowRequestAnimationFrame(PrHtmlWindow* window, const PrHtmlFrameRequestCallback* callback) {
@@ -1000,9 +1166,9 @@ bool htmlWindowIsFullyActive(const PrHtmlWindow* window) {
 double htmlWindowNextTaskDelay(const PrHtmlWindow* window) {
     if (window->taskHead != window->tasks.count)
         return 0;
-    double now = htmlWindowClock(window);
+    PrClockTime now = htmlWindowClockNow(window);
     bool idle = window->idleRequests.count != 0 || window->idleRunnable.count != 0;
-    double idleAt = idle ? idleDue(window, now) : -1;
+    PrClockTime idleAt = idle ? idleDue(window, now) : prClockTimeNone();
     if (idle && idleAt <= now)
         return 0;
     uint32_t index = nextTimerIndex(window);
@@ -1010,11 +1176,11 @@ double htmlWindowNextTaskDelay(const PrHtmlWindow* window) {
     if (index == window->timers.count && !frame && !idle)
         return -1;
     // The soonest of the next idle period, timer and frame, of those that there are.
-    double due = idle ? idleAt : -1;
-    if (index != window->timers.count && (due < 0 || window->timers.data[index].deadline < due))
-        due = window->timers.data[index].deadline;
-    if (frame && (due < 0 || frameDue(window) < due))
-        due = frameDue(window);
+    PrClockTime due = idleAt;
+    if (index != window->timers.count)
+        due = prClockTimeEarliest(due, window->timers.data[index].deadline);
+    if (frame)
+        due = prClockTimeEarliest(due, frameDue(window));
     double delay = due - now;
     return delay > 0 ? delay : 0;
 }
@@ -1145,7 +1311,12 @@ void htmlWindowScrollToFragment(PrHtmlWindow* window) {
         return;
     }
     // The indicated part (html/#select-the-indicated-part) is an element that the fragment names, as written or
-    // decoded, or the top of the document for an empty fragment or "top".
+    // decoded, or the top of the document for an empty fragment or "top". A PDF viewer's document scrolls to the page
+    // that the fragment names (RFC 8118).
+    if (htmlPdfScrollToFragment(window, written)) {
+        setTarget(document, nullptr);
+        return;
+    }
     bool top = false;
     PrDomElement* indicated = htmlIndicatedElement(document, written, &top);
     setTarget(document, indicated);
@@ -1154,12 +1325,12 @@ void htmlWindowScrollToFragment(PrHtmlWindow* window) {
         prCssElementScrollIntoView(indicated, &options);
         htmlFocusFragment(indicated);
     } else if (top) {
-        cssViewScrollViewport(document, PrLayoutVec{}, PrCssScrollBehavior_Auto);
+        cssViewScrollViewport(document, PrLayoutScrollVec{}, PrCssScrollBehavior_Auto);
     }
 }
 
 PrStatus htmlWindowNavigate(PrHtmlWindow* window, PrHtmlWindow* source, PrUrl* url, PrHtmlHistoryHandling handling,
-        PrFetchReferrerPolicy referrerPolicy) {
+        PrFetchReferrerPolicy referrerPolicy, const HtmlPostResource* post) {
     // html/#navigate: a source that sandboxing does not allow to navigate the window navigates nowhere.
     if (!htmlWindowAllowedToNavigate(source, window)) {
         prUrlDestroy(url);
@@ -1168,7 +1339,7 @@ PrStatus htmlWindowNavigate(PrHtmlWindow* window, PrHtmlWindow* source, PrUrl* u
     PrDomDocument* document = window->document;
     PrRawString before = prUrlSerialize(document->url, PrUrlSerialization_ExcludeFragment);
     PrRawString after = prUrlSerialize(url, PrUrlSerialization_ExcludeFragment);
-    bool fragment = prRawStringView(&before) == prRawStringView(&after) && prUrlFragment(url).data != nullptr;
+    bool fragment = post == nullptr && prRawStringView(&before) == prRawStringView(&after) && prUrlFragment(url).data != nullptr;
     prRawStringReset(&before);
     prRawStringReset(&after);
     if (!fragment) {
@@ -1181,7 +1352,7 @@ PrStatus htmlWindowNavigate(PrHtmlWindow* window, PrHtmlWindow* source, PrUrl* u
             prRawStringReset(&href);
             return PrStatus_NotAllowed;
         }
-        bool navigated = htmlPageNavigate(window, source, prRawStringView(&href), commit, 0, referrerPolicy);
+        bool navigated = htmlPageNavigate(window, source, prRawStringView(&href), commit, 0, referrerPolicy, post);
         prRawStringReset(&href);
         return navigated ? PrStatus_Ok : PrStatus_NotSupported;
     }
@@ -1201,6 +1372,33 @@ PrStatus htmlWindowNavigate(PrHtmlWindow* window, PrHtmlWindow* source, PrUrl* u
     return PrStatus_Ok;
 }
 
+PrStringView htmlElementTarget(const PrDomElement* element, PrStringView target) {
+    const PrDomDocument* document = element->document;
+    if (target.data == nullptr)
+        target = domAttributeValue(element, "target");
+    if (target.data == nullptr && document->baseElements != 0) {
+        const PrDomNode* node = domNodeNext(document, document);
+        while (target.data == nullptr && node != nullptr) {
+            const PrDomElement* base = domElementFromNode(node);
+            if (base != nullptr && domIsHtml(base, PrDomTag_Base))
+                target = domAttributeValue(base, "target");
+            node = domNodeNext(document, node);
+        }
+    }
+    bool hasBreak = false;
+    bool hasLess = false;
+    for (size_t i = 0; i < target.size; ++i) {
+        hasBreak = hasBreak || target.data[i] == '\t' || target.data[i] == '\n' || target.data[i] == '\r';
+        hasLess = hasLess || target.data[i] == '<';
+    }
+    return hasBreak && hasLess ? PrStringView{"_blank"} : target;
+}
+
+bool htmlElementNoopener(const PrDomElement* element, PrStringView target) {
+    return htmlRelHolds(element, "noopener") || htmlRelHolds(element, "noreferrer") ||
+        (!htmlRelHolds(element, "opener") && prAsciiEqualsFold(target, "_blank"));
+}
+
 void htmlWindowFollowHyperlink(PrHtmlWindow* window, PrDomElement* element) {
     PrDomDocument* document = window->document;
     PrStringView href = domElementLinkHref(element);
@@ -1215,11 +1413,8 @@ void htmlWindowFollowHyperlink(PrHtmlWindow* window, PrDomElement* element) {
         referrerPolicy = PrFetchReferrerPolicy_NoReferrer;
     else
         domReferrerPolicyFromToken(domAttributeValue(element, "referrerpolicy"), &referrerPolicy);
-    // html/#get-an-element's-noopener: a link opens without an opener if its rel says so, or if it opens a new context
-    // and its rel does not ask for one.
-    PrStringView target = hyperlinkTarget(document, element);
-    bool noopener = htmlRelHolds(element, "noopener") || htmlRelHolds(element, "noreferrer") ||
-        (!htmlRelHolds(element, "opener") && prAsciiEqualsFold(target, "_blank"));
+    PrStringView target = htmlElementTarget(element);
+    bool noopener = htmlElementNoopener(element, target);
     PrRawString serialized = prUrlSerialize(url, PrUrlSerialization_Whole);
     HtmlOpenFlags flags = noopener ? HtmlOpenFlag_NoOpener : 0;
     HtmlChosenNavigable chosen = htmlPageChooseNavigable(window, target, flags, prRawStringView(&serialized));

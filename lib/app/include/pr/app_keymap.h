@@ -34,6 +34,10 @@ enum { kPrAppPrimaryModifier = PrAppModifierFlag_Super };
 enum { kPrAppPrimaryModifier = PrAppModifierFlag_Control };
 #endif
 
+// Returns whether a primary press with exactly the modifiers `held` asks for a context menu, as a secondary press does,
+// on the platform that the build targets: with Control on Apple's platforms, and never elsewhere.
+bool prAppContextClick(PrAppModifierFlags held);
+
 // Reads a chord from `text`: words separated by spaces, the modifiers and then the key, such as "Cmd Shift P". Cmd is
 // the platform's primary modifier (kPrAppPrimaryModifier). The other modifiers are Ctrl, Alt (or Opt), Shift and Super.
 // A key is a single printable ASCII character, a letter in either case, or the name of a named key, as prAppKeyName
@@ -76,6 +80,10 @@ void prAppKeymapDestroy(PrAppKeymap* PR_NULLABLE keymap);
 // from data report.
 bool prAppKeymapBind(PrAppKeymap* keymap, PrStringView chord, PrStringView commandId, PrStringView context,
     PrAppKeyBindingKind kind);
+
+// Returns a number that changes whenever a binding is made, so that what shows a command's chord, as a kept build does,
+// knows when to show it again.
+uint64_t prAppKeymapGeneration(const PrAppKeymap* keymap);
 
 // Return the number of bindings, and the binding at `index`, in the order that they were made.
 uint32_t prAppKeymapCount(const PrAppKeymap* keymap);

@@ -13,9 +13,11 @@
 #include "pr/span.h"
 #include "pr/string.h"
 #include "pr/string_ops.h"
-#include "pr/text_harfbuzz.h"
+#include "pr/text_builtin.h"
 
+#include "tools/harness/harness_clock.h"
 #include "tools/harness/harness_textures.h"
+#include "tools/harness/test_files.h"
 
 #include "tools/harness/test.h"
 
@@ -31,7 +33,7 @@ constexpr uint32_t kExtent = 200;
 // A document laid out and rendered by the cpu backend on a black canvas. Its element `t` is painted pure red.
 struct Probed {
     PrFontSet* fonts = prFontSetCreate(nullptr);
-    PrTextShaper* shaper = prTextHarfBuzzCreate();
+    PrTextShaper* shaper = prTextBuiltinCreate();
     PrTextFont* defaultFont = nullptr;
     PrDomAgent* agent = nullptr;
     PrDomDocument* document = nullptr;
@@ -51,8 +53,7 @@ struct Probed {
         String html = format("<style>html {{ background: black }} body {{ margin: 0 }} #t {{ background: red }}</style>{}",
             body);
         document = prHtmlDomParserParseFromString(nullptr, html, PrHtmlDomParserSupportedType_TextHtml);
-        PrDomAgentOptions agentOptions = prDomAgentOptionsDefault();
-        agent = prDomAgentCreate(&agentOptions);
+        agent = prDomAgentCreate(manualClock(), nullptr);
         uint32_t sheetCount = 0;
         const PrCssUserAgentSheet* sheets = prHtmlUserAgentSheets(&sheetCount);
         PrCssPresentationDesc desc{
@@ -298,9 +299,9 @@ TEST_CASE("an inline box is hit where its clip path shows it, over the box of al
 
 TEST_CASE("a box broken across columns clips its content to corners that are square where it breaks") {
     // The first column's part breaks at its bottom (css-break-4/#break-decoration).
-    Probed probed("<div style='columns: 2; column-gap: 10px; width: 190px; height: 120px; margin: 10px'>"
-        "<div style='height: 200px; border-radius: 30px; overflow: clip'><div id=t style='height: 400px'></div></div>"
-        "</div>");
+    Probed probed("<div style='columns: 2; column-fill: auto; column-gap: 10px; width: 190px; height: 120px; "
+        "margin: 10px'><div style='height: 200px; border-radius: 30px; overflow: clip'><div id=t style='height: 400px'>"
+        "</div></div></div>");
     CHECK(redAt(probed.pixels, 11, 128));
     CHECK(redAt(probed.pixels, 98, 128));
     CHECK(!redAt(probed.pixels, 11, 11));

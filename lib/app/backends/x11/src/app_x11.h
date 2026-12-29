@@ -116,7 +116,7 @@ struct X11Transfer {
     uint32_t fallback;
     bool incremental;
     RawArray<uint8_t> bytes;
-    double started;
+    PrClockTime started;
 };
 
 // The application's state, after the shared state (app_shared_linux.h).
@@ -219,9 +219,9 @@ struct X11Window : AppLinuxWindow {
     // which times frames where no refresh paces them.
     uint32_t presentEvent;
     bool presentPending;
-    double presentSince;
+    PrClockTime presentSince;
     uint64_t msc;
-    double fallbackAt;
+    PrClockTime fallbackAt;
 
     // The pointer's mode, and the pointer grab that confines or locks it.
     PrAppPointerMode pointerMode;

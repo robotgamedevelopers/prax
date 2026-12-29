@@ -95,8 +95,9 @@ const PrCompressCodecSet* compress() {
 // Returns an empty array if the image does not decode.
 Array<uint8_t> decode(const PrImageCodecSet* set, const Array<uint8_t>& bytes, PrImageInfo* info = nullptr) {
     PrImageDecoder* decoder = prImageDecoderCreate(set);
-    PrImageSource source{};
-    source.memory = PrByteView{bytes.data(), bytes.count()};
+    const PrBlob* blob = prBlobCopy(bytes);
+    const PrBlobSource* source = prBlobSourceCreateBlob(blob);
+    prBlobRelease(blob);
     Array<uint8_t> out;
     if (prImageDecoderOpen(decoder, source, nullptr) == PrStatus_Ok) {
         const PrImageInfo& opened = *prImageDecoderInfo(decoder);
@@ -109,6 +110,7 @@ Array<uint8_t> decode(const PrImageCodecSet* set, const Array<uint8_t>& bytes, P
             out.clear();
     }
     prImageDecoderDestroy(decoder);
+    prBlobSourceRelease(source);
     return out;
 }
 
@@ -195,6 +197,29 @@ TEST_CASE("ImageIO decodes a format that Prax does not have") {
     CHECK(info.extent.y == kHeight);
     // HEIC is lossy, so the pattern comes back only close.
     CHECK(largestDifference(decoded, pattern(false)) <= 24);
+}
+
+TEST_CASE("AVIF's default backend is Prax's own, and ImageIO's decodes the AVIF that ImageIO encodes as it does") {
+    const PrBackendInterface* avif = prImageCodecSelectInterface("image/avif");
+    REQUIRE(avif != nullptr);
+    CHECK(prBackendIsBuilt(avif, PrImageCodecBackend_ImageIO));
+    CHECK(prBackendIsBuilt(avif, PrImageCodecBackend_Builtin));
+    PrImageCodecSet* set = prImageCodecSetCreateDefault(compress());
+    REQUIRE(set != nullptr);
+    CHECK(prImageCodecSetSupportsType(set, "image/avif"));
+    // ImageIO encodes AVIF on the systems whose encoders have it.
+    const Array<uint8_t> encoded = imageioEncode("public.avif", pattern(false), false);
+    if (!encoded.isEmpty()) {
+        PrImageInfo info{};
+        const Array<uint8_t> decoded = decode(set, encoded, &info);
+        REQUIRE(decoded.count() == kWidth * kHeight * 4);
+        CHECK(info.extent == PrUVec2{kWidth, kHeight});
+        // AVIF is lossy, so the pattern comes back only close.
+        CHECK(largestDifference(decoded, pattern(false)) <= 24);
+        // The two decoders' chroma upsampling may differ by a few steps.
+        CHECK(compareDecoders("image/avif", encoded) <= 8);
+    }
+    prImageCodecSetDestroy(set);
 }
 
 TEST_CASE("an ImageIO codec recognizes only its own format, and refuses types that ImageIO does not decode") {

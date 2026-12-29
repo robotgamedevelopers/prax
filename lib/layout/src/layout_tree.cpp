@@ -104,6 +104,26 @@ void dropFirstLine(LayoutTree* tree, LayoutNodeIndex node) {
     tree->nodes.data[node].listed = false;
 }
 
+// Returns the hash by which LayoutTree::scrollWindowIndex finds `node`.
+uint32_t scrollWindowHash(LayoutNodeIndex node) {
+    return KeyIndex::hashOf(node);
+}
+
+// Removes the entry of the scroll container `node`, whose content is a window of a longer content.
+void dropScrollWindow(LayoutTree* tree, LayoutNodeIndex node) {
+    uint32_t hash = scrollWindowHash(node);
+    uint32_t at = tree->scrollWindowIndex.find(hash, [&](uint32_t i) { return tree->scrollWindows.data[i].node == node; });
+    PR_ASSERT(at != kHashMissing);
+    tree->scrollWindowIndex.erase(hash, at);
+    uint32_t last = tree->scrollWindows.count - 1;
+    if (at != last) {
+        tree->scrollWindowIndex.relocate(scrollWindowHash(tree->scrollWindows.data[last].node), last, at);
+        tree->scrollWindows.data[at] = tree->scrollWindows.data[last];
+    }
+    tree->scrollWindows.pop();
+    tree->nodes.data[node].windowed = false;
+}
+
 // Removes the highlights of the text `node`, which has some. Orders the ranges by their starts, and records how far the
 // ranges up to each place reach.
 void indexHighlights(LayoutHighlights& h) {
@@ -182,6 +202,31 @@ void unlink(LayoutTree* tree, LayoutNodeIndex node) {
     n.next = kPrLayoutNodeNone;
 }
 
+// Returns the index of the box of `node` in the tree's top layer, or kArrayMissing if the top layer does not hold it.
+uint32_t topLayerIndex(const LayoutTree* tree, LayoutNodeIndex node) {
+    for (uint32_t i = 0; i < tree->topLayer.count; ++i) {
+        if (tree->topLayer.data[i].node == node)
+            return i;
+    }
+    return kArrayMissing;
+}
+
+// Takes `node` out of the top layer of the last layout, if it is there, releasing its fragment. The next layout lays
+// out the top layer again, and the next scene shows it without the box.
+void leaveTopLayer(LayoutTree* tree, LayoutNodeIndex node) {
+    if (!nodeAt(tree, node).topLayer)
+        return;
+    nodeAt(tree, node).topLayer = false;
+    uint32_t at = topLayerIndex(tree, node);
+    PR_ASSERT(at != kArrayMissing);
+    layoutCacheRetire(tree->cache, tree->topLayer.data[at].fragment);
+    layoutFragmentRelease(tree->topLayer.data[at].fragment);
+    tree->topLayer.erase(at);
+    tree->pendingLayout |= LayoutInputFlag_Layout;
+    tree->pendingPaint |= LayoutInputFlag_Layout;
+    layoutStackingStaleAll(tree);
+}
+
 // Frees the node and its descendants, which have been removed from any parent.
 void freeSubtree(LayoutTree* tree, LayoutNodeIndex node) {
     LayoutTreeNode& n = nodeAt(tree, node);
@@ -204,10 +249,13 @@ void freeSubtree(LayoutTree* tree, LayoutNodeIndex node) {
     }
     layoutPaintForget(tree, node);
     layoutStackingForget(tree, node);
+    if (n.windowed)
+        dropScrollWindow(tree, node);
     if (node < tree->shapings.count) {
         layoutShapingDestroy(tree->shapings.data[node]);
         tree->shapings.data[node] = nullptr;
     }
+    leaveTopLayer(tree, node);
     n.live = false;
     ++n.generation;
     n.next = tree->freeNodes;
@@ -271,6 +319,7 @@ void markMargins(LayoutTree* tree, LayoutNodeIndex parent) {
 template <bool kMargins>
 void markDirtyIn(LayoutTree* tree, LayoutNodeIndex node, Reach reach) {
     tree->pendingLayout |= LayoutInputFlag_Layout;
+    ++tree->edits;
     LayoutTreeNode& n = nodeAt(tree, node);
     n.dirty |= LayoutDirtyFlag_Self;
     layoutCacheInvalidateIntrinsic(tree->cache, node);
@@ -292,7 +341,7 @@ void markDirtyIn(LayoutTree* tree, LayoutNodeIndex node, Reach reach) {
                 break;
             }
             LayoutTreeNode& ancestor = nodeAt(tree, at);
-            if ((ancestor.dirty & LayoutDirtyFlag_Ancestors) != 0)
+            if ((ancestor.dirty & LayoutDirtyFlag_Ancestors) != 0 && tree->styling == 0)
                 break;
             if ((ancestor.dirty & LayoutDirtyFlag_Descendant) == 0)
                 layoutCacheInvalidateIntrinsic(tree->cache, at);
@@ -330,8 +379,9 @@ void markDirtyIn(LayoutTree* tree, LayoutNodeIndex node, Reach reach) {
         }
         // An ancestor already marked as holding a change had its intrinsic sizes dropped then, as had every ancestor
         // above it, and nothing measures them again before the next layout. Each ancestor above it holds the change as
-        // far as this walk would mark it, or further.
-        if ((ancestor.dirty & LayoutDirtyFlag_Descendant) != 0)
+        // far as this walk would mark it, or further. A styler's change is made during a layout, which may have
+        // measured a marked box and its ancestors since they were marked, so its walk goes on to the end.
+        if ((ancestor.dirty & LayoutDirtyFlag_Descendant) != 0 && tree->styling == 0)
             break;
         ancestor.dirty |= LayoutDirtyFlag_Descendant;
         layoutCacheInvalidateIntrinsic(tree->cache, at);
@@ -342,7 +392,9 @@ void markDirtyIn(LayoutTree* tree, LayoutNodeIndex node, Reach reach) {
 
 // Records that the inputs of the node's layout changed, as markDirtyIn does. A tree without page-margin boxes walks
 // without looking for them.
-void markDirty(LayoutTree* tree, LayoutNodeIndex node, Reach reach = Reach_Holders) {
+void markDirty(LayoutTree* tree, LayoutNodeIndex node, Reach reach = Reach_Holders);
+
+void markDirty(LayoutTree* tree, LayoutNodeIndex node, Reach reach) {
     if (tree->styles->pageMarginGroups != 0)
         markDirtyIn<true>(tree, node, reach);
     else
@@ -507,41 +559,83 @@ void markViewportReaders(LayoutTree* tree) {
 
 void markPainted(LayoutTree* tree, LayoutNodeIndex node, bool beyondLayer);
 
-// Takes the roots that a layout is given: the viewport's, and the others in order. A root that the last layout did not
-// lay out is marked to be laid out, and joins the stacking contexts as a context of its own. A root that the layout no
-// longer lays out gives up its fragment and its drawing. Returns true if the roots or their extents differ from the
-// last layout's.
-bool takeRoots(LayoutTree* tree, const PrLayoutRoot* roots, uint32_t count) {
+// Takes the viewport that a layout is given: its root and its top layer. A box that the last layout did not lay out
+// there is marked to be laid out, and joins the stacking contexts as a context of its own. A box of the last top layer
+// that the layout no longer lays out there gives up its fragment. Returns true if they differ from the last layout's.
+bool takeViewport(LayoutTree* tree, const PrLayoutViewport& viewport) {
     auto isRoot = [&](LayoutNodeIndex index) {
         return layoutKindIsBox(nodeAt(tree, index).kind) && nodeAt(tree, index).parent == kPrLayoutNodeNone;
     };
     bool changed = false;
-    LayoutNodeIndex viewport = layoutNodeIndex(tree, roots[0].node);
-    PR_ASSERT(viewport == kPrLayoutNodeNone || isRoot(viewport));
-    if (viewport != tree->root) {
-        if (viewport != kPrLayoutNodeNone) {
-            markDirty(tree, viewport);
-            layoutStackingInserted(tree, viewport);
+    LayoutNodeIndex root = layoutNodeIndex(tree, viewport.root);
+    PR_ASSERT(root == kPrLayoutNodeNone || isRoot(root));
+    PR_ASSERT(root != kPrLayoutNodeNone || viewport.topLayerCount == 0);
+    if (root != tree->root) {
+        if (root != kPrLayoutNodeNone) {
+            markDirty(tree, root);
+            layoutStackingInserted(tree, root);
         }
-        tree->root = viewport;
-        tree->rootName = roots[0].node;
+        tree->root = root;
+        tree->rootName = viewport.root;
         changed = true;
     }
-    // The other roots of the last layout, in the same order and at the same extents, are taken as they are.
-    bool same = count - 1 == tree->roots.count;
-    for (uint32_t i = 1; same && i < count; ++i) {
-        const LayoutLaidRoot& old = tree->roots.data[i - 1];
+    bool same = viewport.topLayerCount == tree->topLayer.count;
+    for (uint32_t i = 0; same && i < viewport.topLayerCount; ++i)
+        same = tree->topLayer.data[i].node == layoutNodeIndex(tree, viewport.topLayer[i]);
+    if (!same) {
+        RawArray<LayoutTopLayerBox> taken;
+        for (uint32_t i = 0; i < viewport.topLayerCount; ++i) {
+            LayoutNodeIndex node = layoutNodeIndex(tree, viewport.topLayer[i]);
+            PR_ASSERT(node != kPrLayoutNodeNone && node != root && isRoot(node) && !layoutTreeIsLaidOutRoot(tree, node));
+            LayoutTopLayerBox box{.node = node, .fragment = nullptr};
+            uint32_t at = topLayerIndex(tree, node);
+            if (at != kArrayMissing) {
+                box.fragment = tree->topLayer.data[at].fragment;
+                tree->topLayer.data[at] = LayoutTopLayerBox{.node = kPrLayoutNodeNone, .fragment = nullptr};
+            } else {
+                // A box entering the top layer is laid out as the root's sibling, which no cached result of it was.
+                markDirty(tree, node);
+                layoutStackingInserted(tree, node);
+                nodeAt(tree, node).topLayer = true;
+            }
+            taken.push(box);
+        }
+        for (const LayoutTopLayerBox& old : tree->topLayer) {
+            if (old.node == kPrLayoutNodeNone)
+                continue;
+            nodeAt(tree, old.node).topLayer = false;
+            markDirty(tree, old.node);
+            layoutCacheRetire(tree->cache, old.fragment);
+            layoutFragmentRelease(old.fragment);
+        }
+        // The array takes the storage of the boxes taken. The scene shows the boxes that it holds, in its order.
+        tree->topLayer.reset();
+        tree->topLayer = taken;
+        tree->pendingPaint |= LayoutInputFlag_Layout;
+        changed = true;
+    }
+    if (changed)
+        layoutStackingStaleAll(tree);
+    return changed;
+}
+
+// Takes the embedded roots that a layout is given, in order. A root that the last layout did not lay out is marked to
+// be laid out, and joins the stacking contexts as a context of its own. A root that the layout no longer lays out gives
+// up its fragment and its drawing. Returns true if the roots or their extents differ from the last layout's.
+bool takeRoots(LayoutTree* tree, const PrLayoutRoot* PR_NULLABLE roots, uint32_t count) {
+    bool same = count == tree->roots.count;
+    for (uint32_t i = 0; same && i < count; ++i) {
+        const LayoutLaidRoot& old = tree->roots.data[i];
         same = old.node == layoutNodeIndex(tree, roots[i].node) && old.extent == roots[i].extent;
     }
-    if (same) {
-        if (changed)
-            layoutStackingStaleAll(tree);
-        return changed;
-    }
+    if (same)
+        return false;
+    bool changed = false;
     RawArray<LayoutLaidRoot> taken;
-    for (uint32_t i = 1; i < count; ++i) {
+    for (uint32_t i = 0; i < count; ++i) {
         LayoutNodeIndex node = layoutNodeIndex(tree, roots[i].node);
-        PR_ASSERT(node != kPrLayoutNodeNone && node != viewport && isRoot(node));
+        PR_ASSERT(node != kPrLayoutNodeNone && node != tree->root && layoutKindIsBox(nodeAt(tree, node).kind) &&
+            nodeAt(tree, node).parent == kPrLayoutNodeNone && !nodeAt(tree, node).topLayer);
         LayoutLaidRoot root{.node = node, .extent = roots[i].extent};
         bool found = false;
         for (uint32_t k = 0; k < tree->roots.count && !found; ++k) {
@@ -549,7 +643,7 @@ bool takeRoots(LayoutTree* tree, const PrLayoutRoot* roots, uint32_t count) {
             if (old.node != node)
                 continue;
             found = true;
-            changed = changed || k != i - 1 || old.extent != root.extent;
+            changed = changed || k != i || old.extent != root.extent;
             root.fragment = old.fragment;
             root.drawing = old.drawing;
             root.scene = old.scene;
@@ -956,12 +1050,14 @@ PrLayoutNode createStyled(LayoutTree* t, PrLayoutNode parent, PrLayoutStyleIndex
 }
 
 // Calls `visit` with each painter with a revision that the tree holds: the content of its replaced nodes, and the
-// images of the background, mask and mask border layers that its styles intern.
+// images of the background, mask and mask border layers that its styles intern, and of the images that they cross-fade.
 template <typename Visit>
 void eachRevisedPainter(const LayoutTree* tree, Visit visit) {
     auto image = [&](const PrLayoutBackgroundLayer& layer) {
-        if (layer.kind == PrLayoutImageKind_Painter && layer.painter.revision != nullptr)
-            visit(layer.painter);
+        layoutImageEachPainter(layer, [&](const PrLayoutPainter& painter) {
+            if (painter.revision != nullptr)
+                visit(painter);
+        });
     };
     for (uint32_t i = 0; i < tree->replaced.count; ++i) {
         const LayoutReplaced& r = tree->replaced.data[i];
@@ -987,15 +1083,21 @@ void eachRevisedPainter(const LayoutTree* tree, Visit visit) {
 
 // Returns true if one of `count` layers paints with a painter whose context is in `changed`.
 bool paintsChanged(const PrLayoutBackgroundLayer* PR_NULLABLE layers, uint32_t count, const RawArray<void*>& changed) {
-    for (uint32_t i = 0; i < count; ++i) {
-        if (layers[i].kind != PrLayoutImageKind_Painter)
-            continue;
-        for (void* context : changed) {
-            if (layers[i].painter.context == context)
-                return true;
-        }
+    bool paints = false;
+    for (uint32_t i = 0; i < count && !paints; ++i) {
+        layoutImageEachPainter(layers[i], [&](const PrLayoutPainter& painter) {
+            for (void* context : changed)
+                paints = paints || painter.context == context;
+        });
     }
-    return false;
+    return paints;
+}
+
+// Returns true if `layer` paints with a painter that is told the size it draws at (PrLayoutPainter::place).
+bool placesPainter(const PrLayoutBackgroundLayer& layer) {
+    bool placed = false;
+    layoutImageEachPainter(layer, [&](const PrLayoutPainter& painter) { placed = placed || painter.place != nullptr; });
+    return placed;
 }
 
 // Tells the painter of each replaced node the extent that its content is placed at, as the content box fits it
@@ -1034,20 +1136,19 @@ void placePainters(LayoutTree* t) {
         const PrLayoutDecorationStyle& decoration = layoutDecorationStyle(styles, style);
         const LayoutBackground& layers = layoutBackgroundAt(&styles->backgrounds, decoration.backgroundLayers);
         bool placed = false;
-        for (uint32_t i = 0; i < layers.count && !placed; ++i) {
-            placed = layers.layers[i].kind == PrLayoutImageKind_Painter && layers.layers[i].painter.place != nullptr;
-        }
+        for (uint32_t i = 0; i < layers.count && !placed; ++i)
+            placed = placesPainter(layers.layers[i]);
         if (!placed)
             continue;
         const LayoutFragment* fragment = layoutCachePlaced(t->cache, index);
         if (fragment == nullptr)
             continue;
         PrVec2 extent = prLayoutVecToPx(fragment->extent);
-        LayoutBackgroundBoxes boxes =
-            layoutBackgroundBoxes(styles, fragment, layoutBoxStyle(styles, style), PrRect{0, 0, extent.x, extent.y});
+        LayoutBackgroundBoxes boxes = layoutBackgroundBoxes(styles, fragment, layoutFragmentSliced(styles, style, fragment),
+            layoutBoxStyle(styles, style), PrRect{0, 0, extent.x, extent.y});
         for (uint32_t i = 0; i < layers.count; ++i) {
             const PrLayoutBackgroundLayer& layer = layers.layers[i];
-            if (layer.kind != PrLayoutImageKind_Painter || layer.painter.place == nullptr)
+            if (!placesPainter(layer))
                 continue;
             PrRect area = boxes.boxes[layer.origin];
             PrVec2 room{area.right - area.left, area.bottom - area.top};
@@ -1056,13 +1157,118 @@ void placePainters(LayoutTree* t) {
             if (!(room.x > 0) || !(room.y > 0))
                 continue;
             PrVec2 size = layoutBackgroundTileSize(&styles->compounds, layer, room);
-            if (size.x > 0 && size.y > 0)
-                layer.painter.place(layer.painter.context, size);
+            if (!(size.x > 0) || !(size.y > 0))
+                continue;
+            // A cross-fade draws each of its images stretched to its own size.
+            layoutImageEachPainter(layer, [&](const PrLayoutPainter& painter) {
+                if (painter.place != nullptr)
+                    painter.place(painter.context, size);
+            });
         }
     }
 }
 
+#if PR_ASSERTIONS
+// Moves the elements of `array` to new storage, and frees the old.
+template <typename T>
+void relocate(RawArray<T>& array) {
+    if (array.data == nullptr)
+        return;
+    T* moved = allocArray<T>(size_t(array.capacity));
+    prMemCopy(moved, array.data, size_t(array.count) * sizeof(T));
+    prMemoryFree(array.data);
+    array.data = moved;
+}
+
+template <typename Table>
+void relocateTable(Table& table) {
+    relocate(table.entries);
+    relocate(table.free);
+    relocate(table.candidates);
+}
+
+template <typename T>
+void relocateTable(LayoutTable<T>& table) {
+    relocate(table.blocks);
+    relocate(table.references);
+    relocate(table.hashes);
+    relocate(table.indexed);
+    relocate(table.free);
+    relocate(table.candidates);
+}
+
+// Moves the storage of every table that a styler's changes can grow (layoutStyleContents).
+void relocateTables(LayoutTree* tree) {
+    relocate(tree->nodes);
+    relocate(tree->replaced);
+    relocate(tree->freeReplaced);
+    relocate(tree->texts);
+    relocate(tree->freeTexts);
+    relocate(tree->firstLines);
+    relocate(tree->highlights);
+    relocate(tree->shapings);
+    relocate(tree->viewportReaders);
+    relocate(tree->viewportPainters);
+    LayoutCache& cache = tree->cache;
+    relocate(cache.entries);
+    relocate(cache.contexts);
+    relocate(cache.intrinsics);
+    relocate(cache.absolutes);
+    relocate(cache.placements);
+    relocate(cache.pieces);
+    relocate(cache.measureAt);
+    relocate(cache.measures);
+    relocate(cache.lines);
+    relocate(cache.retired);
+    relocate(cache.positioned);
+    LayoutStyles* styles = tree->styles;
+    relocateTable(styles->font);
+    relocateTable(styles->color);
+    relocateTable(styles->box);
+    relocate(styles->usedBox);
+    relocateTable(styles->decoration);
+    relocateTable(styles->effects);
+    relocateTable(styles->flex);
+    relocateTable(styles->table);
+    relocateTable(styles->compositing);
+    relocateTable(styles->grid);
+    relocateTable(styles->math);
+    relocateTable(styles->scroll);
+    relocateTable(styles->style);
+    relocate(styles->traits);
+    relocateTable(styles->compounds);
+    relocateTable(styles->backgrounds);
+    for (LayoutEffectTable& table : styles->effectLists.tables)
+        relocateTable(table);
+    relocateTable(styles->grids.tracks);
+    relocateTable(styles->grids.areas);
+    relocate(styles->grids.forms);
+    relocate(styles->faces);
+    relocate(styles->mathFeatures);
+}
+#endif
+
 } // namespace
+
+void layoutStyleContents(LayoutTree* tree, LayoutNodeIndex node, const PrLayoutQueryState& state) {
+    PR_ASSERT(tree->styler.styleContents != nullptr);
+    ++tree->styling;
+    tree->styler.styleContents(tree->styler.context, layoutNodeName(tree, node), &state);
+    --tree->styling;
+#if PR_ASSERTIONS
+    relocateTables(tree);
+#endif
+}
+
+#if PR_ASSERTIONS
+void layoutTreeRelocateTables(LayoutTree* tree) {
+    relocateTables(tree);
+}
+
+void layoutTreeSetRelocatesEachBox(PrLayoutTree* tree, bool relocates) {
+    tree->relocatesEachBox = relocates;
+}
+#endif
 
 LayoutNodeIndex layoutTreeCreateNode(LayoutTree* tree, PrLayoutNodeKind kind) {
     LayoutNodeIndex node = tree->freeNodes;
@@ -1070,8 +1276,8 @@ LayoutNodeIndex layoutTreeCreateNode(LayoutTree* tree, PrLayoutNodeKind kind) {
         tree->freeNodes = tree->nodes.data[node].next;
     } else {
         node = tree->nodes.count;
-        // A sticky box's container is named by its node with a bit that no node index reaches.
-        if (node >= kLayoutContainerSticky)
+        // A container is named by its box's node with bits that no node index reaches (kLayoutContainerSticky).
+        if (node >= kLayoutContainerFloats)
             PR_FATAL("layout tree has too many nodes");
         // A new slot starts at generation zero. A freed slot keeps its generation, which its free advanced.
         tree->nodes.emplace().generation = 0;
@@ -1158,6 +1364,9 @@ void layoutTreeChangeStyle(LayoutTree* tree, LayoutNodeIndex index, PrLayoutStyl
     constexpr uint32_t kDecoration = 1u << PrLayoutGroup_Decoration;
     const PrLayoutBoxStyle& boxBefore = layoutBoxStyle(tree->styles, was);
     const PrLayoutBoxStyle& boxAfter = layoutBoxStyle(tree->styles, style);
+    // The container of a float in a line-clamp container reads the boxes between them (kLayoutContainerFloats).
+    if ((changed & (kBox | kEffect | kFont)) != 0 && layoutStyleChangesFloatsContainer(tree, index, was, style))
+        ++tree->cache.placed;
 
     // Layout reads the font, box, flex, grid, table and math groups, and the border styles and colors of a table and
     // its parts. A math box's parent reads its math group, and lays out again as the box does.
@@ -1293,7 +1502,9 @@ void layoutTreeChangeStyle(LayoutTree* tree, LayoutNodeIndex index, PrLayoutStyl
         layoutStackingInserted(tree, index);
     for (LayoutNodeIndex child = n.first; items && child != kPrLayoutNodeNone; child = nodeAt(tree, child).next)
         markDirty(tree, child);
-    // A child whose justify-self is auto takes the box's justify-items.
+    // A child with justify-self auto uses the box's justify-items. Read the records' justify-items only if their flex
+    // groups differ. A legacy value reaches further descendants through their own styles, whose plain legacy computes
+    // to it.
     if ((changed & kFlex) != 0 &&
             layoutFlexStyle(tree->styles, was).justifyItems != layoutFlexStyle(tree->styles, style).justifyItems) {
         for (LayoutNodeIndex child = n.first; child != kPrLayoutNodeNone; child = nodeAt(tree, child).next) {
@@ -1315,6 +1526,9 @@ void layoutTreeInsert(LayoutTree* tree, LayoutNodeIndex parentIndex, LayoutNodeI
     PR_ASSERT(layoutKindIsElement(p.kind) && n.parent == kPrLayoutNodeNone && tree->root != index &&
         !layoutTreeIsLaidOutRoot(tree, index));
     PR_ASSERT(beforeIndex == kPrLayoutNodeNone || nodeAt(tree, beforeIndex).parent == parentIndex);
+    // A box of the top layer, as one that leaves a document's top layer is, leaves it, and the next layout lays it out
+    // where it is inserted.
+    leaveTopLayer(tree, index);
     markChildren(tree, parentIndex, index);
     n.parent = parentIndex;
     n.next = beforeIndex;
@@ -1387,11 +1601,11 @@ void layoutTreeRepaintContent(LayoutTree* tree, LayoutNodeIndex replaced, uint32
 }
 
 void layoutTreeNotePainter(LayoutTree* tree, const PrLayoutBackgroundLayer& layer) {
-    if (layer.kind != PrLayoutImageKind_Painter)
-        return;
-    layoutTreeNoteRevision(tree, layer.painter);
-    tree->placesBackgrounds = tree->placesBackgrounds || layer.painter.place != nullptr;
-    tree->placePending = tree->placePending || layer.painter.place != nullptr;
+    layoutImageEachPainter(layer, [&](const PrLayoutPainter& painter) {
+        layoutTreeNoteRevision(tree, painter);
+        tree->placesBackgrounds = tree->placesBackgrounds || painter.place != nullptr;
+        tree->placePending = tree->placePending || painter.place != nullptr;
+    });
 }
 
 void layoutTreeNoteRevision(LayoutTree* tree, const PrLayoutPainter& painter) {
@@ -1440,6 +1654,45 @@ void layoutTreeForgetLayout(LayoutTree* tree) {
 void layoutTreeForgetPages(LayoutTree* tree) {
     layoutFragmentRelease(tree->pageStack);
     tree->pageStack = nullptr;
+}
+
+bool layoutRootScrolls(const LayoutTree* tree, LayoutNodeIndex root) {
+    if (root == tree->root)
+        return true;
+    const LayoutTreeNode& n = layoutTreeNode(tree, root);
+    return n.topLayer && layoutBoxStyle(tree->styles, n.style).position != PrLayoutPosition_Fixed;
+}
+
+const LayoutScrollWindow* PR_NULLABLE layoutScrollWindow(const LayoutTree* tree, LayoutNodeIndex node) {
+    if (node == kPrLayoutNodeNone || !layoutTreeNode(tree, node).windowed)
+        return nullptr;
+    uint32_t at = tree->scrollWindowIndex.find(scrollWindowHash(node),
+        [&](uint32_t i) { return tree->scrollWindows.data[i].node == node; });
+    PR_ASSERT(at != kHashMissing);
+    return &tree->scrollWindows.data[at];
+}
+
+PrLayoutScrollVec layoutNodeScrollOffset(const LayoutTree* tree, LayoutNodeIndex node) {
+    const LayoutScrollWindow* window = layoutScrollWindow(tree, node);
+    return window != nullptr ? window->offset : prLayoutScrollVecFromVec(layoutNodeScroll(tree, node));
+}
+
+PrLayoutScrollRange layoutNodeScrollRange(const LayoutTree* tree, LayoutNodeIndex node, const PrLayoutBoxStyle& box,
+        PrLayoutVec portExtent, PrLayoutRect shown) {
+    PrLayoutScrollRange range = prLayoutScrollRangeFromRect(shown);
+    const LayoutScrollWindow* window = layoutScrollWindow(tree, node);
+    if (window == nullptr)
+        return range;
+    // As layoutBoxScrollRange finds the range over what is laid out, over the longer content.
+    if ((window->axes & PrLayoutScrollFlag_X) != 0 && box.overflowX != PrLayoutOverflow_Clip) {
+        range.left = window->start.x < 0 ? window->start.x : 0;
+        range.right = window->end.x - portExtent.x.raw > 0 ? window->end.x - portExtent.x.raw : 0;
+    }
+    if ((window->axes & PrLayoutScrollFlag_Y) != 0 && box.overflowY != PrLayoutOverflow_Clip) {
+        range.top = window->start.y < 0 ? window->start.y : 0;
+        range.bottom = window->end.y - portExtent.y.raw > 0 ? window->end.y - portExtent.y.raw : 0;
+    }
+    return range;
 }
 
 const LayoutHighlights* PR_NULLABLE layoutTextHighlights(const LayoutTree* tree, LayoutNodeIndex node) {
@@ -1581,6 +1834,7 @@ using namespace pr_impl;
 PrLayoutTree* prLayoutTreeCreate(const PrLayoutTreeDesc* desc) {
     PrLayoutTree* tree = allocZeroed<PrLayoutTree>();
     tree->styles = layoutStylesCreate(desc->font, desc->shaper, desc->targetPixelRatio);
+    tree->styler = desc->styler;
     tree->textures = allocZeroed<LayoutTextures>();
     tree->textures->pixelRatio = desc->targetPixelRatio;
     tree->nodes.emplace() = LayoutTreeNode{};
@@ -1599,10 +1853,13 @@ void prLayoutTreeDestroy(PrLayoutTree* PR_NULLABLE tree) {
         releaseKind(t, n);
     }
     t->nodes.reset();
+    t->dependentScrolls.reset();
     layoutTexturesReset(t->textures);
     prMemoryFree(t->textures);
     t->firstLines.reset();
     t->firstLineIndex.reset();
+    t->scrollWindows.reset();
+    t->scrollWindowIndex.reset();
     for (uint32_t i = 0; i < t->highlights.count; ++i) {
         t->highlights.data[i].ranges.reset();
         t->highlights.data[i].byStart.reset();
@@ -1627,6 +1884,10 @@ void prLayoutTreeDestroy(PrLayoutTree* PR_NULLABLE tree) {
         prLayoutSceneRelease(t->roots.data[i].scene);
     }
     t->roots.reset();
+    for (const LayoutTopLayerBox& box : t->topLayer)
+        layoutFragmentRelease(box.fragment);
+    t->topLayer.reset();
+    t->sceneTopLayer.reset();
     t->pages.reset();
     layoutTreeForgetPages(t);
     t->pageMargins.reset();
@@ -1887,6 +2148,40 @@ PrLayoutNode prLayoutNodeNextSibling(const PrLayoutTree* tree, PrLayoutNode node
     return layoutNodeName(t, layoutTreeNode(t, layoutNodeIndex(t, node)).next);
 }
 
+int32_t prLayoutNodeCompareOrder(const PrLayoutTree* tree, PrLayoutNode a, PrLayoutNode b) {
+    if (a == b)
+        return 0;
+    auto depthOf = [&](PrLayoutNode node) {
+        uint32_t depth = 0;
+        for (PrLayoutNode at = prLayoutNodeParent(tree, node); at != kPrLayoutNodeNone; at = prLayoutNodeParent(tree, at))
+            ++depth;
+        return depth;
+    };
+    uint32_t depthA = depthOf(a);
+    uint32_t depthB = depthOf(b);
+    // The deeper node rises to the other's depth, where meeting the other makes the other its ancestor.
+    PrLayoutNode x = a;
+    PrLayoutNode y = b;
+    for (; depthA > depthB; --depthA)
+        x = prLayoutNodeParent(tree, x);
+    for (; depthB > depthA; --depthB)
+        y = prLayoutNodeParent(tree, y);
+    if (x == y)
+        return a == x ? -1 : 1;
+    // Both rise until they are children of one node, whose order of children orders them.
+    while (prLayoutNodeParent(tree, x) != prLayoutNodeParent(tree, y)) {
+        x = prLayoutNodeParent(tree, x);
+        y = prLayoutNodeParent(tree, y);
+    }
+    if (prLayoutNodeParent(tree, x) == kPrLayoutNodeNone)
+        return 0;
+    for (PrLayoutNode at = prLayoutNodeNextSibling(tree, x); at != kPrLayoutNodeNone; at = prLayoutNodeNextSibling(tree, at)) {
+        if (at == y)
+            return -1;
+    }
+    return 1;
+}
+
 void prLayoutNodeSetStyle(PrLayoutTree* tree, PrLayoutNode node, PrLayoutStyleIndex style) {
     PR_ASSERT(!tree->frame.open);
     layoutTreeChangeStyle(tree, layoutNodeIndex(tree, node), style);
@@ -1902,6 +2197,15 @@ void prLayoutNodeSetText(PrLayoutTree* tree, PrLayoutNode text, PrStringView val
     prRawStringReplace(&t->texts.data[n.text], value);
     markDirty(t, index);
     markPainted(t, index, false);
+}
+
+void prLayoutNodeRestyleContents(PrLayoutTree* tree, PrLayoutNode container) {
+    LayoutTree* t = tree;
+    PR_ASSERT(!t->frame.open);
+    uint32_t index = layoutNodeIndex(t, container);
+    PR_ASSERT(layoutKindIsElement(nodeAt(t, index).kind) &&
+        layoutIsSizeContainer(layoutBoxStyle(t->styles, nodeAt(t, index).style)));
+    markDirty(t, index);
 }
 
 void prLayoutNodeSetFirstLineStyle(PrLayoutTree* tree, PrLayoutNode element, PrLayoutStyleIndex style) {
@@ -2074,7 +2378,7 @@ void prLayoutNodeSetContent(PrLayoutTree* tree, PrLayoutNode replaced, const PrL
         uint32_t count = content->path.partCount;
         PrLayoutPathPart* parts = nullptr;
         if (count != 0)
-            parts = static_cast<PrLayoutPathPart*>(prMemoryAlloc(sizeof(PrLayoutPathPart) * count));
+            parts = allocArray<PrLayoutPathPart>(count);
         for (uint32_t i = 0; i < count; ++i) {
             parts[i] = content->path.parts[i];
             parts[i].path = prPathClone(content->path.parts[i].path);
@@ -2090,7 +2394,7 @@ void prLayoutNodeSetContent(PrLayoutTree* tree, PrLayoutNode replaced, const PrL
     prLayoutPainterRelease(r.painter);
     r.painter = painter;
     layoutTreeNoteRevision(t, painter);
-    if (painter.place != nullptr && t->placing.find(index) == kArrayMissing)
+    if (painter.place != nullptr && !t->placing.contains(index))
         t->placing.push(index);
     t->placePending = t->placePending || painter.place != nullptr;
     r.limit = image != nullptr ? content->limit : 0;
@@ -2249,23 +2553,33 @@ bool prLayoutTreeRepaintPainters(PrLayoutTree* tree) {
     return true;
 }
 
-void prLayoutNodeSetScroll(PrLayoutTree* tree, PrLayoutNode element, PrLayoutVec offset) {
+void prLayoutNodeSetScroll(PrLayoutTree* tree, PrLayoutNode element, PrLayoutScrollVec offset) {
     LayoutTree* t = tree;
     uint32_t index = layoutNodeIndex(t, element);
+    // A window of a longer content keeps its offset in that content, and what it lays out scrolls by the offset less
+    // its base. Any other container's range is within the reach of a unit, so an offset past it saturates to an offset
+    // that layout clamps to the same end of the range.
+    PrLayoutScrollVec local = offset;
+    if (const LayoutScrollWindow* found = layoutScrollWindow(t, index)) {
+        LayoutScrollWindow* window = const_cast<LayoutScrollWindow*>(found);
+        window->offset = offset;
+        local = offset - window->base;
+    }
+    PrLayoutVec stored = prLayoutScrollVecToVec(local);
     if (index == kPrLayoutNodeNone) {
-        t->viewportScroll = offset;
+        t->viewportScroll = stored;
     } else {
         PR_ASSERT(layoutKindIsElement(nodeAt(t, index).kind));
         LayoutTreeNode& n = nodeAt(t, index);
         // The ellipsis at the end of a block container's lines shows only while the container is not scrolled along its
         // lines (layoutEllipsisShows).
-        if ((n.scroll.x == kLayoutUnitZero) != (offset.x == kLayoutUnitZero) &&
+        if ((n.scroll.x == kLayoutUnitZero) != (stored.x == kLayoutUnitZero) &&
                 layoutStyleTraits(t->styles, n.style).ellipsis)
             markPainted(t, index, false);
         // The text coverage that a text-clipped background reads holds the text of the scroll containers in the box's
         // flow at their scroll offsets, so a scroll of one of them repaints the box. The box's own scroll moves its
         // coverage when the scene plays, and needs no repaint.
-        if (n.scroll != offset && t->styles->textClips != 0) {
+        if (n.scroll != stored && t->styles->textClips != 0) {
             for (LayoutNodeIndex at = n.parent; at != kPrLayoutNodeNone; at = nodeAt(t, at).parent) {
                 if (layoutStyleTraits(t->styles, nodeAt(t, at).style).textClip) {
                     markPainted(t, at, false);
@@ -2273,13 +2587,58 @@ void prLayoutNodeSetScroll(PrLayoutTree* tree, PrLayoutNode element, PrLayoutVec
                 }
             }
         }
-        n.scroll = offset;
+        n.scroll = stored;
     }
-    layoutAnchoringScrolled(t, index, offset);
+    layoutAnchoringScrolled(t, index, stored);
 }
 
-PrLayoutVec prLayoutNodeScroll(const PrLayoutTree* tree, PrLayoutNode element) {
-    return layoutNodeScroll(tree, layoutNodeIndex(tree, element));
+PrLayoutScrollVec prLayoutNodeScroll(const PrLayoutTree* tree, PrLayoutNode element) {
+    return layoutNodeScrollOffset(tree, layoutNodeIndex(tree, element));
+}
+
+void prLayoutNodeSetVirtualScroll(PrLayoutTree* tree, PrLayoutNode element, PrLayoutVirtualScroll desc) {
+    LayoutTree* t = tree;
+    LayoutNodeIndex index = layoutNodeIndex(t, element);
+    PR_ASSERT(index != kPrLayoutNodeNone && layoutKindIsElement(nodeAt(t, index).kind));
+    PrLayoutScrollVec offset = layoutNodeScrollOffset(t, index);
+    bool x = (desc.axes & PrLayoutScrollFlag_X) != 0;
+    bool y = (desc.axes & PrLayoutScrollFlag_Y) != 0;
+    auto along = [&](PrLayoutScrollVec v) { return PrLayoutScrollVec{x ? v.x : 0, y ? v.y : 0}; };
+    LayoutScrollWindow entry{
+        .node = index,
+        .axes = PrLayoutScrollFlags(desc.axes & (PrLayoutScrollFlag_X | PrLayoutScrollFlag_Y)),
+        .start = along(desc.start),
+        .end = along(desc.end),
+        .base = along(desc.base),
+        .offset = offset,
+    };
+    const LayoutScrollWindow* found = layoutScrollWindow(t, index);
+    if (entry.axes == 0) {
+        if (found == nullptr)
+            return;
+        dropScrollWindow(t, index);
+    } else if (found != nullptr) {
+        if (found->axes == entry.axes && found->start == entry.start && found->end == entry.end &&
+                found->base == entry.base)
+            return;
+        *const_cast<LayoutScrollWindow*>(found) = entry;
+    } else {
+        t->scrollWindowIndex.insert(scrollWindowHash(index), t->scrollWindows.count);
+        t->scrollWindows.push(entry);
+        nodeAt(t, index).windowed = true;
+    }
+    t->pendingPaint |= LayoutInputFlag_Scrolls;
+    // What the container lays out moves under its offset.
+    prLayoutNodeSetScroll(tree, element, offset);
+}
+
+void prLayoutTreeSetDependentScrolls(PrLayoutTree* tree, const PrLayoutNode* PR_NULLABLE nodes, uint32_t count) {
+    RawArray<PrLayoutNode>& set = tree->dependentScrolls;
+    if (set.count == count && (count == 0 || prMemEquals(set.data, nodes, count * sizeof(PrLayoutNode))))
+        return;
+    set.clear();
+    set.append(nodes, count);
+    tree->pendingPaint |= LayoutInputFlag_Paint;
 }
 
 uint32_t prLayoutTreeTakeScrollAdjustments(PrLayoutTree* tree, PrLayoutScrollAdjustment* PR_NULLABLE out,
@@ -2292,9 +2651,9 @@ uint32_t prLayoutTreeTakeScrollAdjustments(PrLayoutTree* tree, PrLayoutScrollAdj
     return count;
 }
 
-void prLayoutTreeLayout(PrLayoutTree* tree, const PrLayoutRoot* roots, uint32_t count) {
+void prLayoutTreeLayout(PrLayoutTree* tree, const PrLayoutViewport* viewport, const PrLayoutRoot* PR_NULLABLE roots,
+        uint32_t count) {
     PR_ASSERT(tree->styles->targetPixelRatio > 0);
-    PR_ASSERT(count >= 1);
     LayoutTree* t = tree;
     t->stats = PrLayoutTreeStats{};
     t->stacking.listsFound = 0;
@@ -2302,13 +2661,20 @@ void prLayoutTreeLayout(PrLayoutTree* tree, const PrLayoutRoot* roots, uint32_t 
         t->layoutParity = !t->layoutParity;
     if (t->frame.open)
         layoutFrameCommit(t);
-    PrLayoutVec extent = roots[0].extent;
+    PrLayoutVec extent = viewport->extent;
     if (extent != t->viewport)
         t->pendingLayout |= LayoutInputFlag_Layout;
     // A root that the last layout did not lay out is laid out whole, and is the stacking context of its subtree. The
     // common case, the viewport's root alone as the last layout laid it out, takes nothing.
-    bool same = count == 1 && t->roots.count == 0 && roots[0].node == t->rootName;
-    bool rootsChanged = !same && takeRoots(t, roots, count);
+    bool same = count == 0 && t->roots.count == 0 && viewport->topLayerCount == 0 && t->topLayer.count == 0 &&
+        viewport->root == t->rootName;
+    bool rootsChanged = false;
+    if (!same) {
+        // Both take their roots, whether or not the other changed any.
+        bool viewportChanged = takeViewport(t, *viewport);
+        bool othersChanged = takeRoots(t, roots, count);
+        rootsChanged = viewportChanged || othersChanged;
+    }
     if (rootsChanged)
         t->pendingLayout |= LayoutInputFlag_Layout;
     // Frees the records and groups that nothing names before layout reads them.
@@ -2340,6 +2706,8 @@ void prLayoutTreeLayout(PrLayoutTree* tree, const PrLayoutRoot* roots, uint32_t 
     // layout's fragments. A change outside the root's tree waits for the insert that brings it in, which marks it.
     bool clean = t->fragment != nullptr && extent == t->viewport && !metricsChanged && !rootsChanged &&
         t->root != kPrLayoutNodeNone && nodeAt(t, t->root).dirty == 0;
+    for (uint32_t i = 0; clean && i < t->topLayer.count; ++i)
+        clean = t->topLayer.data[i].fragment != nullptr && nodeAt(t, t->topLayer.data[i].node).dirty == 0;
     for (uint32_t i = 0; clean && i < t->roots.count; ++i)
         clean = t->roots.data[i].fragment != nullptr && nodeAt(t, t->roots.data[i].node).dirty == 0;
     if (clean) {
@@ -2363,14 +2731,29 @@ void prLayoutTreeLayout(PrLayoutTree* tree, const PrLayoutRoot* roots, uint32_t 
         .reuse = true,
     };
     layoutShapeAhead(state, t->root);
+    for (const LayoutTopLayerBox& box : t->topLayer)
+        layoutShapeAhead(state, box.node);
     for (uint32_t i = 0; i < t->roots.count; ++i)
         layoutShapeAhead(state, t->roots.data[i].node);
-    const LayoutFragment* fragment = layoutViewport(state, t->root, extent);
-    // Each other root is laid out in its containing block as the viewport's root is in the viewport.
+    // The top layer is laid out with the root, in the viewport that the root is laid out in, and each embedded root in
+    // its containing block as the viewport's root is in the viewport.
+    RawArray<const LayoutFragment* PR_NULLABLE> laidTopLayer;
+    laidTopLayer.resizeZeroed(t->topLayer.count);
+    const LayoutFragment* fragment = layoutViewport(state, t->root, extent, t->topLayer.span(), laidTopLayer.span());
     bool rootMoved = false;
+    for (uint32_t i = 0; i < t->topLayer.count; ++i) {
+        LayoutTopLayerBox& box = t->topLayer.data[i];
+        const LayoutFragment* laid = laidTopLayer.data[i];
+        rootMoved = rootMoved || laid != box.fragment;
+        if (box.fragment != nullptr && laid != box.fragment)
+            layoutCacheRetire(t->cache, box.fragment);
+        layoutFragmentRelease(box.fragment);
+        box.fragment = laid;
+    }
+    laidTopLayer.reset();
     for (uint32_t i = 0; i < t->roots.count; ++i) {
         LayoutLaidRoot& root = t->roots.data[i];
-        const LayoutFragment* laid = layoutViewport(state, root.node, root.extent);
+        const LayoutFragment* laid = layoutViewport(state, root.node, root.extent, {}, {});
         rootMoved = rootMoved || laid != root.fragment;
         if (root.fragment != nullptr && laid != root.fragment)
             layoutCacheRetire(t->cache, root.fragment);
@@ -2381,6 +2764,8 @@ void prLayoutTreeLayout(PrLayoutTree* tree, const PrLayoutRoot* roots, uint32_t 
     // The final tree is published once it is whole.
     t->cache.published = 0;
     layoutCachePlace(t->cache, kPrLayoutNodeNone, fragment);
+    for (const LayoutTopLayerBox& box : t->topLayer)
+        layoutCachePlace(t->cache, kPrLayoutNodeNone, box.fragment);
     for (uint32_t i = 0; i < t->roots.count; ++i)
         layoutCachePlace(t->cache, kPrLayoutNodeNone, t->roots.data[i].fragment);
     t->stats.childrenPublished = t->cache.published;
@@ -2420,25 +2805,28 @@ void prLayoutTreeLayout(PrLayoutTree* tree, const PrLayoutRoot* roots, uint32_t 
     if (!t->relaying) {
         bool again = false;
         for (const LayoutScrollbarStart& s : t->resettled) {
-            const LayoutTreeNode& n = nodeAt(t, s.node);
-            if (!n.live || n.scrollbars == s.start)
+            if (!layoutNodeIsValid(t, s.node))
+                continue;
+            LayoutNodeIndex node = layoutNodeIndex(t, s.node);
+            const LayoutTreeNode& n = nodeAt(t, node);
+            if (n.scrollbars == s.start)
                 continue;
             const PrLayoutBoxStyle& box = layoutBoxStyle(t->styles, n.style);
-            LayoutMode mode = layoutOwnMode(t, s.node);
+            LayoutMode mode = layoutOwnMode(t, node);
             LayoutSideFlags inlineSides = LayoutSideFlag_Top | LayoutSideFlag_Bottom;
             if (layoutIsHorizontal(mode))
                 inlineSides = LayoutSideFlag_Left | LayoutSideFlag_Right;
             PrLayoutScrollFlags shown = layoutScrollbarsShown(box, PrLayoutScrollFlags(n.scrollbars));
             if ((layoutGutterSides(t, box, mode, s.start) & inlineSides) !=
                     (layoutGutterSides(t, box, mode, shown) & inlineSides)) {
-                markDirty(t, s.node);
+                markDirty(t, node);
                 again = true;
             }
         }
         t->resettled.clear();
         if (again) {
             t->relaying = true;
-            prLayoutTreeLayout(tree, roots, count);
+            prLayoutTreeLayout(tree, viewport, roots, count);
             t->relaying = false;
         }
     }
@@ -2486,12 +2874,20 @@ bool prLayoutTreeVerify(PrLayoutTree* tree, PrLayoutTreeDifference* PR_NULLABLE 
             .viewport = t->viewport,
             .reuse = false,
         };
-        const LayoutFragment* scratch = layoutViewport(state, t->root, t->viewport);
+        RawArray<const LayoutFragment* PR_NULLABLE> freshTopLayer;
+        freshTopLayer.resizeZeroed(t->topLayer.count);
+        const LayoutFragment* scratch = layoutViewport(state, t->root, t->viewport, t->topLayer.span(),
+            freshTopLayer.span());
         same = sameFragments(t->fragment, scratch, kPrLayoutNodeNone, &found);
+        for (uint32_t i = 0; same && i < t->topLayer.count; ++i)
+            same = sameFragments(t->topLayer.data[i].fragment, freshTopLayer.data[i], kPrLayoutNodeNone, &found);
+        for (const LayoutFragment* fresh : freshTopLayer)
+            layoutFragmentRelease(fresh);
+        freshTopLayer.reset();
         layoutFragmentRelease(scratch);
         for (uint32_t i = 0; same && i < t->roots.count; ++i) {
             const LayoutLaidRoot& root = t->roots.data[i];
-            const LayoutFragment* fresh = layoutViewport(state, root.node, root.extent);
+            const LayoutFragment* fresh = layoutViewport(state, root.node, root.extent, {}, {});
             same = sameFragments(root.fragment, fresh, kPrLayoutNodeNone, &found);
             layoutFragmentRelease(fresh);
         }

@@ -9,8 +9,10 @@ pr_library(css INCLUDE include
     src/css_cascade.cpp
     src/css_color_value.cpp
     src/css_computed.cpp
+    src/css_container.cpp
     src/css_counter.cpp
     src/css_counter_pass.cpp
+    src/css_cross_fade.cpp
     src/css_filter.cpp
     src/css_font_face.cpp
     src/css_gradient.cpp
@@ -28,13 +30,17 @@ pr_library(css INCLUDE include
     src/css_parse.cpp
     src/css_parse_terminal.cpp
     src/css_parser.cpp
+    src/css_part.cpp
     src/css_path.cpp
     src/css_presentation.cpp
     src/css_presentation_hooks.cpp
     src/css_presentation_page.cpp
     src/css_presentation_svg.cpp
+    src/css_random.cpp
+    src/css_registry.cpp
     src/css_resize_observer.cpp
     src/css_root.cpp
+    src/css_selection.cpp
     src/css_rule.cpp
     src/css_selector.cpp
     src/css_selector_match.cpp
@@ -42,6 +48,7 @@ pr_library(css INCLUDE include
     src/css_shape.cpp
     src/css_shorthand.cpp
     src/css_style.cpp
+    src/css_style_query.cpp
     src/css_supports.cpp
     src/css_syntax.cpp
     src/css_syntax_definition.cpp
@@ -65,7 +72,7 @@ pr_library(css INCLUDE include
 )
 target_link_libraries(pr_css PUBLIC prax::dom prax::core prax::url prax::layout prax::draw prax::font prax::geom prax::task
                                     prax::app prax::color
-                             PRIVATE prax::core_cpp prax::charset prax::unicode prax::text prax::compress prax::path
+                             PRIVATE prax::core_cpp prax::charset prax::mime prax::unicode prax::text prax::compress prax::path
                                      prax::locale)
 
 # The CSSOM in lib/js.
@@ -91,6 +98,8 @@ if (PR_DEVELOP)
         tests/test_css_media.cpp
         tests/test_css_object.cpp
         tests/test_css_owner.cpp
+        tests/test_css_part.cpp
+        tests/test_css_registry.cpp
         tests/test_css_rule.cpp
         tests/test_css_selector.cpp
         tests/test_css_selector_match.cpp

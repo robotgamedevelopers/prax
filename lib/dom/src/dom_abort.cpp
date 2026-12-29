@@ -39,7 +39,7 @@ void setReason(PrDomAbortSignal* signal, const void* PR_NULLABLE reason) {
 
 // Makes `dependent` follow `source`, once.
 void link(PrDomAbortSignal* dependent, PrDomAbortSignal* source) {
-    if (dependent->sources.find(source) != kArrayMissing)
+    if (dependent->sources.contains(source))
         return;
     dependent->sources.push(source);
     source->dependents.push(dependent);
@@ -47,7 +47,7 @@ void link(PrDomAbortSignal* dependent, PrDomAbortSignal* source) {
 
 // Runs the signal's abort algorithms and fires abort at it (dom/#run-the-abort-steps). Each algorithm leaves the list
 // before it runs, so that an algorithm that another one removes does not run. An aborted signal adds none.
-void runAbortSteps(PrDomAbortSignal* signal) {
+void runAbortSteps(PrDomAbortSignal* signal, PrClockTime time) {
     while (signal->algorithms.count != 0) {
         PrDomAbortAlgorithm algorithm = signal->algorithms.data[0].algorithm;
         signal->algorithms.erase(0);
@@ -55,7 +55,7 @@ void runAbortSteps(PrDomAbortSignal* signal) {
         release(algorithm);
     }
     signal->algorithms.reset();
-    domEventFire(signal, "abort");
+    domEventFire(signal, "abort", time);
 }
 
 } // namespace
@@ -166,7 +166,7 @@ void prDomAbortSignalSetReasonHandler(PrDomAbortSignal* signal, PrDomAbortReason
     signal->reasonContext = context;
 }
 
-void prDomAbortSignalSignalAbort(PrDomAbortSignal* signal, const void* PR_NULLABLE reason) {
+void prDomAbortSignalSignalAbort(PrDomAbortSignal* signal, const void* PR_NULLABLE reason, PrClockTime time) {
     if (signal->aborted)
         return;
     setReason(signal, reason);
@@ -181,9 +181,9 @@ void prDomAbortSignalSignalAbort(PrDomAbortSignal* signal, const void* PR_NULLAB
         dependents.push(dependent);
     }
     domAbortSignalRetain(signal);
-    runAbortSteps(signal);
+    runAbortSteps(signal, time);
     for (uint32_t i = 0; i < dependents.count; ++i) {
-        runAbortSteps(dependents.data[i]);
+        runAbortSteps(dependents.data[i], time);
         domAbortSignalRelease(dependents.data[i]);
     }
     domAbortSignalRelease(signal);
@@ -228,6 +228,6 @@ PrDomAbortSignal* prDomAbortControllerSignal(PrDomAbortController* controller) {
     return controller->signal;
 }
 
-void prDomAbortControllerAbort(PrDomAbortController* controller, const void* PR_NULLABLE reason) {
-    prDomAbortSignalSignalAbort(controller->signal, reason);
+void prDomAbortControllerAbort(PrDomAbortController* controller, const void* PR_NULLABLE reason, PrClockTime time) {
+    prDomAbortSignalSignalAbort(controller->signal, reason, time);
 }

@@ -9,12 +9,16 @@
 // status line shows. The five images are fed to a blob feed (PrBlobFeed) and opened as their bytes arrive
 // (prTextureFormatSetOpen), as the texture cache shows each revision of the source: the baseline JPEG and the PNG
 // arrive row by row, the progressive JPEG shows the whole picture sharpening scan by scan, the interlaced PNG shows it
-// in blocks that refine pass by pass, and the animated GIF plays the frames that have arrived. The pictures are a
-// photograph, a render and an animation of some tens of kilobytes, which `./dev.sh fetch incremental` fetches, and the
-// PNGs are encoded from the photograph. A build without them streams small stand-ins of the repository. Choosing an
-// image sets the rate at which it arrives in a few seconds.
+// in blocks that refine pass by pass, and the animated GIF plays the frames that have arrived. The movie is an MP4 file
+// that plays as it arrives, as a progressive download does (pr/media_movie.h): its video shows once its movie box has
+// arrived, decoded by the device's own video API where it has one, and plays the frames whose bytes have arrived,
+// waiting at the last when the bytes fall behind. Its sound plays with its pictures, decoded from the same arriving
+// frames (prMediaDecoderCreateFromFrames), and waits with them. The pictures are a photograph, a render and an
+// animation of some tens of kilobytes, which `./dev.sh fetch incremental` fetches, and the PNGs are encoded from the
+// photograph. The movie is the video example's, which `./dev.sh fetch videos` fetches. A build without them streams
+// small stand-ins of the repository. Choosing an image sets the rate at which it arrives in a few seconds.
 //
-// The arguments `--sample <markdown|chat|html|baseline-jpeg|progressive-jpeg|png|interlaced-png|gif>` and `--rate
+// The arguments `--sample <markdown|chat|html|baseline-jpeg|progressive-jpeg|png|interlaced-png|gif|movie>` and `--rate
 // <bytes a second>` choose the sample and the rate that the example starts with, and `--size <width>x<height>` the
 // window's size.
 //
@@ -33,6 +37,8 @@
 #include "pr/array.h"
 #include "pr/assert.h"
 #include "pr/atomic.h"
+#include "pr/audio_mixer.h"
+#include "pr/audio_select.h"
 #include "pr/blob.h"
 #include "pr/command.h"
 #include "pr/compress_select.h"
@@ -44,6 +50,7 @@
 #include "pr/draw_renderer.h"
 #include "pr/draw_select.h"
 #include "pr/file.h"
+#include "pr/file_select.h"
 #include "pr/float.h"
 #include "pr/float_convert.h"
 #include "pr/font_bundle.h"
@@ -70,11 +77,15 @@
 #include "pr/layout_tree.h"
 #include "pr/layout_unit.h"
 #include "pr/markdown.h"
+#include "pr/media.h"
+#include "pr/media_movie.h"
+#include "pr/media_select.h"
+#include "pr/media_video.h"
 #include "pr/min_max.h"
 #include "pr/net_select.h"
 #include "pr/png.h"
 #include "pr/print.h"
-#include "pr/resource.h"
+#include "pr/resource_select.h"
 #include "pr/string.h"
 #include "pr/svg_glyph.h"
 #include "pr/task_select.h"
@@ -102,27 +113,33 @@ enum {
     Sample_Png,
     Sample_InterlacedPng,
     Sample_Gif,
+    Sample_Movie,
     Sample_Count,
 };
 typedef uint32_t Sample;
 
 constexpr const char* kSampleLabels[Sample_Count] = {
     "Markdown answer", "Markdown chat", "HTML page", "Baseline JPEG", "Progressive JPEG", "PNG", "Interlaced PNG",
-    "Animated GIF",
+    "Animated GIF", "MP4 movie",
 };
 
 // The names of the samples as the arguments give them, and the names of the image samples' files, whose extensions help
 // to classify them.
 constexpr const char* kSampleNames[Sample_Count] = {
-    "markdown", "chat", "html", "baseline-jpeg", "progressive-jpeg", "png", "interlaced-png", "gif",
+    "markdown", "chat", "html", "baseline-jpeg", "progressive-jpeg", "png", "interlaced-png", "gif", "movie",
 };
 constexpr const char* kImageNames[Sample_Count] = {
-    "", "", "", "baseline.jpg", "progressive.jpg", "clouds.png", "clouds-interlaced.png", "wave.gif",
+    "", "", "", "baseline.jpg", "progressive.jpg", "clouds.png", "clouds-interlaced.png", "wave.gif", "",
 };
 
 // Returns true if the sample is an image, which is fed to a blob feed rather than to the page.
 bool isImage(Sample sample) {
-    return sample >= Sample_BaselineJpeg;
+    return sample >= Sample_BaselineJpeg && sample <= Sample_Gif;
+}
+
+// Returns true if the sample's bytes go to a blob feed: an image's, or the movie's.
+bool isFed(Sample sample) {
+    return isImage(sample) || sample == Sample_Movie;
 }
 
 // An answer such as a language model writes. The links' references are defined at the end, so each link resolves only
@@ -442,7 +459,7 @@ constexpr const char* kChatPage = R"(<!DOCTYPE html>
 
 // The rate and the size of the pieces, which the controls set, and their ranges.
 constexpr double kMinRate = 20;
-constexpr double kMaxRate = 100000;
+constexpr double kMaxRate = 4000000;
 
 // The rate that choosing a document sample sets, in bytes a second: about a language model's pace. The three documents
 // are of similar lengths, so one rate suits them.
@@ -451,7 +468,12 @@ constexpr float kDocumentRate = 120;
 // The seconds that an image sample takes to arrive at the rate that choosing it sets.
 constexpr double kImageSeconds = 8;
 constexpr double kMinChunk = 1;
-constexpr double kMaxChunk = 256;
+constexpr double kMaxChunk = 65536;
+
+// The seconds that the movie takes to arrive at the rate that choosing it sets, about as long as it plays, so that it
+// plays as it arrives, and the bytes of its pieces, as a network delivers them.
+constexpr double kMovieSeconds = 12;
+constexpr float kMovieChunk = 16384;
 
 // The height of a line that a wheel scrolls by, in logical pixels.
 constexpr float kLineHeight = 40;
@@ -467,6 +489,7 @@ struct Stream {
     float chunk = 6;                // bytes a piece
     bool paused = false;
 
+    const PrClock* clock = nullptr; // the page's clock
     PrTextFont* font = nullptr;
     PrTextShaper* shaper = nullptr;
     PrHtmlPage* page = nullptr;
@@ -491,6 +514,24 @@ struct Stream {
     const PrTextureSource* image = nullptr;
     PrStatus imageStatus = PrStatus_Ok;
 
+    // The movie sample: the codec whose decoders decode it with the device's, the cache whose device decodes its video,
+    // the movie of the feed's bytes, and its video once the movie box has arrived and the device is ready.
+    PrMediaCodec* codec = nullptr;
+    PrTextureCache* textures = nullptr;
+    PrMediaMovie* movie = nullptr;
+    PrMediaVideo* video = nullptr;
+
+    // The movie's sound: the mixer that plays it, or null where the example makes none, the decoder of the movie's
+    // audio, and the mixer's source that it feeds, while the movie has audio that the codec decodes.
+    PrAudioMixer* mixer = nullptr;
+    PrMediaDecoder* audio = nullptr;
+    PrAudioSource* sound = nullptr;
+
+    // The timeline that the movie plays on, which waits where its frames stop until a second more has arrived, as a
+    // player waits for a download that falls behind.
+    PrTextureTimeline timeline{};
+    bool waiting = false;
+
     // The Markdown of the same pieces, and what its last piece changed.
     PrMarkdown* mirror = nullptr;
     PrMarkdownChange lastChange{};
@@ -514,13 +555,15 @@ float imageRate(const String& bytes) {
 
 // Returns the rate at which `sample` starts when it is chosen.
 float rateOf(const Stream& s, Sample sample) {
+    if (sample == Sample_Movie)
+        return float(min(max(double(s.images[sample].count()) / kMovieSeconds, kMinRate), kMaxRate));
     return isImage(sample) ? imageRate(s.images[sample]) : kDocumentRate;
 }
 
-// Returns the bytes of the program's resource `name`.
-String resource(PrStringView name) {
+// Returns the bytes of the file `name` of `resources`, the program's resources.
+String resource(PrResources* resources, PrStringView name) {
     String bytes;
-    PrBlob* blob = prResourceOpen(name);
+    const PrBlob* blob = prResourcesOpen(resources, name);
     if (blob != nullptr)
         bytes.append(prStringFromBytes(prBlobBytes(blob)));
     prBlobRelease(blob);
@@ -529,9 +572,9 @@ String resource(PrStringView name) {
 
 // Returns the bytes of the resource `name`, or of `fallback` if the program was built without it, as before `./dev.sh
 // fetch incremental` fetches the larger pictures.
-String resourceOr(PrStringView name, PrStringView fallback) {
-    String bytes = resource(name);
-    return bytes.count() != 0 ? bytes : resource(fallback);
+String resourceOr(PrResources* resources, PrStringView name, PrStringView fallback) {
+    String bytes = resource(resources, name);
+    return bytes.count() != 0 ? bytes : resource(resources, fallback);
 }
 
 // Returns a PNG of rings of color over a gradient, interlaced if `interlaced` is set, whose bytes compress little, so
@@ -569,8 +612,9 @@ String ringsPng(const PrCompressCodecSet* compress, bool interlaced) {
 String photoPng(const PrCompressCodecSet* compress, const PrImageCodecSet* images, const String& jpeg, bool interlaced) {
     constexpr uint32_t kWidth = 400;
     PrImageDecoder* decoder = prImageDecoderCreate(images);
-    PrImageSource source{};
-    source.memory = PrByteView{reinterpret_cast<const uint8_t*>(jpeg.data()), jpeg.count()};
+    const PrBlob* blob = prBlobCopy(PrByteView{reinterpret_cast<const uint8_t*>(jpeg.data()), jpeg.count()});
+    const PrBlobSource* source = prBlobSourceCreateBlob(blob);
+    prBlobRelease(blob);
     Array<uint8_t> full;
     PrUVec2 extent{};
     if (jpeg.count() != 0 && prImageDecoderOpen(decoder, source, nullptr) == PrStatus_Ok) {
@@ -582,6 +626,7 @@ String photoPng(const PrCompressCodecSet* compress, const PrImageCodecSet* image
             extent = PrUVec2{};
     }
     prImageDecoderDestroy(decoder);
+    prBlobSourceRelease(source);
     if (extent.x < kWidth)
         return ringsPng(compress, interlaced);
     // Each pixel of the reduction is the mean of the block of the photograph's pixels that it covers.
@@ -612,11 +657,6 @@ String photoPng(const PrCompressCodecSet* compress, const PrImageCodecSet* image
     String file;
     file.append(prStringFromBytes(PrByteView{encoded.data(), encoded.count()}));
     return file;
-}
-
-// The page's clock: a monotonic clock in milliseconds.
-double now(void* PR_NULLABLE) {
-    return prTimeMonotonicMilliseconds();
 }
 
 PrDomDocument* documentOf(const Stream& s) {
@@ -654,6 +694,17 @@ void startMessage(Stream& s) {
 
 // Frees what the stream made, and makes the sample's page again from its start.
 void closeStream(Stream& s) {
+    // The video's decoders and the sound's stop before the movie that they read goes, and the movie before the feed.
+    prAudioSourceDestroy(s.sound);
+    s.sound = nullptr;
+    prMediaDecoderDestroy(s.audio);
+    s.audio = nullptr;
+    prMediaVideoDestroy(s.video);
+    s.video = nullptr;
+    s.timeline = PrTextureTimeline{};
+    s.waiting = false;
+    prMediaMovieDestroy(s.movie);
+    s.movie = nullptr;
     // A feed that has not ended fails, which completes an open that waits for its header.
     prBlobFeedDestroy(s.feed);
     s.feed = nullptr;
@@ -679,12 +730,11 @@ void closeStream(Stream& s) {
 
 void restart(Stream& s) {
     closeStream(s);
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(s.clock);
     host.font = s.font;
     host.shaper = s.shaper;
-    host.now = now;
     s.page = prHtmlPageCreate(&host);
-    PrLayoutCompositorDesc compositorDesc{.now = now};
+    PrLayoutCompositorDesc compositorDesc{.clock = s.clock};
     s.compositor = prLayoutCompositorCreate(&compositorDesc);
     PrHtmlViewDesc desc{.page = s.page, .compositor = s.compositor};
     s.view = prHtmlViewCreate(&desc);
@@ -698,7 +748,7 @@ void restart(Stream& s) {
     s.follow = true;
     s.scrollBy = 0;
     PrMarkdownOptions options = s.sample == Sample_Chat ? chatOptions() : prMarkdownOptionsDefault();
-    if (s.sample != Sample_Html && !isImage(s.sample))
+    if (s.sample != Sample_Html && !isFed(s.sample))
         s.mirror = prMarkdownCreate(&options);
     switch (s.sample) {
         case Sample_Markdown: {
@@ -718,6 +768,12 @@ void restart(Stream& s) {
             PrHtmlResponseHeaders headers{.contentType = "text/html; charset=utf-8"};
             prHtmlPageBeginLoad(s.page, "about:page.html", &headers);
             s.text = kPage;
+            break;
+        }
+        case Sample_Movie: {
+            s.text = s.images[s.sample];
+            s.feed = prBlobFeedCreate(s.text.count());
+            s.movie = prMediaMovieCreate(prBlobFeedSource(s.feed));
             break;
         }
         default: {
@@ -786,8 +842,12 @@ void deliverPiece(Stream& s, size_t size) {
         prMarkdownEnd(s.mirror);
         noteChanges(s);
     }
-    if (isImage(s.sample)) {
+    if (isFed(s.sample)) {
         prBlobFeedEnd(s.feed);
+        if (s.video != nullptr)
+            prMediaVideoSetSourceEnded(s.video, true);
+        if (s.audio != nullptr)
+            prMediaDecoderSetSourceEnded(s.audio, true);
         return;
     }
     if (s.sample != Sample_Chat) {
@@ -815,11 +875,123 @@ bool finished(const Stream& s) {
     return s.delivered >= s.text.count();
 }
 
-// Advances the stream by `delta` seconds: delivers the pieces that its rate allows, runs the page's due tasks, scrolls
-// the page by the wheel, or to its end while it follows, and records the page for the pane.
+// Advances the stream by `delta` milliseconds: delivers the pieces that its rate allows, runs the page's due tasks,
+// scrolls the page by the wheel, or to its end while it follows, and records the page for the pane. Makes the movie's
+// video once its movie box has arrived and the device is ready, on the device, which decodes it with its own video API
+// where it has one. Starts the movie's sound from its start, as the mixer plays it, if the example has a mixer and the
+// codec decodes the movie's audio. The sound reads the frames that have arrived, as the video does.
+void openSound(Stream& s, const PrMediaFrameSource* frames) {
+    if (s.mixer == nullptr)
+        return;
+    PrMediaInfo info{};
+    if (prMediaDecoderCreateFromFrames(s.codec, frames, 1, PrMediaDecodeFlag_Audio, nullptr, &s.audio, &info) !=
+            PrStatus_Ok)
+        return;
+    PrAudioFormat format = prAudioMixerFormat(s.mixer);
+    prMediaDecoderSetSourceEnded(s.audio, finished(s));
+    if (!info.hasAudio || !prMediaDecoderAudioStart(s.audio, format.sampleRate, format.channels, 0)) {
+        prMediaDecoderDestroy(s.audio);
+        s.audio = nullptr;
+        return;
+    }
+    PrAudioSourceReadFn read = [](void* PR_NULLABLE context, float* samples, uint32_t count, PrAudioReadMode mode) {
+        PrMediaDecoder* decoder = static_cast<PrMediaDecoder*>(context);
+        if (mode == PrAudioReadMode_Wait)
+            prMediaDecoderAudioWait(decoder, count);
+        PrMediaAudioChunk chunk = prMediaDecoderAudioRead(decoder, samples, count);
+        return PrAudioChunk{.frames = chunk.frames, .time = chunk.time, .ended = chunk.ended};
+    };
+    s.sound = prAudioSourceCreate(s.mixer, read, s.audio);
+    if (s.sound != nullptr)
+        prAudioSourceSetPlaying(s.sound, true);
+}
+
+void openVideo(Stream& s) {
+    PrGpuDevice* device = s.textures != nullptr ? prTextureCacheDevice(s.textures) : nullptr;
+    if (s.movie == nullptr || s.video != nullptr || s.codec == nullptr || device == nullptr)
+        return;
+    PrStatus status = prMediaMovieStatus(s.movie);
+    if (status != PrStatus_Ok) {
+        s.imageStatus = status == PrStatus_Truncated ? PrStatus_Ok : status;
+        return;
+    }
+    PrMediaInfo info{.duration = prMediaMovieDuration(s.movie)};
+    for (uint32_t i = 0; i < prMediaMovieTrackCount(s.movie) && !info.hasVideo; ++i) {
+        PrMediaTrackInfo track = prMediaMovieTrack(s.movie, i);
+        if (track.kind != PrMediaTrackKind_Video)
+            continue;
+        info.hasVideo = true;
+        info.videoExtent = track.displayExtent;
+        info.videoOrientation = track.orientation;
+    }
+    PrMediaFrameSource frames = prMediaMovieFrames(s.movie);
+    s.video = info.hasVideo ? prMediaVideoCreateFromFrames(s.codec, &frames, 1, &info, 0, device) : nullptr;
+    if (s.video == nullptr) {
+        s.imageStatus = PrStatus_NotSupported;
+        prMediaMovieDestroy(s.movie);
+        s.movie = nullptr;
+        return;
+    }
+    prMediaVideoSetSourceEnded(s.video, finished(s));
+    s.image = prMediaVideoSource(s.video);
+    prTextureSourceRetain(s.image);
+    s.timeline = prTextureTimelineCreate(prTextureCacheTime(s.textures));
+    openSound(s, &frames);
+}
+
+// The seconds of the movie past where it plays that a player waits for, once it waits, before it plays on.
+constexpr double kMovieAhead = 1;
+
+// The farthest that the movie's sound strays from its timeline, in seconds, before it moves to the timeline's time.
+constexpr double kSoundStray = 0.2;
+
+// The oldest report of the sound's clock that tells where it is, in milliseconds. An older one is from before the sound
+// paused or stalled, and the sound has not played since.
+constexpr double kSoundReportMilliseconds = 200;
+
+// Keeps the movie's sound with its timeline, which the pictures play on: it plays while the timeline plays, and moves
+// to the timeline's time when it strays from it. The sound's clock reports what it heard when, which says where it is
+// until it next reports.
+void followSound(Stream& s, double at) {
+    if (s.sound == nullptr)
+        return;
+    prAudioSourceSetPlaying(s.sound, !s.waiting);
+    PrAudioClock clock = prAudioSourceClock(s.sound);
+    if (s.waiting || !clock.valid || clock.ended)
+        return;
+    double elapsed = prAudioMixerNow(s.mixer) - clock.stamp;
+    if (elapsed > kSoundReportMilliseconds)
+        return;
+    double heard = clock.position + elapsed / 1000;
+    if (prF64Abs(heard - at) > kSoundStray) {
+        prMediaDecoderAudioSeek(s.audio, at);
+        prAudioSourceReset(s.sound);
+    }
+}
+
+// Pauses the movie's timeline where its frames stop arriving, and plays it on once a second more has arrived or every
+// byte has. The sound waits and plays on with it.
+void followMovie(Stream& s) {
+    if (s.video == nullptr)
+        return;
+    PrClockTime now = prTextureCacheTime(s.textures);
+    double at = prTextureTimelineAt(&s.timeline, now);
+    double end = prMediaMovieBufferedEnd(s.movie);
+    bool complete = prMediaMovieIsComplete(s.movie);
+    if (!s.waiting && !complete && at >= end) {
+        prTextureTimelineSeek(&s.timeline, now, end);
+        prTextureTimelineSetRate(&s.timeline, now, 0);
+        s.waiting = true;
+    } else if (s.waiting && (complete || end >= at + kMovieAhead)) {
+        prTextureTimelineSetRate(&s.timeline, now, 1);
+        s.waiting = false;
+    }
+    followSound(s, prTextureTimelineAt(&s.timeline, now));
+}
+
 void advance(Stream& s, double delta) {
     if (!s.paused && !finished(s)) {
-        s.budget += double(s.rate) * delta;
+        s.budget += double(s.rate) * delta / 1000;
         size_t chunk = size_t(max(1.0f, prF32Round(s.chunk)));
         while (!finished(s) && s.budget >= double(chunk)) {
             // A question in the chat shows whole.
@@ -829,9 +1001,12 @@ void advance(Stream& s, double delta) {
             s.budget -= double(question ? chunk : size);
         }
     }
+    openVideo(s);
+    followMovie(s);
     PrDomAgent* agent = prHtmlPageAgent(s.page);
-    double deadline = now(nullptr) + kTaskBudget;
-    while (now(nullptr) < deadline && prDomAgentNextTaskDelay(agent) == 0 && prDomAgentRunTask(agent)) {
+    const PrClock* clock = prHtmlPageClock(s.page);
+    PrClockTime deadline = prClockNow(clock) + kTaskBudget;
+    while (prClockNow(clock) < deadline && prDomAgentNextTaskDelay(agent) == 0 && prDomAgentRunTask(agent)) {
     }
     prHtmlViewSetDisplay(s.view, &s.display);
     prHtmlViewSetUserPreferences(s.view, &s.preferences);
@@ -884,7 +1059,16 @@ String statusOf(const Stream& s) {
     if (isImage(s.sample) && s.image == nullptr)
         formatTo(status, s.imageStatus == PrStatus_Ok ? ".  Waiting for the header" : ".  It did not open: {}",
             prStatusName(s.imageStatus));
-    if (s.image != nullptr) {
+    if (s.sample == Sample_Movie && s.image == nullptr)
+        formatTo(status, s.imageStatus == PrStatus_Ok ? ".  Waiting for the movie box" : ".  It did not play: {}",
+            prStatusName(s.imageStatus));
+    if (s.video != nullptr) {
+        PrUVec2 extent = prTextureDescDisplayedExtent(prTextureSourceDesc(s.image));
+        double at = prTextureTimelineAt(&s.timeline, prTextureCacheTime(s.textures));
+        formatTo(status, ".  {}x{}, decoded with {}, {}, at {:.1f} s{}", extent.x, extent.y,
+            prMediaVideoDecoder(s.video), s.sound != nullptr ? "with sound" : "without sound", at,
+            s.waiting ? ", waiting for its bytes" : "");
+    } else if (s.image != nullptr) {
         PrTextureShow show{};
         prTextureSourceShow(s.image, 0, &show);
         PrUVec2 extent = prTextureSourceDesc(s.image)->extent;
@@ -914,6 +1098,8 @@ void sampleGroup(PrKit* kit, PrLayoutNode row, Stream& s, PrStringView label, Sa
             // Each sample starts at a rate of its own: a document at a reading pace, and an image over a few seconds.
             // The slider changes it until the next choice.
             s.rate = rateOf(s, sample);
+            if (sample == Sample_Movie)
+                s.chunk = kMovieChunk;
             restart(s);
         }
     }
@@ -937,7 +1123,8 @@ void buildApp(void* context, PrKit* kit, PrLayoutNode root) {
     PrLayoutNode heading = prKitLabel(kit, bar, {.text = "Incremental"}, title);
     prKitPlace(kit, heading, {.flex = PrKitFlex_Fixed});
     sampleGroup(kit, samples, s, "Documents", Sample_Markdown, Sample_BaselineJpeg);
-    sampleGroup(kit, samples, s, "Images", Sample_BaselineJpeg, Sample_Count);
+    sampleGroup(kit, samples, s, "Images", Sample_BaselineJpeg, Sample_Movie);
+    sampleGroup(kit, samples, s, "Video", Sample_Movie, Sample_Count);
     PrKitButtonStyle small{.size = PrKitControlSize_Sm};
     if (prKitActivated(kit, prKitButton(kit, bar, {.text = s.paused ? "Play" : "Pause"}, small)))
         s.paused = !s.paused;
@@ -973,8 +1160,8 @@ void buildApp(void* context, PrKit* kit, PrLayoutNode root) {
     // arrived. A replaced element keeps its content from one round to the next until a round sets it, so the pane sets
     // it every round, to nothing while it has nothing to show: a sample that starts again shows nothing of the last.
     PrLayoutNode pane{};
-    if (isImage(s.sample) && s.image != nullptr) {
-        pane = prKitImage(kit, root, {.key = prHashString("image", 0), .image = s.image}, {
+    if (isFed(s.sample) && s.image != nullptr) {
+        pane = prKitImage(kit, root, {.key = prHashString("image", 0), .image = s.image, .timeline = s.timeline}, {
             .fit = PrKitImageFit_Contain,
             .place = {.flex = PrKitFlex_Fill},
         });
@@ -1020,11 +1207,12 @@ struct Gpu {
     PrDrawPresenter* PR_NULLABLE presenter = nullptr;
 };
 
-// The example's stream, and everything that start composes for its window. `chrome` holds the title bar, safe area and
-// backdrop that the last frame reported, for the round that builds the window's root (prKitWindow). `pool` creates the
-// GPU device, so that the window shows before the device is ready.
+// The example's stream, and everything that start composes for its window. `pool` creates the GPU device, so that the
+// window shows before the device is ready.
 struct Example {
     Stream stream;
+    PrAudioOutput* audioOutput = nullptr;   // plays the movie's sound, unless the example runs under automation
+    PrAudioMixer* mixer = nullptr;
     PrVec2 pointer{};
     PrUVec2 size{1280, 860};            // of the window, in logical pixels
     bool rateGiven = false;             // the arguments chose the rate, which an image sample's then keeps
@@ -1033,6 +1221,9 @@ struct Example {
     PrCommandRegistry* commands = nullptr;
     PrNet* PR_NULLABLE net = nullptr;           // only while automation is asked for
     PrAppHost* host = nullptr;
+    PrFileSystem* PR_NULLABLE files = nullptr;
+    PrClock* PR_NULLABLE clock = nullptr;
+    PrResources* PR_NULLABLE resources = nullptr;
     PrAppWindow* PR_NULLABLE window = nullptr;
     PrTaskPool* PR_NULLABLE pool = nullptr;
     PrCompressCodecSet* PR_NULLABLE compress = nullptr;
@@ -1048,7 +1239,6 @@ struct Example {
     PrTextureCache* textures = nullptr;
     PrDrawGlyphDecoder* glyphs = nullptr;
     Gpu gpu;
-    PrKitWindow chrome{};
 };
 
 Example& exampleOf(void* context) {
@@ -1061,9 +1251,11 @@ void fail(Example& e, PrStringView message) {
     prAppExit(e.app, 1);
 }
 
-// Detaches the texture cache from the device, then destroys the device and every object created on it.
+// Detaches the texture cache, if there is one, from the device, then destroys the device and every object created on
+// it.
 void closeGpu(Example& e) {
-    prTextureCacheSetDevice(e.textures, nullptr);
+    if (e.textures != nullptr)
+        prTextureCacheSetDevice(e.textures, nullptr);
     prDrawPresenterDestroy(e.gpu.presenter);
     prDrawDisplayDestroy(e.gpu.display);
     prDrawRendererDestroy(e.gpu.renderer);
@@ -1138,13 +1330,13 @@ bool needsFrame(const Example& e) {
 // Declares a round: the window's root, and the controls and the pane in its content.
 void build(void* context, PrUi*, const PrUiRound*) {
     Example& e = exampleOf(context);
-    buildApp(&e.stream, e.kit, prKitWindow(e.kit, &e.chrome).content);
+    buildApp(&e.stream, e.kit, prKitWindow(e.kit, {}).content);
 }
 
 // Runs the UI's rounds, records the compositor's frame at the display's pixel ratio, and renders it into the window
 // cleared to the scene's canvas color. Each window frame also ends a frame of the texture cache, and an animated image
 // requests a frame for its next picture.
-PrAppOutput frame(void* context, PrAppWindow* window, const PrAppFrame* f) {
+PrAppOutput frame(void* context, PrAppWindow*, const PrAppFrame* f) {
     Example& e = exampleOf(context);
     // Until its device is ready, the window shows nothing of the application.
     if (!openGpu(e))
@@ -1153,7 +1345,6 @@ PrAppOutput frame(void* context, PrAppWindow* window, const PrAppFrame* f) {
     prDrawPresenterWait(e.gpu.presenter);
     prTextureCacheSetTime(e.textures, f->time);
     beginFrame(e, f);
-    e.chrome = prKitWindowFromAppFrame(f, window, PrAppWindowDecoration_System);
     PrUiFrameDesc desc = prUiFrameDescFromAppFrame(f);
     prUiFrame(e.ui, &desc, build, &e);
     if (needsFrame(e))
@@ -1172,9 +1363,7 @@ PrAppOutput frame(void* context, PrAppWindow* window, const PrAppFrame* f) {
     // else holds.
     prTextureCacheTrim(e.textures);
     PrAppOutput output = prUiOutput(e.ui);
-    double next = prTextureCacheNextFrame(e.textures);
-    if (next != 0 && (output.frameTime == 0 || next < output.frameTime))
-        output.frameTime = next;
+    output.frameTime = prClockTimeEarliest(output.frameTime, prTextureCacheNextFrame(e.textures));
     return output;
 }
 
@@ -1214,20 +1403,36 @@ void capture(void* context, PrAppCapturedFn captured, void* capturedContext) {
         captured(capturedContext, PrPixelView{});
 }
 
-// Creates the host, the pool, the codecs and the pictures that the image samples stream, the texture cache and the
-// glyph decoder, the fonts, the layout tree, the compositor, the UI context and the kit of the controls, the stream,
-// which renders its text in the same fonts and shaper, and the window, whose first frame creates the GPU device.
+// Creates the file system and the resources, the host, the pool, the codecs and the pictures that the image samples
+// stream, the texture cache and the glyph decoder, the fonts, the layout tree, the compositor, the UI context and the
+// kit of the controls, the stream, which renders its text in the same fonts and shaper, and the window, whose first
+// frame creates the GPU device.
 bool start(void* context, PrApp* app) {
     Example& e = exampleOf(context);
     e.app = app;
+    e.files = prFileSystemCreate(PrFileBackend_Default);
+    if (e.files == nullptr) {
+        printError("incremental: the build has no file system\n");
+        prAppExit(app, 1);
+        return false;
+    }
+    e.clock = prAppClock(app);
+    e.resources = prResourcesCreate(PrResourceBackend_Default);
+    if (e.resources == nullptr) {
+        printError("incremental: the program has no resources\n");
+        prAppExit(app, 1);
+        return false;
+    }
     e.compress = prCompressCodecSetCreateDefault();
     e.commands = prCommandRegistryCreate();
-    e.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default) : nullptr;
+    e.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default, e.clock) : nullptr;
     PrAppHostDesc hostDesc{
         .app = app,
+        .clock = e.clock,
         .name = "incremental",
         .commands = e.commands,
         .net = e.net,
+        .files = e.files,
         .compress = e.compress,
     };
     e.host = prAppHostCreate(&hostDesc);
@@ -1240,13 +1445,17 @@ bool start(void* context, PrApp* app) {
         e.formats = prTextureFormatSetCreate(&format, 1);
         Stream& s = e.stream;
         s.formats = e.formats;
-        s.images[Sample_BaselineJpeg] = resourceOr("pictures/baseline.jpg", "pictures/small/baseline.jpg");
-        s.images[Sample_ProgressiveJpeg] = resourceOr("pictures/progressive.jpg", "pictures/small/progressive.jpg");
+        s.images[Sample_BaselineJpeg] = resourceOr(e.resources, "pictures/baseline.jpg", "pictures/small/baseline.jpg");
+        s.images[Sample_ProgressiveJpeg] =
+            resourceOr(e.resources, "pictures/progressive.jpg", "pictures/small/progressive.jpg");
         s.images[Sample_Png] = photoPng(e.compress, e.images, s.images[Sample_BaselineJpeg], false);
         s.images[Sample_InterlacedPng] = photoPng(e.compress, e.images, s.images[Sample_BaselineJpeg], true);
-        s.images[Sample_Gif] = resourceOr("pictures/wave.gif", "pictures/small/cycle.gif");
+        s.images[Sample_Gif] = resourceOr(e.resources, "pictures/wave.gif", "pictures/small/cycle.gif");
+        s.images[Sample_Movie] = resourceOr(e.resources, "movie/movie.mp4", "movie/small/movie.mp4");
         if (!e.rateGiven)
             s.rate = rateOf(s, s.sample);
+        if (s.sample == Sample_Movie)
+            s.chunk = kMovieChunk;
     }
     // If an image arrives after a frame was drawn without it, the cache wakes the application, and the Wake event
     // requests a frame.
@@ -1254,10 +1463,20 @@ bool start(void* context, PrApp* app) {
     texturesDesc.arrived = [](void* PR_NULLABLE context) { prAppWake(static_cast<PrApp*>(context)); };
     texturesDesc.arrivedContext = e.app;
     e.textures = prTextureCacheCreate(&texturesDesc);
+    // The movie's video decodes on the device that the cache realizes on, with the platform's codec beside it.
+    e.stream.clock = e.clock;
+    e.stream.textures = e.textures;
+    e.stream.codec = prMediaCodecCreate(PrMediaCodecBackend_Default);
+    // A run under automation, which captures the window, makes no sound.
+    if (!prAppHostAutomationRequested()) {
+        e.audioOutput = prAudioOutputCreate(PrAudioOutputBackend_Default, PrAudioFormat{48000, 2}, e.clock);
+        e.mixer = e.audioOutput != nullptr ? prAudioMixerCreate(e.audioOutput) : nullptr;
+        e.stream.mixer = e.mixer;
+    }
     e.glyphs = prSvgGlyphDecoderCreate(e.images, e.compress, e.textures);
     e.fonts = prFontSetCreate(nullptr);
     const PrFontBundle bundles[] = {PrFontBundle_Complete};
-    if (prFontBundleInstall(e.fonts, bundles, uint32_t(countOf(bundles))) == 0) {
+    if (prFontBundleInstall(e.fonts, e.resources, bundles, uint32_t(countOf(bundles))) == 0) {
         printError("incremental: the font bundles among its resources could not be installed\n");
         prAppExit(e.app, 1);
         return false;
@@ -1265,8 +1484,8 @@ bool start(void* context, PrApp* app) {
     e.shaper = prTextShaperCreate(PrTextShaperBackend_Default);
     PrLayoutTreeDesc treeDesc{.shaper = e.shaper};
     e.tree = prLayoutTreeCreate(&treeDesc);
-    // The compositor's clock is the monotonic clock in milliseconds, the clock that PrAppFrame::time counts in seconds.
-    PrLayoutCompositorDesc compositorDesc{.canvasFilled = true};
+    // The compositor runs on the application's clock, whose time PrAppFrame::time carries.
+    PrLayoutCompositorDesc compositorDesc{.clock = e.clock, .canvasFilled = true};
     e.compositor = prLayoutCompositorCreate(&compositorDesc);
     e.list = prDrawListCreate();
     PrUiDesc uiDesc{.tree = e.tree, .compositor = e.compositor};
@@ -1304,16 +1523,17 @@ void wake(void* context, PrApp*, const PrAppEvent* ev) {
         prAppWindowRequestFrame(e.window);
 }
 
-// Destroys what start and the frames created, in reverse order of creation. The device goes first, because nothing else
-// holds its objects.
+// Destroys what start and the frames created, in reverse order of creation. The device goes after everything that may
+// hold a movie's pictures, which are on it, and before the window that its swap chain presents to.
 void shutdown(void* context, PrApp*) {
     Example& e = exampleOf(context);
-    closeGpu(e);
     closeStream(e.stream);
+    prAudioMixerDestroy(e.mixer);
+    prAudioOutputDestroy(e.audioOutput);
+    prMediaCodecDestroy(e.stream.codec);
     prTextFontRelease(e.stream.font);
     prKitDestroy(e.kit);
     prUiDestroy(e.ui);
-    prAppWindowDestroy(e.window);
     prDrawListRelease(e.list);
     prLayoutCompositorDestroy(e.compositor);
     prLayoutTreeDestroy(e.tree);
@@ -1321,6 +1541,9 @@ void shutdown(void* context, PrApp*) {
     prFontSetDestroy(e.fonts);
     prDrawGlyphDecoderDestroy(e.glyphs);
     prTextureCacheDestroy(e.textures);
+    e.textures = nullptr;
+    closeGpu(e);
+    prAppWindowDestroy(e.window);
     prTextureFormatSetDestroy(e.formats);
     prImageCodecSetDestroy(e.images);
     prTaskPoolDestroy(e.pool);
@@ -1328,6 +1551,8 @@ void shutdown(void* context, PrApp*) {
     prCompressCodecSetDestroy(e.compress);
     prNetDestroy(e.net);
     prCommandRegistryDestroy(e.commands);
+    prResourcesDestroy(e.resources);
+    prFileSystemDestroy(e.files);
 }
 
 // Reads the sample, the rate and the size that the arguments choose into `example`. Returns false for an argument that

@@ -39,6 +39,7 @@
 #include "css/src/css_color_value.h"
 #include "css/src/css_computed.h"
 #include "css/src/css_counter_pass.h"
+#include "css/src/css_cross_fade.h"
 #include "css/src/css_filter.h"
 #include "css/src/css_font_face.h"
 #include "css/src/css_gradient.h"
@@ -49,9 +50,12 @@
 #include "css/src/css_math.h"
 #include "css/src/css_media.h"
 #include "css/src/css_object.h"
+#include "css/src/css_parser.h"
 #include "css/src/css_presentation_hooks.h"
 #include "css/src/css_presentation_page.h"
+#include "css/src/css_resize_observer.h"
 #include "css/src/css_root.h"
+#include "css/src/css_selection.h"
 #include "css/src/css_serialize.h"
 #include "css/src/css_shape.h"
 #include "css/src/css_unit.h"
@@ -64,6 +68,7 @@
 #include "dom/src/dom_node.h"
 #include "dom/src/dom_resource.h"
 #include "dom/src/dom_slot.h"
+#include "dom/src/dom_top_layer.h"
 #include "dom/src/dom_use.h"
 
 namespace pr_impl {
@@ -78,15 +83,26 @@ bool hasKeyword(CssValueRun run, PrCssKeyword keyword) {
     return false;
 }
 
+// Returns true if `node` is a keyword that is an operand of a calculation: the none of clamp(), or the size of a
+// calc-size() calculation. Any other keyword of a math function, as round()'s strategy, is an argument of its own.
+bool isOperandKeyword(const CssValueNode& node) {
+    if (node.kind != PrCssValueKind_Keyword)
+        return false;
+    PrCssKeyword keyword = cssValueKeyword(&node);
+    return keyword == PrCssKeyword_None || keyword == PrCssKeyword_Size;
+}
+
 // Appends the node at `index` of a computed calculation tree, and the nodes of its operands, to `out` as layout
-// calculation nodes. Returns false for a node that layout calculations cannot hold.
+// calculation nodes. The `size` of a calc-size() calculation is a PrLayoutCalcLeaf_Size leaf. Returns false for a node
+// that layout calculations cannot hold.
 bool calcNodes(CssValueRun run, uint32_t index, RawArray<PrLayoutCalcNode>& out) {
     const CssValueNode* value = &run.values[index];
     auto leaf = [&](PrLayoutCalcLeaf kind, double number) {
         out.push(prLayoutCalcLeaf(kind, number));
         return true;
     };
-    // Appends an operation, then the operands among the node's children, skipping commas and keywords.
+    // Appends an operation, then the operands among the node's children, skipping commas and the keywords that are not
+    // operands.
     auto operation = [&](PrLayoutCalcOp op) {
         uint32_t at = out.count;
         out.push(prLayoutCalcOperation(op, 0));
@@ -94,8 +110,8 @@ bool calcNodes(CssValueRun run, uint32_t index, RawArray<PrLayoutCalcNode>& out)
         CssValueRun children = cssValueChildren(run, index);
         for (uint32_t i = 0; i < children.count; i = i + children.values[i].next) {
             const CssValueNode& child = children.values[i];
-            if (child.kind == PrCssValueKind_Literal ||
-                    (child.kind == PrCssValueKind_Keyword && cssValueKeyword(&child) != PrCssKeyword_None))
+            bool argument = child.kind == PrCssValueKind_Keyword && !isOperandKeyword(child);
+            if (child.kind == PrCssValueKind_Literal || argument)
                 continue;
             if (!calcNodes(children, i, out))
                 return false;
@@ -117,6 +133,8 @@ bool calcNodes(CssValueRun run, uint32_t index, RawArray<PrLayoutCalcNode>& out)
             return scale != 0 && leaf(PrLayoutCalcLeaf_Px, cssUnitToCanonical(value->number, value->unit));
         }
         case PrCssValueKind_Keyword:
+            if (cssValueKeyword(value) == PrCssKeyword_Size)
+                return leaf(PrLayoutCalcLeaf_Size, 0);
             return cssValueKeyword(value) == PrCssKeyword_None && leaf(PrLayoutCalcLeaf_None, 0);
         case PrCssValueKind_Calc:
             switch (value->aux & CssValueAuxFlag_CalcOperator) {
@@ -129,7 +147,7 @@ bool calcNodes(CssValueRun run, uint32_t index, RawArray<PrLayoutCalcNode>& out)
             PrCssKeyword strategy = PrCssKeyword_Nearest;
             CssValueRun children = cssValueChildren(run, index);
             for (uint32_t i = 0; i < children.count; i = i + children.values[i].next) {
-                if (children.values[i].kind == PrCssValueKind_Keyword)
+                if (children.values[i].kind == PrCssValueKind_Keyword && !isOperandKeyword(children.values[i]))
                     strategy = cssValueKeyword(&children.values[i]);
             }
             switch (cssMathFunction(cssValueKeyword(value))) {
@@ -141,6 +159,18 @@ bool calcNodes(CssValueRun run, uint32_t index, RawArray<PrLayoutCalcNode>& out)
                 case CssValueDef_RemFn:     return operation(PrLayoutCalcOp_Rem);
                 case CssValueDef_AbsFn:     return operation(PrLayoutCalcOp_Abs);
                 case CssValueDef_SignFn:    return operation(PrLayoutCalcOp_Sign);
+                case CssValueDef_RandomFn: {
+                    // A computed random() has a `fixed` key, whose base is its first operand (prF64RangeAt). A step
+                    // left out is None.
+                    uint32_t at = out.count;
+                    if (!operation(PrLayoutCalcOp_Random))
+                        return false;
+                    if (out.data[at].count == 3) {
+                        out.push(prLayoutCalcLeaf(PrLayoutCalcLeaf_None, 0));
+                        out.data[at] = prLayoutCalcOperation(PrLayoutCalcOp_Random, 4);
+                    }
+                    return out.data[at].count == 4;
+                }
                 case CssValueDef_RoundFn:
                     if (strategy == PrCssKeyword_Up)
                         return operation(PrLayoutCalcOp_RoundUp);
@@ -158,10 +188,44 @@ bool calcNodes(CssValueRun run, uint32_t index, RawArray<PrLayoutCalcNode>& out)
     }
 }
 
+// Appends to `out` the calc-size() `run` of a computed value prepared (cssCalcSizeOf): its calculation, with what its
+// basis was substituted into it, and sets `basis` to the basis that it is left with. Returns false if the preparation
+// fails, or the calc-size() is more than layout calculations hold.
+bool calcSizeNodes(CssValueRun run, RawArray<PrLayoutCalcNode>& out, PrLayoutSizeBasis* basis) {
+    CssValuePool pool{};
+    CssMathScratch scratch{};
+    bool held = cssCalcSizeOf(&pool, run, &scratch);
+    if (held) {
+        CssValueRun prepared = cssValuePoolRun(&pool, CssValueSpan{0, pool.values.count});
+        const CssValueNode* given = &prepared.values[kCssCalcSizeBasis];
+        // A prepared basis is a keyword or 100%.
+        PrCssKeyword keyword = given->kind == PrCssValueKind_Keyword ? cssValueKeyword(given) : PrCssKeyword_Count;
+        switch (keyword) {
+            case PrCssKeyword_Any:        *basis = PrLayoutSizeBasis_Any; break;
+            case PrCssKeyword_Auto:       *basis = PrLayoutSizeBasis_Auto; break;
+            case PrCssKeyword_Stretch:    *basis = PrLayoutSizeBasis_Stretch; break;
+            case PrCssKeyword_MinContent: *basis = PrLayoutSizeBasis_MinContent; break;
+            case PrCssKeyword_MaxContent: *basis = PrLayoutSizeBasis_MaxContent; break;
+            case PrCssKeyword_FitContent: *basis = PrLayoutSizeBasis_FitContent; break;
+            case PrCssKeyword_Content:    *basis = PrLayoutSizeBasis_Content; break;
+            default:                      held = false; break;
+        }
+        if (given->kind == PrCssValueKind_Percentage) {
+            *basis = PrLayoutSizeBasis_Percent;
+            held = true;
+        }
+        held = held && calcNodes(prepared, kCssCalcSizeCalculation, out);
+    }
+    cssMathScratchReset(&scratch);
+    cssValuePoolReset(&pool);
+    return held;
+}
+
 // Returns a length in the form that layout takes: pixels, a percentage, a calculation of both, auto, none, stretch,
-// min-content, max-content or fit-content. A value that layout cannot hold is `fallback`, which the caller chooses from
-// the property's grammar, usually its initial value. Such a value is a calculation that layout calculations cannot
-// hold, a sizing function that layout does not support, such as fit-content(), or any other keyword.
+// min-content, max-content, fit-content or a calc-size(). A value that layout cannot hold is `fallback`, which the
+// caller chooses from the property's grammar, usually its initial value. Such a value is a calculation that layout
+// calculations cannot hold, a sizing function that layout does not support, such as fit-content(), or any other
+// keyword.
 PrLayoutLength lengthOf(PrCssPresentation* r, CssValueRun run, PrLayoutLength fallback) {
     switch (cssValueRunFirstKeyword(run)) {
         case PrCssKeyword_Auto: return prLayoutLengthAuto();
@@ -176,6 +240,13 @@ PrLayoutLength lengthOf(PrCssPresentation* r, CssValueRun run, PrLayoutLength fa
     if (run.count == 0)
         return fallback;
     const CssValueNode* value = &run.values[0];
+    if (value->kind == PrCssValueKind_Function && cssValueKeyword(value) == PrCssKeyword_CalcSize) {
+        r->calc.clear();
+        PrLayoutSizeBasis basis = PrLayoutSizeBasis_None;
+        if (!calcSizeNodes(run, r->calc, &basis))
+            return fallback;
+        return prLayoutLengthInternSize(r->tree, basis, r->calc.data, r->calc.count);
+    }
     if (value->kind == PrCssValueKind_Percentage)
         return prLayoutLengthPercent(float(value->number));
     if (value->kind != PrCssValueKind_Math) {
@@ -227,6 +298,9 @@ PrLayoutDisplay displayOf(CssValueRun run) {
     switch (cssValueRunFirstKeyword(run)) {
         case PrCssKeyword_InlineFlex: return PrLayoutDisplay_InlineFlex;
         case PrCssKeyword_Flex: return PrLayoutDisplay_Flex;
+        // A legacy box lays out as a flex container (compat/#css-keyword-mappings, flexOf).
+        case PrCssKeyword_WebkitInlineBox: return PrLayoutDisplay_InlineFlex;
+        case PrCssKeyword_WebkitBox: return PrLayoutDisplay_Flex;
         case PrCssKeyword_InlineGrid: return PrLayoutDisplay_InlineGrid;
         case PrCssKeyword_Grid: return PrLayoutDisplay_Grid;
         case PrCssKeyword_Table: return PrLayoutDisplay_Table;
@@ -251,17 +325,31 @@ PrLayoutDisplay displayOf(CssValueRun run) {
     return PrLayoutDisplay_Block;
 }
 
+// Returns true if size containment applies to a box of `display`, of a replaced element if `replaced` is set: not to a
+// box whose inner display is table, to an internal table box, which a caption is not, or to an inline box that is not
+// atomic (css-contain-2/#containment-size). A replaced element has no inner display, and one whose display is
+// layout-internal is laid out as inline.
+bool sizeContainable(PrLayoutDisplay display, bool replaced) {
+    if (replaced)
+        return true;
+    bool internal = prLayoutDisplayIsLayoutInternal(display) && display != PrLayoutDisplay_TableCaption;
+    return !internal && display != PrLayoutDisplay_Inline && display != PrLayoutDisplay_Table &&
+        display != PrLayoutDisplay_InlineTable;
+}
+
 // Returns the alignment that a computed alignment property names (css-align-3/#alignment-values), with its overflow
 // position. Returns `otherwise` if the keywords name no alignment that a flex container reads.
 PrLayoutAlignment alignmentOf(CssValueRun run, PrLayoutAlignment otherwise) {
     PrLayoutAlignment value = otherwise;
     uint32_t flags = 0;
     bool last = false;
+    bool legacy = false;
     for (uint32_t i = 0; i < run.count; i += run.values[i].next) {
         if (run.values[i].kind != PrCssValueKind_Keyword)
             continue;
         switch (cssValueKeyword(&run.values[i])) {
             case PrCssKeyword_Safe: flags |= PrLayoutAlignmentFlag_Safe; break;
+            case PrCssKeyword_Legacy: legacy = true; break;
             case PrCssKeyword_Unsafe: flags |= PrLayoutAlignmentFlag_Unsafe; break;
             case PrCssKeyword_Last: last = true; break;
             case PrCssKeyword_Baseline:
@@ -285,14 +373,23 @@ PrLayoutAlignment alignmentOf(CssValueRun run, PrLayoutAlignment otherwise) {
             default: break;
         }
     }
+    // Legacy with a position passes its alignment to descendants whose own value is plain legacy, which the cascade has
+    // computed to it.
+    if (legacy && value != otherwise)
+        flags |= PrLayoutAlignmentFlag_Legacy;
     return PrLayoutAlignment(value | flags);
 }
 
-// Returns the number that a computed flex-grow or flex-shrink holds.
+// Returns the number that a computed flex-grow or flex-shrink holds, in a float's range. A factor past it, written as a
+// number or the sum of an animation, is the largest finite one, as an infinite calculation is
+// (css-values-4/#calc-ieee). NaN, which an animation may give, is 0.
 float factorOf(CssValueRun run, float otherwise) {
     bool number = run.count == 1 &&
         (run.values[0].kind == PrCssValueKind_Number || run.values[0].kind == PrCssValueKind_Integer);
-    return number ? float(run.values[0].number) : otherwise;
+    if (!number)
+        return otherwise;
+    double factor = run.values[0].number;
+    return prF64IsNan(factor) ? 0 : float(prF64Clamp(factor, -double(kPrF32Max), double(kPrF32Max)));
 }
 
 // Sets the preferred aspect ratio of `box` from a computed aspect-ratio (css-sizing-4/#aspect-ratio). The ratio is the
@@ -638,36 +735,86 @@ PrLayoutGridStyle gridOf(PrCssPresentation* r, const CssComputedStyle* style) {
     return grid;
 }
 
-// Returns the flex group that a computed style projects onto (css-flexbox-2, css-align-3, css-gaps-1).
+// Sets the container properties of the flex group of a legacy box from its -webkit-box properties
+// (compat/#css-property-mappings): it lays its items out on one line, along the axis that -webkit-box-orient names, in
+// the order that -webkit-box-direction gives, packed as -webkit-box-pack says and aligned as -webkit-box-align says.
+// Its flex and gap properties do not apply.
+void setLegacyBox(PrLayoutFlexStyle& flex, const CssComputedStyle* style) {
+    PrCssKeyword orient = cssComputedFirstKeyword(style, PrCssProperty_WebkitBoxOrient);
+    bool column = orient == PrCssKeyword_Vertical || orient == PrCssKeyword_BlockAxis;
+    bool reverse = cssComputedFirstKeyword(style, PrCssProperty_WebkitBoxDirection) == PrCssKeyword_Reverse;
+    if (column)
+        flex.direction = reverse ? PrLayoutFlexDirection_ColumnReverse : PrLayoutFlexDirection_Column;
+    else
+        flex.direction = reverse ? PrLayoutFlexDirection_RowReverse : PrLayoutFlexDirection_Row;
+    switch (cssComputedFirstKeyword(style, PrCssProperty_WebkitBoxPack)) {
+        case PrCssKeyword_End: flex.justifyContent = PrLayoutAlignment_FlexEnd; break;
+        case PrCssKeyword_Center: flex.justifyContent = PrLayoutAlignment_Center; break;
+        case PrCssKeyword_Justify: flex.justifyContent = PrLayoutAlignment_SpaceBetween; break;
+        default: flex.justifyContent = PrLayoutAlignment_FlexStart; break;
+    }
+    switch (cssComputedFirstKeyword(style, PrCssProperty_WebkitBoxAlign)) {
+        case PrCssKeyword_Start: flex.alignItems = PrLayoutAlignment_FlexStart; break;
+        case PrCssKeyword_End: flex.alignItems = PrLayoutAlignment_FlexEnd; break;
+        case PrCssKeyword_Center: flex.alignItems = PrLayoutAlignment_Center; break;
+        case PrCssKeyword_Baseline: flex.alignItems = PrLayoutAlignment_Baseline; break;
+        default: flex.alignItems = PrLayoutAlignment_Stretch; break;
+    }
+}
+
+// Sets the item properties of the flex group of an item of a legacy box (compat/#css-property-mappings): it grows and
+// shrinks by its -webkit-box-flex from its automatic basis, in the order of its -webkit-box-ordinal-group. Its flex
+// properties do not apply.
+void setLegacyItem(PrLayoutFlexStyle& flex, const CssComputedStyle* style) {
+    float factor = factorOf(cssComputedValue(style, PrCssProperty_WebkitBoxFlex), 0);
+    flex.grow = factor;
+    flex.shrink = factor;
+    flex.basis = prLayoutLengthAuto();
+    CssValueRun group = cssComputedValue(style, PrCssProperty_WebkitBoxOrdinalGroup);
+    if (group.count == 1 && group.values[0].kind == PrCssValueKind_Integer)
+        flex.order = int32_t(prF64Min(group.values[0].number, double(INT32_MAX)));
+}
+
+// Returns the flex group that a computed style projects onto (css-flexbox-2, css-align-3, css-gaps-1). A legacy box and
+// its items take theirs from the legacy box model instead (setLegacyBox, setLegacyItem).
 PrLayoutFlexStyle flexOf(PrCssPresentation* r, const CssComputedStyle* style) {
     PrLayoutFlexStyle flex = prLayoutFlexStyleDefault();
-    switch (cssComputedFirstKeyword(style, PrCssProperty_FlexDirection)) {
-        case PrCssKeyword_RowReverse: flex.direction = PrLayoutFlexDirection_RowReverse; break;
-        case PrCssKeyword_Column: flex.direction = PrLayoutFlexDirection_Column; break;
-        case PrCssKeyword_ColumnReverse: flex.direction = PrLayoutFlexDirection_ColumnReverse; break;
-        default: flex.direction = PrLayoutFlexDirection_Row; break;
+    PrCssKeyword display = cssComputedFirstKeyword(style, PrCssProperty_Display);
+    if (display == PrCssKeyword_WebkitBox || display == PrCssKeyword_WebkitInlineBox) {
+        setLegacyBox(flex, style);
+    } else {
+        switch (cssComputedFirstKeyword(style, PrCssProperty_FlexDirection)) {
+            case PrCssKeyword_RowReverse: flex.direction = PrLayoutFlexDirection_RowReverse; break;
+            case PrCssKeyword_Column: flex.direction = PrLayoutFlexDirection_Column; break;
+            case PrCssKeyword_ColumnReverse: flex.direction = PrLayoutFlexDirection_ColumnReverse; break;
+            default: flex.direction = PrLayoutFlexDirection_Row; break;
+        }
+        switch (cssComputedFirstKeyword(style, PrCssProperty_FlexWrap)) {
+            case PrCssKeyword_Wrap: flex.wrap = PrLayoutFlexWrap_Wrap; break;
+            case PrCssKeyword_WrapReverse: flex.wrap = PrLayoutFlexWrap_WrapReverse; break;
+            default: flex.wrap = PrLayoutFlexWrap_NoWrap; break;
+        }
+        // A gap is normal or a length. A gap of normal is zero in a flex container (css-gaps-1/#valdef-row-gap-normal).
+        flex.rowGap = fixedLengthOf(r, cssComputedValue(style, PrCssProperty_RowGap), prLayoutLengthNormal());
+        flex.columnGap = fixedLengthOf(r, cssComputedValue(style, PrCssProperty_ColumnGap), prLayoutLengthNormal());
+        flex.justifyContent =
+            alignmentOf(cssComputedValue(style, PrCssProperty_JustifyContent), PrLayoutAlignment_Normal);
+        flex.alignItems = alignmentOf(cssComputedValue(style, PrCssProperty_AlignItems), PrLayoutAlignment_Normal);
+        flex.alignContent = alignmentOf(cssComputedValue(style, PrCssProperty_AlignContent), PrLayoutAlignment_Normal);
     }
-    switch (cssComputedFirstKeyword(style, PrCssProperty_FlexWrap)) {
-        case PrCssKeyword_Wrap: flex.wrap = PrLayoutFlexWrap_Wrap; break;
-        case PrCssKeyword_WrapReverse: flex.wrap = PrLayoutFlexWrap_WrapReverse; break;
-        default: flex.wrap = PrLayoutFlexWrap_NoWrap; break;
+    if ((style->flags & CssStyleFlag_LegacyItem) != 0) {
+        setLegacyItem(flex, style);
+    } else {
+        flex.grow = factorOf(cssComputedValue(style, PrCssProperty_FlexGrow), 0);
+        flex.shrink = factorOf(cssComputedValue(style, PrCssProperty_FlexShrink), 1);
+        // Flex layout sizes a basis of content, or any size that a width takes.
+        CssValueRun basis = cssComputedValue(style, PrCssProperty_FlexBasis);
+        bool content = cssValueRunFirstKeyword(basis) == PrCssKeyword_Content;
+        flex.basis = content ? prLayoutLengthContent() : lengthOf(r, basis, prLayoutLengthAuto());
+        CssValueRun order = cssComputedValue(style, PrCssProperty_Order);
+        if (order.count == 1 && order.values[0].kind == PrCssValueKind_Integer)
+            flex.order = int32_t(order.values[0].number);
     }
-    flex.grow = factorOf(cssComputedValue(style, PrCssProperty_FlexGrow), 0);
-    flex.shrink = factorOf(cssComputedValue(style, PrCssProperty_FlexShrink), 1);
-    // Flex layout sizes a basis of content, auto, a content-based size or a length. A stretch basis sizes as content.
-    CssValueRun basis = cssComputedValue(style, PrCssProperty_FlexBasis);
-    PrCssKeyword basisKeyword = cssValueRunFirstKeyword(basis);
-    bool content = basisKeyword == PrCssKeyword_Content || basisKeyword == PrCssKeyword_Stretch;
-    flex.basis = content ? prLayoutLengthContent() : lengthOf(r, basis, prLayoutLengthAuto());
-    CssValueRun order = cssComputedValue(style, PrCssProperty_Order);
-    if (order.count == 1 && order.values[0].kind == PrCssValueKind_Integer)
-        flex.order = int32_t(order.values[0].number);
-    // A gap is normal or a length. A gap of normal is zero in a flex container (css-gaps-1/#valdef-row-gap-normal).
-    flex.rowGap = fixedLengthOf(r, cssComputedValue(style, PrCssProperty_RowGap), prLayoutLengthNormal());
-    flex.columnGap = fixedLengthOf(r, cssComputedValue(style, PrCssProperty_ColumnGap), prLayoutLengthNormal());
-    flex.justifyContent = alignmentOf(cssComputedValue(style, PrCssProperty_JustifyContent), PrLayoutAlignment_Normal);
-    flex.alignItems = alignmentOf(cssComputedValue(style, PrCssProperty_AlignItems), PrLayoutAlignment_Normal);
-    flex.alignContent = alignmentOf(cssComputedValue(style, PrCssProperty_AlignContent), PrLayoutAlignment_Normal);
     flex.alignSelf = alignmentOf(cssComputedValue(style, PrCssProperty_AlignSelf), PrLayoutAlignment_Auto);
     flex.justifyItems = alignmentOf(cssComputedValue(style, PrCssProperty_JustifyItems), PrLayoutAlignment_Normal);
     flex.justifySelf = alignmentOf(cssComputedValue(style, PrCssProperty_JustifySelf), PrLayoutAlignment_Auto);
@@ -679,6 +826,97 @@ uint8_t linesOf(CssValueRun run) {
     if (run.count != 1 || run.values[0].kind != PrCssValueKind_Integer)
         return 2;
     return uint8_t(prF64Min(prF64Max(run.values[0].number, 1), 255));
+}
+
+// Returns where words hyphenate for a computed hyphens (css-text-4/#hyphens-property).
+PrTextHyphens hyphensOf(CssValueRun run) {
+    switch (cssValueRunFirstKeyword(run)) {
+        case PrCssKeyword_None: return PrTextHyphens_None;
+        case PrCssKeyword_Auto: return PrTextHyphens_Auto;
+        default: return PrTextHyphens_Manual;
+    }
+}
+
+// Returns the limits of a computed hyphenate-limit-chars (css-text-4/#propdef-hyphenate-limit-chars): the fewest
+// characters of a word, and before and after a hyphen, each auto or an integer. A missing second value is auto, and a
+// missing third is the second. Auto is zero. A count is at least one, which zero is the same as, since a word breaks
+// only between characters, and a count over 255 is 255.
+PrTextHyphenLimits hyphenLimitsOf(CssValueRun run) {
+    uint8_t limits[3] = {};
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < run.count && count < 3; i += run.values[i].next, ++count) {
+        const CssValueNode& value = run.values[i];
+        if (value.kind == PrCssValueKind_Integer)
+            limits[count] = uint8_t(prF64Min(prF64Max(value.number, 1), 255));
+    }
+    if (count == 2)
+        limits[2] = limits[1];
+    return PrTextHyphenLimits{.word = limits[0], .before = limits[1], .after = limits[2]};
+}
+
+// Returns the most lines in a row that a computed hyphenate-limit-lines lets end in a hyphen
+// (css-text-4/#hyphenate-line-limits): 255 for no-limit, and for a count over 255.
+uint8_t hyphenateLinesOf(CssValueRun run) {
+    if (run.count != 1 || run.values[0].kind != PrCssValueKind_Integer)
+        return 255;
+    return uint8_t(prF64Min(prF64Max(run.values[0].number, 0), 255));
+}
+
+// Returns which lines a computed hyphenate-limit-last keeps from ending in a hyphen
+// (css-text-4/#propdef-hyphenate-limit-last).
+PrLayoutHyphenateLast hyphenateLastOf(CssValueRun run) {
+    switch (cssValueRunFirstKeyword(run)) {
+        case PrCssKeyword_Always: return PrLayoutHyphenateLast_Always;
+        case PrCssKeyword_Column: return PrLayoutHyphenateLast_Column;
+        case PrCssKeyword_Page: return PrLayoutHyphenateLast_Page;
+        case PrCssKeyword_Spread: return PrLayoutHyphenateLast_Spread;
+        default: return PrLayoutHyphenateLast_None;
+    }
+}
+
+// Returns the string of a computed hyphenate-character (css-text-4/#hyphenate-character), interned, or
+// kPrLayoutStringNone for auto.
+PrLayoutString hyphenateCharacterOf(PrCssPresentation* r, CssValueRun run) {
+    if (run.count != 1 || run.values[0].kind != PrCssValueKind_String)
+        return kPrLayoutStringNone;
+    return prLayoutStringIntern(r->tree, cssValueText(run, run.values));
+}
+
+// Sets the box's continue and max-lines from the computed style (css-overflow-4/#continue, css-overflow-4/#max-lines).
+// -webkit-legacy collapses only the lines of a legacy box (CssStyleFlag_LegacyClamp), and is normal on any other. A
+// max-lines past the most that the box holds is that most.
+void setContinue(PrLayoutBoxStyle& box, const CssComputedStyle* style) {
+    PrLayoutContinue legacy = PrLayoutContinue_Normal;
+    if ((style->flags & CssStyleFlag_LegacyClamp) != 0)
+        legacy = PrLayoutContinue_Collapse;
+    switch (cssComputedFirstKeyword(style, PrCssProperty_Continue)) {
+        case PrCssKeyword_Collapse: box.continueMode = PrLayoutContinue_Collapse; break;
+        case PrCssKeyword_Discard: box.continueMode = PrLayoutContinue_Discard; break;
+        case PrCssKeyword_WebkitLegacy: box.continueMode = legacy; break;
+        default: box.continueMode = PrLayoutContinue_Normal; break;
+    }
+    if (box.continueMode == PrLayoutContinue_Normal)
+        return;
+    CssValueRun lines = cssComputedValue(style, PrCssProperty_MaxLines);
+    for (uint32_t i = 0; i < lines.count; i += lines.values[i].next) {
+        const CssValueNode& value = lines.values[i];
+        if (value.kind == PrCssValueKind_Keyword)
+            box.maxLinesAuto = 1;
+        else if (cssValueIsNumeric(value.kind) && value.number >= 1)
+            box.maxLines = value.number < 65535 ? uint16_t(value.number) : uint16_t(65535);
+    }
+}
+
+// Returns the block overflow ellipsis of a computed block-ellipsis (css-overflow-4/#block-ellipsis), interned: U+2026
+// for ellipsis, or the string, or kPrLayoutStringNone for no-ellipsis.
+PrLayoutString blockEllipsisOf(PrCssPresentation* r, CssValueRun run) {
+    if (run.count != 1)
+        return kPrLayoutStringNone;
+    if (cssValueIsKeyword(run.values, PrCssKeyword_Ellipsis))
+        return prLayoutStringIntern(r->tree, "\u2026");
+    if (run.values[0].kind != PrCssValueKind_String)
+        return kPrLayoutStringNone;
+    return prLayoutStringIntern(r->tree, cssValueText(run, run.values));
 }
 
 // Returns the break that a break-before or break-after value asks for (css-break-4/#break-between). A legacy
@@ -695,6 +933,7 @@ PrLayoutBreak breakOf(CssValueRun run, CssValueRun legacy) {
         case PrCssKeyword_Avoid: return PrLayoutBreak_Avoid;
         case PrCssKeyword_AvoidPage: return PrLayoutBreak_AvoidPage;
         case PrCssKeyword_AvoidColumn: return PrLayoutBreak_AvoidColumn;
+        case PrCssKeyword_AvoidRegion: return PrLayoutBreak_AvoidRegion;
         case PrCssKeyword_Always: return PrLayoutBreak_Always;
         case PrCssKeyword_All: return PrLayoutBreak_All;
         case PrCssKeyword_Page: return PrLayoutBreak_Page;
@@ -703,6 +942,7 @@ PrLayoutBreak breakOf(CssValueRun run, CssValueRun legacy) {
         case PrCssKeyword_Recto: return PrLayoutBreak_Recto;
         case PrCssKeyword_Verso: return PrLayoutBreak_Verso;
         case PrCssKeyword_Column: return PrLayoutBreak_Column;
+        case PrCssKeyword_Region: return PrLayoutBreak_Region;
         default: return PrLayoutBreak_Auto;
     }
 }
@@ -721,6 +961,7 @@ PrLayoutFragmentationStyle fragmentationOf(PrCssPresentation* r, const CssComput
         case PrCssKeyword_Avoid: fragmentation.breakInside = PrLayoutBreakInside_Avoid; break;
         case PrCssKeyword_AvoidPage: fragmentation.breakInside = PrLayoutBreakInside_AvoidPage; break;
         case PrCssKeyword_AvoidColumn: fragmentation.breakInside = PrLayoutBreakInside_AvoidColumn; break;
+        case PrCssKeyword_AvoidRegion: fragmentation.breakInside = PrLayoutBreakInside_AvoidRegion; break;
         default: break;
     }
     bool clone = cssComputedFirstKeyword(style, PrCssProperty_BoxDecorationBreak) == PrCssKeyword_Clone;
@@ -1311,6 +1552,13 @@ struct Presentation {
     bool placed;
 
     bool waitsForWheel;                             // the element has a wheel listener that is not passive
+
+    // The element's last remembered size (css-sizing-4/#last-remembered), in CSS px, in each logical axis that it
+    // remembers.
+    bool remembersInline;
+    bool remembersBlock;
+    double rememberedInline;
+    double rememberedBlock;
 };
 
 bool neverRendered(const PrDomElement* element);
@@ -1382,16 +1630,23 @@ bool containsInline(CssValueRun run) {
     return false;
 }
 
-// Returns the length of a computed contain-intrinsic-width or contain-intrinsic-height, or none
-// (css-sizing-4/#intrinsic-size-override). An auto before the length, which asks for the last remembered size, is left
-// out.
-PrLayoutLength containIntrinsicOf(PrCssPresentation* r, CssValueRun run) {
+// A computed contain-intrinsic-width or contain-intrinsic-height (css-sizing-4/#intrinsic-size-override): its length,
+// or none, and whether an auto before it asks for the last remembered size in its place.
+struct ContainIntrinsic {
+    PrLayoutLength length;
+    bool remembered;
+};
+
+ContainIntrinsic containIntrinsicOf(PrCssPresentation* r, CssValueRun run) {
+    ContainIntrinsic out{prLayoutLengthNone(), false};
     for (uint32_t i = 0; i < run.count; i += run.values[i].next) {
         const CssValueNode* value = &run.values[i];
-        if (!cssValueIsKeyword(value, PrCssKeyword_Auto) && !cssValueIsKeyword(value, PrCssKeyword_None))
-            return fixedLengthOf(r, cssValueSubtree(run, i), prLayoutLengthNone());
+        if (cssValueIsKeyword(value, PrCssKeyword_Auto))
+            out.remembered = true;
+        else if (!cssValueIsKeyword(value, PrCssKeyword_None))
+            out.length = fixedLengthOf(r, cssValueSubtree(run, i), prLayoutLengthNone());
     }
-    return prLayoutLengthNone();
+    return out;
 }
 
 // Returns true if `element` is a one-line text control, which has a part that holds its text (::field-content).
@@ -1414,11 +1669,23 @@ PrLayoutRenderedFlags renderedFlagsOf(const PrDomElement* element) {
     return flags;
 }
 
+// Returns `presentation` with the last remembered size of `element` (css-sizing-4/#last-remembered).
+Presentation remembering(Presentation presentation, const PrDomElement* PR_NULLABLE element) {
+    const DomElementState* state = element != nullptr ? element->state : nullptr;
+    if (state != nullptr) {
+        presentation.remembersInline = state->remembersInline;
+        presentation.remembersBlock = state->remembersBlock;
+        presentation.rememberedInline = state->rememberedInline;
+        presentation.rememberedBlock = state->rememberedBlock;
+    }
+    return presentation;
+}
+
 // Returns the presentation of an element that is neither the root nor the body.
 Presentation presentationOf(const PrDomNode* node) {
     const PrDomElement* element = domElementFromNode(node);
     CssBoxTraits traits = traitsOf(node);
-    return Presentation{
+    return remembering(Presentation{
         .buttonLayout = traits.kind == CssBoxKind_Button,
         .replaced = traits.kind == CssBoxKind_Replaced,
         .spans = (traits.flags & CssBoxTraitFlag_Spans) != 0,
@@ -1427,7 +1694,7 @@ Presentation presentationOf(const PrDomNode* node) {
         .characters = traits.characters,
         .placed = element != nullptr && isForeignRoot(element),
         .waitsForWheel = element != nullptr && domHasBlockingWheelListener(element),
-    };
+    }, element);
 }
 
 // Makes a box fill its containing block, in place of where its own position, margins and sizes would put it, as a
@@ -1542,6 +1809,17 @@ PrLayoutWhiteSpaceCollapse whiteSpaceCollapseOf(CssValueRun run) {
         case PrCssKeyword_PreserveSpaces: return PrLayoutWhiteSpaceCollapse_PreserveSpaces;
         case PrCssKeyword_BreakSpaces: return PrLayoutWhiteSpaceCollapse_BreakSpaces;
         default: return PrLayoutWhiteSpaceCollapse_Collapse;
+    }
+}
+
+// Returns the layout's text-wrap-style for `keyword` (css-text-4/#text-wrap-style). Avoid-short-last-line is what
+// pretty does. Stable breaks each line without regard to the lines after it, as auto does.
+PrLayoutTextWrapStyle textWrapStyleOf(PrCssKeyword keyword) {
+    switch (keyword) {
+        case PrCssKeyword_Balance: return PrLayoutTextWrapStyle_Balance;
+        case PrCssKeyword_Pretty:
+        case PrCssKeyword_AvoidShortLastLine: return PrLayoutTextWrapStyle_Pretty;
+        default: return PrLayoutTextWrapStyle_Auto;
     }
 }
 
@@ -1875,29 +2153,42 @@ void gradientOf(PrCssPresentation* r, CssValueRun run, uint32_t index, const Col
 }
 
 bool imageLayerOf(PrCssPresentation* r, CssValueRun image, const ColorTarget& target,
-    CssPresentationImageDrawing drawing, PrLayoutBackgroundLayer& layer);
+    CssPresentationImageDrawing drawing, PrLayoutBackgroundLayer& layer, CssPresentationImageSpans* spans);
 bool filterItemsOf(PrCssPresentation* r, CssValueRun run, const CssColorContext& colors, RawArray<PrLayoutFilter>& out,
     RawArray<PrLayoutSource>& sources);
 void releaseSource(const PrLayoutSource& source);
 
-// Returns where the gradient stops and filter items of the image that is resolved next start in the presentation's
-// scratch arrays.
+// Returns where the gradient stops, filter items and cross-fade items of the image that is resolved next start in the
+// presentation's scratch arrays.
 CssPresentationImageSpans imageSpansOf(const PrCssPresentation* r) {
-    return CssPresentationImageSpans{.stops = r->backgroundStops.count, .filters = r->imageFilters.count};
+    return CssPresentationImageSpans{
+        .stops = r->backgroundStops.count,
+        .filters = r->imageFilters.count,
+        .items = r->crossFadeItems.count,
+    };
 }
 
-// Points the gradient stops and the filter items of `layer` into the presentation's scratch arrays, where `spans` says
-// they start.
-void pointImage(PrCssPresentation* r, PrLayoutBackgroundLayer& layer, CssPresentationImageSpans spans) {
-    if (layer.kind == PrLayoutImageKind_Gradient)
-        layer.gradient.stops = r->backgroundStops.data + spans.stops;
-    layer.filters = layer.filterCount != 0 ? r->imageFilters.data + spans.filters : nullptr;
+// Points the gradient stops, filter items and cross-fade items of `image` into the presentation's scratch arrays, where
+// `spans` says they start, and the images of its cross-fade items where theirs start.
+void pointImage(PrCssPresentation* r, PrLayoutBackgroundLayer& image, CssPresentationImageSpans spans) {
+    if (image.kind == PrLayoutImageKind_Gradient)
+        image.gradient.stops = r->backgroundStops.data + spans.stops;
+    image.filters = image.filterCount != 0 ? r->imageFilters.data + spans.filters : nullptr;
+    if (image.kind != PrLayoutImageKind_CrossFade)
+        return;
+    PrLayoutCrossFadeItem* items = image.crossFade.itemCount != 0 ? r->crossFadeItems.data + spans.items : nullptr;
+    image.crossFade.items = items;
+    for (uint32_t i = 0; i < image.crossFade.itemCount; ++i)
+        pointImage(r, items[i].image, r->crossFadeSpans.data[spans.items + i]);
 }
 
-// Empties the presentation's scratch arrays of images: gradient stops, filter items and the sources that they name.
+// Empties the presentation's scratch arrays of images: gradient stops, filter items, cross-fade items and the sources
+// that the filter items name.
 void clearImages(PrCssPresentation* r) {
     r->backgroundStops.clear();
     r->imageFilters.clear();
+    r->crossFadeItems.clear();
+    r->crossFadeSpans.clear();
     PR_ASSERT(r->imageSources.count == 0);
 }
 
@@ -1939,13 +2230,42 @@ bool isFilterImage(CssValueRun image) {
     return image.count != 0 && cssValueIsFunction(image.values, PrCssKeyword_Filter);
 }
 
-// Returns the position of the comma that ends the input of the computed filter() `image`.
-uint32_t filterInputEnd(CssValueRun image) {
-    uint32_t end = image.values[0].next;
-    uint32_t comma = 1;
-    while (comma < end && !cssValueIsLiteral(&image.values[comma], ','))
-        comma += image.values[comma].next;
+// Returns true if `image` is a computed image-set() (css-images-4/#image-set-notation).
+bool isImageSet(CssValueRun image) {
+    return image.count != 0 && cssValueIsFunction(image.values, PrCssKeyword_ImageSet);
+}
+
+// Returns true if `image` is a computed cross-fade() (css-images-4/#cross-fade-function).
+bool isCrossFade(CssValueRun image) {
+    return image.count != 0 && cssValueIsFunction(image.values, PrCssKeyword_CrossFade);
+}
+
+// Returns the position of the comma that ends the argument of the function `run` that starts at `begin`, or the end of
+// the function's arguments if no comma does.
+uint32_t argumentEnd(CssValueRun run, uint32_t begin) {
+    uint32_t end = run.values[0].next;
+    uint32_t comma = begin;
+    while (comma < end && !cssValueIsLiteral(&run.values[comma], ','))
+        comma += run.values[comma].next;
     return comma;
+}
+
+// Writes to `out` the URL of the computed <url> `run`, or of the <string> that stands for one as filter()'s input does.
+// Returns false for any other value.
+bool imageUrlOf(CssValueRun run, PrStringView* out) {
+    if (run.count != 0 && run.values[0].kind == PrCssValueKind_String) {
+        *out = cssValueText(run, run.values);
+        return true;
+    }
+    return run.count != 0 && urlOf(run, out);
+}
+
+// Returns true if `image` is a computed image() of a color alone, a solid-color image (css-images-4/#image-notation),
+// rather than of an image source (css-images-5/#image-notation).
+bool isColorImage(CssValueRun image) {
+    PrStringView url{};
+    return image.count > 1 && cssValueIsFunction(image.values, PrCssKeyword_Image) &&
+        image.values[0].next == 1 + image.values[1].next && !imageUrlOf(cssValueSubtree(image, 1), &url);
 }
 
 // Sets the image of `layer` from the computed filter() `image`: its input, an image or a string that is the URL of one,
@@ -1953,15 +2273,15 @@ uint32_t filterInputEnd(CssValueRun image) {
 // list filtering nothing, as it does in the filter property (filter-effects-1/#FilterProperty). Returns false if the
 // input cannot be displayed.
 bool filteredImageOf(PrCssPresentation* r, CssValueRun image, const ColorTarget& target,
-        CssPresentationImageDrawing drawing, PrLayoutBackgroundLayer& layer) {
-    uint32_t comma = filterInputEnd(image);
+        CssPresentationImageDrawing drawing, PrLayoutBackgroundLayer& layer, CssPresentationImageSpans* spans) {
+    uint32_t comma = argumentEnd(image, 1);
     CssValueRun input = runBetween(image, 1, comma);
+    PrStringView reference{};
     bool shown;
-    if (input.count != 0 && input.values[0].kind == PrCssValueKind_String)
-        shown = loadedImageOf(r, cssValueText(input, input.values), drawing, layer,
-            target.context.environment.readsOutside);
+    if (imageUrlOf(input, &reference))
+        shown = loadedImageOf(r, reference, drawing, layer, target.context.environment.readsOutside);
     else
-        shown = imageLayerOf(r, input, target, drawing, layer);
+        shown = imageLayerOf(r, input, target, drawing, layer, spans);
     if (!shown)
         return false;
     uint32_t mark = r->imageFilters.count;
@@ -1971,15 +2291,176 @@ bool filteredImageOf(PrCssPresentation* r, CssValueRun image, const ColorTarget&
     return true;
 }
 
-// Sets the image of `layer` from a computed <image>: the URL of an image, a gradient, or filter() of one. Appends a
-// gradient's stops and a filter list's items to the presentation's scratch arrays, which pointImage points the layer
-// at, and the sources that the items name to `imageSources`, which releaseImageSources releases. Returns false if the
-// image cannot be displayed, now or ever: an image that has not loaded, that failed to load, or of a kind that the
-// engine does not draw. When the image loads, the box projects again.
+// An option of a computed image-set() (css-images-4/#image-set-notation): its image, its resolution in dppx, and the
+// string of its type(), or the null view if it has none.
+struct ImageSetOption {
+    CssValueRun image;
+    double resolution;
+    PrStringView type;
+};
+
+// Returns the option of the computed image-set() `set` from `begin` to `end`. Computing gives every option a
+// resolution.
+ImageSetOption imageSetOptionOf(CssValueRun set, uint32_t begin, uint32_t end) {
+    ImageSetOption option{.image = cssValueSubtree(set, begin), .resolution = 1};
+    for (uint32_t i = begin + set.values[begin].next; i < end; i += set.values[i].next) {
+        const CssValueNode* value = &set.values[i];
+        double dppx = 0;
+        if (cssValueIsFunction(value, PrCssKeyword_Type)) {
+            if (value->next > 1 && value[1].kind == PrCssValueKind_String)
+                option.type = cssValueText(set, &value[1]);
+        } else if (cssMathTo(set, i, PrCssUnit_Dppx, &dppx)) {
+            option.resolution = dppx;
+        }
+    }
+    return option;
+}
+
+// Writes to `out` the option of the computed image-set() `set` that the display chooses
+// (css-images-4/#image-set-notation). An option whose type() names a type that the browsing context does not decode is
+// left out. Of the rest, the option with the lowest resolution at least the display's pixel ratio is chosen, as an img
+// chooses from its srcset (html/#select-an-image-source), or else the one with the highest resolution. Of options of
+// one resolution, the first is chosen, as the others are left out. Sets `readsOutside` if the choice read the pixel
+// ratio. Returns false if every option is left out, which makes the image-set() an invalid image.
+bool chosenOptionOf(PrCssPresentation* r, CssValueRun set, ImageSetOption* out, bool* PR_NULLABLE readsOutside) {
+    const DomDocumentHost* host = r->document->host;
+    double ratio = double(cssMediaEnvironmentPixelRatio(r->document->media));
+    uint32_t end = set.values[0].next;
+    uint32_t kept = 0;
+    bool above = false;
+    for (uint32_t begin = 1; begin < end;) {
+        uint32_t comma = argumentEnd(set, begin);
+        ImageSetOption option = imageSetOptionOf(set, begin, comma);
+        begin = comma + 1;
+        bool decoded = option.type.data == nullptr || (host != nullptr && host->decodesImageType != nullptr &&
+            host->decodesImageType(host->context, option.type));
+        if (!decoded)
+            continue;
+        bool enough = option.resolution >= ratio;
+        bool better = kept == 0 || (enough && !above) || (enough && option.resolution < out->resolution) ||
+            (!enough && !above && option.resolution > out->resolution);
+        if (better) {
+            *out = option;
+            above = enough;
+        }
+        ++kept;
+    }
+    if (kept > 1 && readsOutside != nullptr)
+        *readsOutside = true;
+    return kept != 0;
+}
+
+// Returns `natural` with its dimensions divided by `resolution`, in image pixels per px.
+PrLayoutNaturalSize atResolution(PrLayoutNaturalSize natural, double resolution) {
+    if (natural.width.raw >= 0)
+        natural.width = prLayoutUnitFromPx(float(double(prLayoutUnitToPx(natural.width)) / resolution));
+    if (natural.height.raw >= 0)
+        natural.height = prLayoutUnitFromPx(float(double(prLayoutUnitToPx(natural.height)) / resolution));
+    return natural;
+}
+
+// Sets the image of `layer` from the computed image-set() `set`: the image of the option that the display chooses. The
+// option's resolution is the natural resolution of a raster image, which divides its natural dimensions
+// (css-images-4/#image-set-notation). An option of no positive resolution, or none at all, is an invalid image, which
+// cannot be displayed.
+bool imageSetImageOf(PrCssPresentation* r, CssValueRun set, const ColorTarget& target,
+        CssPresentationImageDrawing drawing, PrLayoutBackgroundLayer& layer, CssPresentationImageSpans* spans) {
+    bool* readsOutside = target.context.environment.readsOutside;
+    ImageSetOption option{};
+    if (!chosenOptionOf(r, set, &option, readsOutside) || !(option.resolution > 0))
+        return false;
+    if (!imageLayerOf(r, option.image, target, drawing, layer, spans))
+        return false;
+    if (layer.kind == PrLayoutImageKind_Image)
+        layer.natural = atResolution(layer.natural, option.resolution);
+    return true;
+}
+
+// Sets `image` to a solid-color image of `color`, which has no natural dimensions: a gradient whose stops are all the
+// color, appended to the presentation's scratch array. Layout draws such a gradient as one fill.
+void solidImageOf(PrCssPresentation* r, PrColor color, float cap, PrLayoutBackgroundLayer& image) {
+    if (cap > 0)
+        color = prColorLimit(color, cap);
+    image.kind = PrLayoutImageKind_Gradient;
+    image.gradient = prLayoutGradientDefault();
+    image.gradient.stopCount = 2;
+    PrLayoutColorStop stop{.position = prLayoutLengthPercent(0), .color = prColor16FromColor(color)};
+    r->backgroundStops.push(stop);
+    stop.position = prLayoutLengthPercent(100);
+    r->backgroundStops.push(stop);
+}
+
+// Sets the image of `layer` from the computed cross-fade() `fade` (css-images-4/#cross-fade-function): an item for each
+// argument, a color as a solid-color image, with the argument's normalized percentage as its weight. An image that
+// cannot be displayed is an invalid image, transparent black with no natural dimensions (css-images-4/#invalid-image),
+// so it has no item, and its weight is left to transparent black. The natural dimensions are the averages of those of
+// the images that have both, weighted by their percentages (css-images-4/#cross-fade-sizing). The items, and where
+// their stops, filter items and items start, are appended to the presentation's scratch arrays once every item's image
+// is resolved, and `spans` says where the cross-fade's own start.
+bool crossFadeImageOf(PrCssPresentation* r, CssValueRun fade, const ColorTarget& target,
+        CssPresentationImageDrawing drawing, PrLayoutBackgroundLayer& layer, CssPresentationImageSpans* spans) {
+    RawArray<CssCrossFadeArgument> arguments;
+    cssCrossFadeArguments(fade, arguments);
+    cssCrossFadeNormalize(arguments);
+    RawArray<PrLayoutCrossFadeItem> items;
+    RawArray<CssPresentationImageSpans> itemSpans;
+    double width = 0;
+    double height = 0;
+    double weights = 0;
+    for (const CssCrossFadeArgument& argument : arguments) {
+        PrLayoutCrossFadeItem item{.image = prLayoutBackgroundLayerDefault(), .weight = float(argument.percentage / 100)};
+        CssPresentationImageSpans at = imageSpansOf(r);
+        PrColor color{};
+        if (argument.image.count != 0 && cssResolveColor(argument.image, 0, target.context, &color)) {
+            solidImageOf(r, color, target.cap, item.image);
+        } else if (argument.image.count == 0 || !imageLayerOf(r, argument.image, target, drawing, item.image, &at)) {
+            continue;
+        } else {
+            item.image.limit = target.cap;
+            const PrLayoutNaturalSize& natural = item.image.natural;
+            bool sized = item.image.kind != PrLayoutImageKind_Gradient && natural.width.raw >= 0 && natural.height.raw >= 0;
+            if (sized) {
+                width += double(item.weight * prLayoutUnitToPx(natural.width));
+                height += double(item.weight * prLayoutUnitToPx(natural.height));
+                weights += double(item.weight);
+            }
+        }
+        items.push(item);
+        itemSpans.push(at);
+    }
+    layer.kind = PrLayoutImageKind_CrossFade;
+    layer.rendering = drawing.rendering;
+    layer.natural = prLayoutNaturalSizeNone();
+    if (weights > 0) {
+        layer.natural.width = prLayoutUnitFromPx(float(width / weights));
+        layer.natural.height = prLayoutUnitFromPx(float(height / weights));
+    }
+    *spans = imageSpansOf(r);
+    r->crossFadeItems.append(items.data, items.count);
+    r->crossFadeSpans.append(itemSpans.data, itemSpans.count);
+    layer.crossFade.itemCount = items.count;
+    layer.crossFade.items = nullptr;
+    arguments.reset();
+    items.reset();
+    itemSpans.reset();
+    return true;
+}
+
+// Sets the image of `layer` from a computed <image>: the URL of an image, a gradient, filter() of an image, the image
+// of the option of image-set() that the display chooses, the image that light-dark() picks, cross-fade() of images and
+// colors, or image() of a color. Appends a gradient's stops, a filter list's items and a cross-fade's items to the
+// presentation's scratch arrays, and writes to `spans` where the image's own start, which pointImage points the image
+// at once every image of the value is resolved. Appends the sources that the filter items name to `imageSources`, which
+// releaseImageSources releases. Returns false if the image cannot be displayed, now or ever: an image that has not
+// loaded, that failed to load, or of a kind that the engine does not draw. When the image loads, the box projects
+// again.
 bool imageLayerOf(PrCssPresentation* r, CssValueRun image, const ColorTarget& target,
-        CssPresentationImageDrawing drawing, PrLayoutBackgroundLayer& layer) {
+        CssPresentationImageDrawing drawing, PrLayoutBackgroundLayer& layer, CssPresentationImageSpans* spans) {
+    *spans = imageSpansOf(r);
     PrStringView reference{};
-    if (image.count != 0 && urlOf(image, &reference))
+    if (image.count == 0)
+        return false;
+    if (urlOf(image, &reference))
         return loadedImageOf(r, reference, drawing, layer, target.context.environment.readsOutside);
     if (cssIsGradient(image)) {
         layer.kind = PrLayoutImageKind_Gradient;
@@ -1987,50 +2468,73 @@ bool imageLayerOf(PrCssPresentation* r, CssValueRun image, const ColorTarget& ta
         return true;
     }
     if (isFilterImage(image))
-        return filteredImageOf(r, image, target, drawing, layer);
+        return filteredImageOf(r, image, target, drawing, layer, spans);
+    if (isImageSet(image))
+        return imageSetImageOf(r, image, target, drawing, layer, spans);
+    if (isCrossFade(image))
+        return crossFadeImageOf(r, image, target, drawing, layer, spans);
+    if (isColorImage(image)) {
+        PrColor color{};
+        if (!cssResolveColor(image, 1, target.context, &color))
+            return false;
+        solidImageOf(r, color, target.cap, layer);
+        return true;
+    }
+    if (cssValueIsFunction(image.values, PrCssKeyword_LightDark)) {
+        CssValueRun picked = schemeImageOf(image, target);
+        return cssValueRunFirstKeyword(picked) != PrCssKeyword_None && imageLayerOf(r, picked, target, drawing, layer, spans);
+    }
     return false;
 }
 
-// Returns true if a computed <image> is drawn by the engine rather than decoded: a gradient, or filter().
+// Returns true if a computed <image> is drawn by the engine rather than decoded: a gradient, filter(), image-set(),
+// cross-fade() or image() of a color.
 bool generatedImage(CssValueRun image) {
-    return cssIsGradient(image) || isFilterImage(image);
+    return cssIsGradient(image) || isFilterImage(image) || isImageSet(image) || isCrossFade(image) ||
+        isColorImage(image);
 }
 
-// Returns true if a computed <image> shows, or may once it loads: a gradient, an image that has not failed to load, or
-// filter() of one.
-bool imageShows(PrCssPresentation* r, CssValueRun image) {
-    PrStringView reference{};
-    if (urlOf(image, &reference)) {
-        CssPresentationImage* loaded = imageOf(r, reference);
-        return loaded != nullptr && loaded->state != CssPresentationImageState_Broken;
-    }
-    if (isFilterImage(image)) {
-        CssValueRun input = runBetween(image, 1, filterInputEnd(image));
-        if (input.count != 0 && input.values[0].kind == PrCssValueKind_String) {
-            CssPresentationImage* loaded = imageOf(r, cssValueText(input, input.values));
-            return loaded != nullptr && loaded->state != CssPresentationImageState_Broken;
-        }
-        return imageShows(r, input);
-    }
-    return cssIsGradient(image);
-}
-
-// Returns the natural dimensions of a generated image: none for a gradient, and its input's for filter()
-// (filter-effects-1/#FilterCSSImageValue).
-PrLayoutNaturalSize generatedNaturalOf(PrCssPresentation* r, CssValueRun image, CssPresentationImageDrawing drawing) {
-    if (!isFilterImage(image))
-        return prLayoutNaturalSizeNone();
-    CssValueRun input = runBetween(image, 1, filterInputEnd(image));
-    PrStringView reference{};
-    bool string = input.count != 0 && input.values[0].kind == PrCssValueKind_String;
-    if (string)
-        reference = cssValueText(input, input.values);
-    if (!string && !urlOf(input, &reference))
-        return generatedNaturalOf(r, input, drawing);
+// Returns true if the image that the url() `reference` names may show: it has not failed to load.
+bool referenceShows(PrCssPresentation* r, PrStringView reference) {
     CssPresentationImage* loaded = imageOf(r, reference);
-    if (loaded == nullptr || loaded->state != CssPresentationImageState_Loaded)
-        return prLayoutNaturalSizeNone();
-    return orientedSize(loaded->natural, loaded->image, drawing.oriented);
+    return loaded != nullptr && loaded->state != CssPresentationImageState_Broken;
+}
+
+// Returns true if a computed <image> shows, or may once it loads: a gradient, a cross-fade(), image() of a color, an
+// image that has not failed to load, filter() of one, or image-set() whose chosen option is one. Sets `readsOutside` if
+// an image-set()'s choice read the pixel ratio.
+bool imageShows(PrCssPresentation* r, CssValueRun image, bool* PR_NULLABLE readsOutside) {
+    PrStringView reference{};
+    if (image.count == 0)
+        return false;
+    if (imageUrlOf(image, &reference))
+        return referenceShows(r, reference);
+    if (isFilterImage(image))
+        return imageShows(r, runBetween(image, 1, argumentEnd(image, 1)), readsOutside);
+    if (isImageSet(image)) {
+        ImageSetOption option{};
+        return chosenOptionOf(r, image, &option, readsOutside) && option.resolution > 0 &&
+            imageShows(r, option.image, readsOutside);
+    }
+    return cssIsGradient(image) || isCrossFade(image) || isColorImage(image);
+}
+
+// Returns true if the generated image `image` (generatedImage) can be displayed now, as imageLayerOf says, and writes
+// its natural dimensions to `natural`: none for a gradient, its input's for filter()
+// (filter-effects-1/#FilterCSSImageValue), its chosen option's at the option's resolution for image-set(), and the
+// weighted average of its images' for cross-fade() (crossFadeImageOf). An image that is loading registers the node
+// being projected to project again when it loads.
+bool generatedNaturalOf(PrCssPresentation* r, CssValueRun image, const ColorTarget& target,
+        CssPresentationImageDrawing drawing, PrLayoutNaturalSize* natural) {
+    PrLayoutBackgroundLayer layer = prLayoutBackgroundLayerDefault();
+    CssPresentationImageSpans spans{};
+    clearImages(r);
+    bool shown = imageLayerOf(r, image, target, drawing, layer, &spans);
+    releaseImageSources(r);
+    clearImages(r);
+    bool sized = shown && layer.kind != PrLayoutImageKind_Gradient;
+    *natural = sized ? layer.natural : prLayoutNaturalSizeNone();
+    return shown;
 }
 
 // Returns the background of an anonymous box that shows the generated image `image` as its content: one layer, the
@@ -2043,12 +2547,13 @@ PrLayoutBackgroundIndex generatedBackgroundOf(PrCssPresentation* r, CssValueRun 
     layer.repeatX = PrLayoutBackgroundRepeat_NoRepeat;
     layer.repeatY = PrLayoutBackgroundRepeat_NoRepeat;
     clearImages(r);
-    if (!imageLayerOf(r, image, target, drawing, layer)) {
+    CssPresentationImageSpans spans{};
+    if (!imageLayerOf(r, image, target, drawing, layer, &spans)) {
         releaseImageSources(r);
         return kPrLayoutBackgroundNone;
     }
     layer.limit = target.cap;
-    pointImage(r, layer, CssPresentationImageSpans{});
+    pointImage(r, layer, spans);
     PrLayoutBackgroundIndex index = prLayoutBackgroundIntern(r->tree, &layer, 1);
     releaseImageSources(r);
     return index;
@@ -2093,9 +2598,10 @@ PrLayoutBackgroundIndex backgroundLayersOf(PrCssPresentation* r, const CssComput
     for (uint32_t i = 0; i < imageItems.count; ++i) {
         PrLayoutBackgroundLayer layer = prLayoutBackgroundLayerDefault();
         CssValueRun image = schemeImageOf(cssListItem(images, imageItems, i), target);
-        spans.push(imageSpansOf(r));
-        if (cssValueRunFirstKeyword(image) != PrCssKeyword_None && imageLayerOf(r, image, target, drawing, layer))
+        CssPresentationImageSpans at = imageSpansOf(r);
+        if (cssValueRunFirstKeyword(image) != PrCssKeyword_None && imageLayerOf(r, image, target, drawing, layer, &at))
             layer.limit = target.cap;
+        spans.push(at);
         if (positionItems.count != 0) {
             positionOf(r, cssListItem(positions, positionItems, i), prLayoutLengthPercent(0), &layer.positionX,
                 &layer.positionY);
@@ -2379,11 +2885,11 @@ PrDrawSliceMode sliceModeOf(PrCssKeyword keyword) {
 // Sets `border` from the computed mask border properties (css-masking-1/#mask-borders). A border whose image cannot be
 // displayed masks nothing.
 void maskBorderOf(PrCssPresentation* r, const CssComputedStyle* style, const ColorTarget& target,
-        CssPresentationImageDrawing drawing, PrLayoutMaskBorder* border) {
+        CssPresentationImageDrawing drawing, PrLayoutMaskBorder* border, CssPresentationImageSpans* spans) {
     CssValueRun source = cssComputedValue(style, PrCssProperty_MaskBorderSource);
     if (source.count == 0 || cssValueRunFirstKeyword(source) == PrCssKeyword_None)
         return;
-    if (!imageLayerOf(r, source, target, drawing, border->image)) {
+    if (!imageLayerOf(r, source, target, drawing, border->image, spans)) {
         border->image.kind = PrLayoutImageKind_None;
         border->image.filterCount = 0;
         return;
@@ -2466,7 +2972,7 @@ PrLayoutMaskIndex maskOf(PrCssPresentation* r, const CssComputedStyle* style, co
                     continue;
                 sources.push(layer.source);
             } else if (cssValueRunFirstKeyword(image) != PrCssKeyword_None &&
-                    !imageLayerOf(r, image, target, drawing, layer.image)) {
+                    !imageLayerOf(r, image, target, drawing, layer.image, &spans)) {
                 continue;
             }
             PrCssKeyword mode = cssValueRunFirstKeyword(itemOf(modes, i));
@@ -2499,13 +3005,14 @@ PrLayoutMaskIndex maskOf(PrCssPresentation* r, const CssComputedStyle* style, co
             r->maskLayers.push(layer);
             r->maskSpans.push(spans);
         }
-        for (uint32_t i = 0; i < r->maskLayers.count; ++i)
-            pointImage(r, r->maskLayers.data[i].image, r->maskSpans.data[i]);
-        mask.layerCount = r->maskLayers.count;
-        mask.layers = r->maskLayers.data;
     }
+    // Every image of the mask is resolved before any is pointed into the scratch arrays, which move as they grow.
     CssPresentationImageSpans borderSpans = imageSpansOf(r);
-    maskBorderOf(r, style, target, drawing, &mask.border);
+    maskBorderOf(r, style, target, drawing, &mask.border, &borderSpans);
+    for (uint32_t i = 0; i < r->maskLayers.count; ++i)
+        pointImage(r, r->maskLayers.data[i].image, r->maskSpans.data[i]);
+    mask.layerCount = r->maskLayers.count;
+    mask.layers = r->maskLayers.count != 0 ? r->maskLayers.data : nullptr;
     pointImage(r, mask.border.image, borderSpans);
     PrLayoutMaskIndex index = prLayoutMaskIntern(r->tree, &mask);
     releaseImageSources(r);
@@ -2668,6 +3175,7 @@ PrLayoutStyleIndex project(PrCssPresentation* r, const CssComputedStyle* style, 
     font.whiteSpaceCollapse = whiteSpaceCollapseOf(cssComputedValue(style, PrCssProperty_WhiteSpaceCollapse));
     bool nowrap = cssComputedFirstKeyword(style, PrCssProperty_TextWrapMode) == PrCssKeyword_Nowrap;
     font.textWrapMode = nowrap ? PrLayoutTextWrapMode_Nowrap : PrLayoutTextWrapMode_Wrap;
+    font.textWrapStyle = textWrapStyleOf(cssComputedFirstKeyword(style, PrCssProperty_TextWrapStyle));
     if (!presentation.marker) {
         setTextIndent(r, font, cssComputedValue(style, PrCssProperty_TextIndent));
         font.textAlign = textAlignOf(cssComputedValue(style, PrCssProperty_TextAlignAll));
@@ -2697,6 +3205,14 @@ PrLayoutStyleIndex project(PrCssPresentation* r, const CssComputedStyle* style, 
         font.overflowWrap = breaks.overflowWrap;
         font.orphans = linesOf(cssComputedValue(style, PrCssProperty_Orphans));
         font.widows = linesOf(cssComputedValue(style, PrCssProperty_Widows));
+        font.hyphens = hyphensOf(cssComputedValue(style, PrCssProperty_Hyphens));
+        font.hyphenLimits = hyphenLimitsOf(cssComputedValue(style, PrCssProperty_HyphenateLimitChars));
+        font.hyphenateLimitLines = hyphenateLinesOf(cssComputedValue(style, PrCssProperty_HyphenateLimitLines));
+        font.hyphenateLimitLast = hyphenateLastOf(cssComputedValue(style, PrCssProperty_HyphenateLimitLast));
+        font.hyphenateLimitZone =
+            fixedLengthOf(r, cssComputedValue(style, PrCssProperty_HyphenateLimitZone), prLayoutLengthPx(0));
+        font.hyphenateCharacter = hyphenateCharacterOf(r, cssComputedValue(style, PrCssProperty_HyphenateCharacter));
+        font.blockEllipsis = blockEllipsisOf(r, cssComputedValue(style, PrCssProperty_BlockEllipsis));
     }
     record.groups[PrLayoutGroup_Font] = prLayoutFontStyleIntern(r->tree, &font);
 
@@ -2734,10 +3250,18 @@ PrLayoutStyleIndex project(PrCssPresentation* r, const CssComputedStyle* style, 
 
     PrLayoutBoxStyle box = prLayoutBoxStyleDefault();
     box.display = displayOf(cssComputedValue(style, PrCssProperty_Display));
+    // A legacy box whose children are not its items lays out as flow (cssBoxFlowsLegacyBox).
+    if (box.display == PrLayoutDisplay_Flex || box.display == PrLayoutDisplay_InlineFlex) {
+        PrCssKeyword display = cssComputedFirstKeyword(style, PrCssProperty_Display);
+        bool legacy = display == PrCssKeyword_WebkitBox || display == PrCssKeyword_WebkitInlineBox;
+        if (legacy && (style->flags & CssStyleFlag_ChildrenAreLegacyItems) == 0)
+            box.display = display == PrCssKeyword_WebkitBox ? PrLayoutDisplay_Block : PrLayoutDisplay_InlineBlock;
+    }
     bool borderBox = cssComputedFirstKeyword(style, PrCssProperty_BoxSizing) == PrCssKeyword_BorderBox;
     box.boxSizing = borderBox ? PrLayoutBoxSizing_BorderBox : PrLayoutBoxSizing_ContentBox;
     box.position = positionOf(cssComputedValue(style, PrCssProperty_Position));
-    box.staticInline = style->staticInline;
+    box.staticInline = (style->flags & CssStyleFlag_StaticInline) != 0;
+    setContinue(box, style);
     box.floating = floatOf(cssComputedValue(style, PrCssProperty_Float));
     box.clear = clearOf(cssComputedValue(style, PrCssProperty_Clear));
     box.baselineShift = baselineShiftOf(r, cssComputedValue(style, PrCssProperty_BaselineShift));
@@ -2755,6 +3279,12 @@ PrLayoutStyleIndex project(PrCssPresentation* r, const CssComputedStyle* style, 
         box.height = prLayoutLengthPercent(100);
     box.minWidth = lengthOf(r, cssComputedValue(style, PrCssProperty_MinWidth), prLayoutLengthAuto());
     box.minHeight = lengthOf(r, cssComputedValue(style, PrCssProperty_MinHeight), prLayoutLengthAuto());
+    // An item of a legacy box has no automatic minimum size (compat/#css-property-mappings): its used minimum is zero,
+    // though it computes to auto.
+    if ((style->flags & CssStyleFlag_LegacyItem) != 0 && box.minWidth.bits == prLayoutLengthAuto().bits)
+        box.minWidth = prLayoutLengthPx(0);
+    if ((style->flags & CssStyleFlag_LegacyItem) != 0 && box.minHeight.bits == prLayoutLengthAuto().bits)
+        box.minHeight = prLayoutLengthPx(0);
     box.maxWidth = lengthOf(r, cssComputedValue(style, PrCssProperty_MaxWidth), prLayoutLengthNone());
     box.maxHeight = lengthOf(r, cssComputedValue(style, PrCssProperty_MaxHeight), prLayoutLengthNone());
 
@@ -2842,9 +3372,11 @@ PrLayoutStyleIndex project(PrCssPresentation* r, const CssComputedStyle* style, 
     box.overflowAnchor = unanchored ? PrLayoutOverflowAnchor_None : PrLayoutOverflowAnchor_Auto;
     aspectRatioOf(cssComputedValue(style, PrCssProperty_AspectRatio), box);
     // content-visibility: hidden skips the element's contents, which applies size containment
-    // (css-contain-2/#content-visibility).
+    // (css-contain-2/#content-visibility). A foreignObject's box, which SVG places, is no size query container: SVG's
+    // layout sizes it (queryContainable).
     CssValueRun contain = cssComputedValue(style, PrCssProperty_Contain);
-    CssValueRun containerType = cssComputedValue(style, PrCssProperty_ContainerType);
+    CssValueRun containerType =
+        presentation.placed ? CssValueRun{} : cssComputedValue(style, PrCssProperty_ContainerType);
     PrCssKeyword visibility = cssComputedFirstKeyword(style, PrCssProperty_ContentVisibility);
     bool hidden = visibility == PrCssKeyword_Hidden;
     box.containInline = containsInline(contain) || containsInline(containerType) || hidden;
@@ -2859,7 +3391,10 @@ PrLayoutStyleIndex project(PrCssPresentation* r, const CssComputedStyle* style, 
     box.containPaint = skips || hasKeyword(contain, PrCssKeyword_Paint) || hasKeyword(contain, PrCssKeyword_Content) ||
         hasKeyword(contain, PrCssKeyword_Strict);
     PrCssKeyword container = cssValueRunFirstKeyword(containerType);
-    box.sizeQueries = container == PrCssKeyword_Size || container == PrCssKeyword_InlineSize;
+    if (container == PrCssKeyword_Size)
+        box.containerType = PrLayoutContainerType_Size;
+    else if (container == PrCssKeyword_InlineSize)
+        box.containerType = PrLayoutContainerType_InlineSize;
     // The overflow clip edge (css-overflow-4/#overflow-clip-margin) is an edge of the named box, the padding box by
     // default, moved outward by the margin. The computed value omits padding-box because it is the default. Only a box
     // that clips reads it: one whose overflow clips, one with paint containment, and a replaced element. Any other box
@@ -2885,8 +3420,27 @@ PrLayoutStyleIndex project(PrCssPresentation* r, const CssComputedStyle* style, 
             box.clipMargin[side] = prLayoutUnitFromPxDouble(margin);
         }
     }
-    box.containIntrinsicWidth = containIntrinsicOf(r, cssComputedValue(style, PrCssProperty_ContainIntrinsicWidth));
-    box.containIntrinsicHeight = containIntrinsicOf(r, cssComputedValue(style, PrCssProperty_ContainIntrinsicHeight));
+    // A box that skips its contents takes its last remembered size, which is logical, in each axis whose
+    // contain-intrinsic-size asks for it and that it remembers (css-sizing-4/#last-remembered).
+    ContainIntrinsic intrinsicWidth =
+        containIntrinsicOf(r, cssComputedValue(style, PrCssProperty_ContainIntrinsicWidth));
+    ContainIntrinsic intrinsicHeight =
+        containIntrinsicOf(r, cssComputedValue(style, PrCssProperty_ContainIntrinsicHeight));
+    bool horizontal = font.writingMode == PrLayoutWritingMode_HorizontalTb;
+    r->asksInline = horizontal ? intrinsicWidth.remembered : intrinsicHeight.remembered;
+    r->asksBlock = horizontal ? intrinsicHeight.remembered : intrinsicWidth.remembered;
+    bool widthRemembered = horizontal ? presentation.remembersInline : presentation.remembersBlock;
+    bool heightRemembered = horizontal ? presentation.remembersBlock : presentation.remembersInline;
+    box.containIntrinsicWidth = intrinsicWidth.length;
+    if (hidden && intrinsicWidth.remembered && widthRemembered) {
+        double size = horizontal ? presentation.rememberedInline : presentation.rememberedBlock;
+        box.containIntrinsicWidth = prLayoutLengthPx(float(size));
+    }
+    box.containIntrinsicHeight = intrinsicHeight.length;
+    if (hidden && intrinsicHeight.remembered && heightRemembered) {
+        double size = horizontal ? presentation.rememberedBlock : presentation.rememberedInline;
+        box.containIntrinsicHeight = prLayoutLengthPx(float(size));
+    }
     // A text field of fixed field sizing sizes its inline axis in characters, and not by the text it shows
     // (html/#the-input-element-as-a-text-entry-widget).
     if (presentation.characters != 0 &&
@@ -2904,6 +3458,7 @@ PrLayoutStyleIndex project(PrCssPresentation* r, const CssComputedStyle* style, 
         box.display = PrLayoutDisplay_Marker;
     if (presentation.placed)
         placeInContainingBlock(box);
+    r->contentBoxed = box.display != PrLayoutDisplay_Inline || presentation.replaced;
     // SVG applies a foreignObject's effects to its content, as it applies the foreignObject's transform, so a placed
     // box takes no compositing group.
     bool filtered = false;
@@ -2913,10 +3468,7 @@ PrLayoutStyleIndex project(PrCssPresentation* r, const CssComputedStyle* style, 
     // The clip rectangle applies to an absolutely positioned box alone (css-masking-1/#clip-property).
     bool absolute = box.position == PrLayoutPosition_Absolute || box.position == PrLayoutPosition_Fixed;
     box.clipped = absolute && compositing != 0 && prLayoutCompositingStyleRecord(r->tree, compositing).clips ? 1 : 0;
-    // Size containment has no effect on an internal table box or on an inline box that is not atomic
-    // (css-contain-2/#containment-size).
-    bool inlineBox = box.display == PrLayoutDisplay_Inline && !presentation.replaced;
-    if (prLayoutDisplayIsLayoutInternal(box.display) || inlineBox) {
+    if (!sizeContainable(box.display, presentation.replaced)) {
         box.containInline = 0;
         box.containBlock = 0;
     }
@@ -3169,6 +3721,21 @@ bool passesBoxes(const PrDomElement* element, const CssComputedStyle* style) {
     return cssComputedFirstKeyword(style, PrCssProperty_Display) == PrCssKeyword_Contents && !unboxesToNothing(element);
 }
 
+// Returns true if `element`, styled by `style`, has a box that layout may give the size of a size query container
+// (PrLayoutQueryState): a box under size containment that CSS lays out. SVG places the box of a foreignObject, whose
+// container-type then makes no size query container (project).
+bool queryContainable(const PrDomElement* element, const CssComputedStyle* style) {
+    return generatesBox(element, style) && !isForeignRoot(element) &&
+        sizeContainable(displayOf(cssComputedValue(style, PrCssProperty_Display)), isReplaced(element));
+}
+
+// Returns true if `element`, styled by `style`, is a size query container with content that layout lays out, which a
+// walk that restyles all of it leaves to layout (Walk::defers). A replaced element's children have no boxes.
+bool defersContents(const PrDomElement* element, const CssComputedStyle* style) {
+    return cssContainerSizeAxes(style) != 0 && queryContainable(element, style) && !isReplaced(element) &&
+        domFlatHasChildren(element);
+}
+
 // Returns true if the ::marker of a list item styled by `item` is outside, and takes no place in the item's content
 // (css-lists-3/#list-style-position-property). The marker of an inline list item is inside whatever its
 // list-style-position says.
@@ -3305,12 +3872,69 @@ PrLayoutStyleIndex refineRecord(PrCssPresentation* r, const PrDomElement* elemen
     return provider->record(context, element, style, record);
 }
 
+// Takes an element's entry out of the presentation's `remembering`, in place of the last.
+void forgetRemembering(PrCssPresentation* r, CssPresentationEntry& entry) {
+    if (entry.rememberAt == 0)
+        return;
+    uint32_t at = entry.rememberAt - 1;
+    entry.rememberAt = 0;
+    const PrDomNode* last = r->remembering.last();
+    r->remembering.pop();
+    if (last == entry.node)
+        return;
+    r->remembering.data[at] = last;
+    r->entries.data[cssPresentationNodeEntry(r, last)].rememberAt = at + 1;
+}
+
+// Keeps an element's entry in the presentation's `remembering` while the style of its box asks for its last remembered
+// size, as the record just projected from it said (CssPresentation::asksInline, asksBlock), so that the rendering
+// update records it. A box with a content box of its own forgets the size in each axis in which its style does not ask
+// for it, but an inline box that is not atomic neither records nor forgets it, nor does an element of display contents,
+// whose record, which its text takes, is an inline box's.
+void noteRemembering(PrCssPresentation* r, CssPresentationEntry& entry) {
+    PrDomElement* element = const_cast<PrDomElement*>(domElementFromNode(entry.node));
+    if (element == nullptr)
+        return;
+    if (DomElementState* state = element->state; state != nullptr && r->contentBoxed) {
+        state->remembersInline = state->remembersInline && r->asksInline;
+        state->remembersBlock = state->remembersBlock && r->asksBlock;
+    }
+    entry.asksInline = r->asksInline;
+    entry.asksBlock = r->asksBlock;
+    if (!entry.asksInline && !entry.asksBlock) {
+        forgetRemembering(r, entry);
+    } else if (entry.rememberAt == 0) {
+        r->remembering.push(entry.node);
+        entry.rememberAt = r->remembering.count;
+    }
+}
+
+// Records the last remembered size of the element of `entry`, as cssPresentationRememberSizes describes.
+void rememberSize(PrCssPresentation* r, const CssPresentationEntry& entry) {
+    PrDomElement* element = const_cast<PrDomElement*>(domElementFromNode(entry.node));
+    if (cssComputedFirstKeyword(entry.style, PrCssProperty_ContentVisibility) == PrCssKeyword_Hidden)
+        return;
+    PrCssResizeObserverSize size{};
+    if (!cssResizeObserverContentSize(r, element, &size))
+        return;
+    DomElementState* state = domElementState(element);
+    if (entry.asksInline) {
+        state->remembersInline = true;
+        state->rememberedInline = size.inlineSize;
+    }
+    if (entry.asksBlock) {
+        state->remembersBlock = true;
+        state->rememberedBlock = size.blockSize;
+    }
+}
+
 // Returns the record of an entry's box, for a node that is neither the root nor the body. projectCanvas sets the
 // records of the root and the body.
 PrLayoutStyleIndex projectEntry(PrCssPresentation* r, CssPresentationEntry& entry) {
     entry.readsOutside = false;
     r->projecting = entry.node;
     PrLayoutStyleIndex record = recordOf(r, entry.node, entry.style, entry.sideEffects, &entry.readsOutside);
+    noteRemembering(r, entry);
     if (const PrDomElement* element = domElementFromNode(entry.node))
         record = refineRecord(r, element, entry.style, record);
     r->readsOutside = r->readsOutside || entry.readsOutside;
@@ -3396,6 +4020,7 @@ CssPresentationSvg* PR_NULLABLE svgOf(PrCssPresentation* r, const PrDomElement* 
     svg->natural = prLayoutNaturalSizeNone();
     svg->stale = true;
     r->svgs.push(svg);
+    r->svgStale = true;
     return svg;
 }
 
@@ -3458,6 +4083,7 @@ void applyContent(PrCssPresentation* r, const PrDomElement* element, PrLayoutNod
     } else if (picture != nullptr && size.width.raw > 0 && size.height.raw > 0) {
         content.kind = PrLayoutContentKind_Image;
         content.image = picture;
+        content.timeline = element->state->timeline;
         content.upright = drawing.oriented;
         content.limit = drawing.limit;
         content.rendering = drawing.rendering;
@@ -3579,13 +4205,7 @@ void dropPendingBoxes(PrCssPresentation* r, const PrDomElement* element) {
     domFlatWalkReset(walk);
 }
 
-// Returns true if the agent's layout worker is running a job, and so holds the tree.
-bool workerHolds(const PrCssPresentation* r) {
-    return r->agent->worker != nullptr && prLayoutWorkerIsBusy(r->agent->worker);
-}
-
-// Removes an entry's box from the presentation's layout tree, to be erased at the next update. While the worker holds
-// the tree, the nodes that the box presents are forgotten once the worker is done.
+// Removes an entry's box from the presentation's layout tree, to be erased at the next update.
 void eraseBox(PrCssPresentation* r, uint32_t at) {
     PrLayoutNode box = r->entries.data[at].layoutNode;
     r->entries.data[at].boxed = false;
@@ -3598,18 +4218,8 @@ void eraseBox(PrCssPresentation* r, uint32_t at) {
     }
     r->entries.data[at].layoutNode = kPrLayoutNodeNone;
     r->erasing.push(box);
-    if (workerHolds(r))
-        r->unmapping.push(box);
-    else
-        unmap(r, box);
+    unmap(r, box);
 }
-
-// The source of a scroll of the tree.
-enum {
-    CssPresentationScrollBy_Host,            // the host, applying what its compositor already shows
-    CssPresentationScrollBy_Document,        // the document, whose offsets the host takes for its compositor
-};
-typedef uint8_t CssPresentationScrollBy;
 
 // Queues the scroll and scrollend events of the scroll container of layout `node`, or of the document for
 // kPrLayoutNodeNone, for the next rendering update. A container is queued once.
@@ -3629,33 +4239,19 @@ void queueScrolled(PrCssPresentation* r, PrLayoutNode node) {
     r->scrolled.push(target);
 }
 
-// Scrolls the tree, which the presentation owns, in the same way as cssPresentationScrollTo, on behalf of `by`.
-void scrollTree(PrCssPresentation* r, PrLayoutNode node, PrLayoutVec offset, CssPresentationScrollBy by) {
+// Scrolls the tree in the same way as cssPresentationScrollTo. The host's compositor takes the offset with the next
+// frame's scene.
+void scrollTree(PrCssPresentation* r, PrLayoutNode node, PrLayoutScrollVec offset) {
     // A scroll that a compositor made of a box that has since been erased refers to nothing.
     if (node != kPrLayoutNodeNone && !prLayoutNodeIsValid(r->tree, node))
         return;
     PrLayoutScrollInfo info{};
     if (!prLayoutNodeScrollInfo(r->tree, node, &info) || !info.scrollContainer)
         return;
-    auto clamp = [](PrLayoutUnit unit, PrLayoutUnit least, PrLayoutUnit greatest) {
-        return unit < least ? least : unit > greatest ? greatest : unit;
-    };
-    PrLayoutVec to{
-        clamp(offset.x, info.range.left, info.range.right),
-        clamp(offset.y, info.range.top, info.range.bottom),
-    };
+    PrLayoutScrollVec to = prLayoutScrollClamp(offset, info.range);
     prLayoutNodeSetScroll(r->tree, node, to);
     if (to == info.offset)
         return;
-    if (by == CssPresentationScrollBy_Document) {
-        uint32_t at = 0;
-        while (at < r->documentScrolls.count && r->documentScrolls.data[at].node != node)
-            ++at;
-        if (at == r->documentScrolls.count)
-            r->documentScrolls.push(PrLayoutSceneScroll{node, to});
-        else
-            r->documentScrolls.data[at].offset = to;
-    }
     queueScrolled(r, node);
 }
 
@@ -3696,27 +4292,6 @@ bool svgsResized(PrCssPresentation* r) {
             stale = true;
         }
     }
-    return stale;
-}
-
-// Takes the tree back from the worker, waiting if the worker holds it. Then forgets the nodes that the boxes removed in
-// the meantime present, draws again the svg elements that the worker's layout resized, and applies the scrolls that the
-// host made in the meantime. Returns true if the content of an svg element is stale for its box's new extent.
-bool own(PrCssPresentation* r) {
-    if (r->agent->worker != nullptr)
-        prLayoutWorkerWait(r->agent->worker);
-    bool stale = svgsResized(r);
-    anchorsMoved(r);
-    for (uint32_t i = 0; i < r->unmapping.count; ++i)
-        unmap(r, r->unmapping.data[i]);
-    r->unmapping.clear();
-    if (r->pendingScrolls.count == 0)
-        return stale;
-    RawArray<PrLayoutSceneScroll> pending = r->pendingScrolls;
-    r->pendingScrolls = {};
-    for (uint32_t i = 0; i < pending.count; ++i)
-        scrollTree(r, pending.data[i].node, pending.data[i].offset, CssPresentationScrollBy_Host);
-    pending.reset();
     return stale;
 }
 
@@ -3799,6 +4374,17 @@ void dropFirsts(PrCssPresentation* r, uint32_t i, bool boxes = true) {
     r->firsts.pop();
 }
 
+// Drops the deferred animation restyle of `entry`, whose target is gone or no longer restyled.
+void dropDeferredAnimation(PrCssPresentation* r, CssPresentationEntry& entry) {
+    if (entry.deferredAnimation == 0)
+        return;
+    CssPresentationDeferredAnimation& deferred = r->deferredAnimations.data[entry.deferredAnimation - 1];
+    entry.deferredAnimation = 0;
+    domNodeRelease(const_cast<PrDomElement*>(deferred.element));
+    deferred.target = nullptr;
+    deferred.element = nullptr;
+}
+
 // Frees an entry.
 void dropEntry(PrCssPresentation* r, uint32_t at) {
     CssPresentationEntry& entry = r->entries.data[at];
@@ -3838,16 +4424,27 @@ void dropEntry(PrCssPresentation* r, uint32_t at) {
             break;
         }
     }
+    forgetRemembering(r, entry);
+    // A disconnected element forgets its last remembered size at the next rendering update, unless it is connected
+    // again by then.
+    if (const PrDomElement* element = domElementFromNode(entry.node); element != nullptr && element->state != nullptr &&
+            (element->state->remembersInline || element->state->remembersBlock)) {
+        domNodeRetain(const_cast<PrDomElement*>(element));
+        r->dropRemembered.push(const_cast<PrDomElement*>(element));
+    }
     if ((entry.ops & CssPresentationBoxOp_Queued) != 0) {
         domNodeRetain(const_cast<PrDomNode*>(entry.node));
         r->boxQueueDropped.push(entry.node);
     }
     entry.node->presentationEntry = 0;
-    if (entry.animated)
+    // A held pseudo-element that an interim restyle stopped generating keeps its animations (visitPseudo).
+    if (entry.animated || entry.deferredAnimation != 0)
         cssAnimateForget(r, entry.node);
+    dropDeferredAnimation(r, entry);
     cssComputedStyleRelease(entry.style);
     cssComputedStyleRelease(entry.base);
     entry.matched.reset();
+    entry.queryReads.reset();
     cssCascadeMemoReset(&entry.memo);
     entry = CssPresentationEntry{};
     r->free.push(at);
@@ -4180,7 +4777,7 @@ void markChildren(PrCssPresentation* r, PrDomNode* child) {
         return;
     }
     mark(parent, DomStyleFlag_Children);
-    if (!r->rules.reads.structure)
+    if (!r->rules.reads.structure && !r->countsSiblings)
         return;
     // A parent with no entry, which is not an element, is assumed to have had every kind of structure read.
     uint32_t at = cssPresentationNodeEntry(r, parent);
@@ -4235,7 +4832,7 @@ bool sameStyle(const CssComputedStyle* a, const CssComputedStyle* b, bool sameCu
             return false;
     }
     return sameCustom && a->locale == b->locale && a->appearance == b->appearance &&
-        a->staticInline == b->staticInline && a->childrenAreItems == b->childrenAreItems;
+        ((a->flags ^ b->flags) & CssStyleFlag_Boxes) == 0 && a->legacyItems == b->legacyItems;
 }
 
 // How a parent's style changed. This decides which of its children are restyled under it.
@@ -4249,9 +4846,10 @@ typedef uint8_t ParentChange;
 // Returns how a parent's style changed from `old` to `style`. `sameCustom` says whether the styles have the same custom
 // properties.
 ParentChange changeOf(const CssComputedStyle* PR_NULLABLE old, const CssComputedStyle* style, bool sameCustom) {
-    // Whether the children are items decides their display when their own styles compute it.
+    // Whether the children are items, and of a legacy box, decides their display and flex layout when their own styles
+    // compute them, and a legacy justify-items decides the justify-items of those whose own is plain legacy.
     if (old == nullptr || !sameCustom || old->locale != style->locale ||
-            old->childrenAreItems != style->childrenAreItems)
+            ((old->flags ^ style->flags) & CssStyleFlag_Items) != 0 || old->legacyItems != style->legacyItems)
         return ParentChange_Inherited;
     ParentChange change = ParentChange_None;
     for (uint32_t g = 0; g < CssStyleGroup_Count; ++g) {
@@ -4289,7 +4887,7 @@ constexpr uint32_t kGeneratingUnknown = UINT32_MAX;
 void keepMatches(PrCssPresentation* r, uint32_t at, const CssCascadeScratch& scratch) {
     CssPresentationEntry& entry = r->entries.data[at];
     entry.matched.clear();
-    entry.matched.append(scratch.candidates.span());
+    entry.matched.append(cssCascadeMatched(&scratch).span());
     entry.matchedGeneration = r->rules.generation;
     entry.generating = kGeneratingUnknown;
 }
@@ -4301,11 +4899,45 @@ const RawArray<uint32_t>* PR_NULLABLE cachedMatches(const PrCssPresentation* r, 
     return current ? &entry.matched : nullptr;
 }
 
+// Returns true if the top layer of the element's document holds the element where it can render there. The root
+// element, whose box is the root of the others, is rendered where it is, as nothing can be its sibling. The content of
+// a table column renders nothing (CSS2/tables.html#columns), and an element there renders nowhere.
+bool layerHolds(const PrCssPresentation* r, const PrDomElement* element) {
+    if (element->document->topLayer.count == 0 || element->parent == element->document || !domTopLayerContains(element))
+        return false;
+    for (const PrDomNode* at = domFlatParent(element); at != nullptr; at = domFlatParent(at)) {
+        const CssComputedStyle* style = cssPresentationNodeStyle(r, at);
+        if (style == nullptr)
+            continue;
+        PrCssKeyword display = cssComputedFirstKeyword(style, PrCssProperty_Display);
+        if (display == PrCssKeyword_TableColumn || display == PrCssKeyword_TableColumnGroup)
+            return false;
+    }
+    return true;
+}
+
+// Sets the place of `element` in its document's top layer in the input of its base style (CssCascadeInput::topLayer):
+// it is rendered there while the top layer holds it and it is not pending removal, as its own overlay says. Its
+// animations may decide otherwise (cssAnimateCascade).
+void topLayerInput(const PrCssPresentation* r, const PrDomElement* element, CssCascadeInput& input) {
+    if (element->document->topLayer.count == 0)
+        return;
+    input.inTopLayer = domInTopLayer(element);
+    input.topLayer = input.inTopLayer && layerHolds(r, element);
+}
+
+// Returns true if the pseudo-element `kind` of an element whose presented style is `parent` is rendered in the top
+// layer: a ::backdrop is, while its element is (css-position-4/#backdrop).
+bool pseudoInTopLayer(CssPseudo kind, const CssComputedStyle* PR_NULLABLE parent) {
+    return kind == CssPseudo_Backdrop && parent != nullptr && (parent->flags & CssStyleFlag_TopLayer) != 0;
+}
+
 // Returns the element's computed style, computed on the presentation's own thread. If `matched` is not null, the style
 // is computed from what the element matched last. A fresh style is computed from the declarations, bypassing the
 // matched properties cache and the element's memo, which verification needs. With the element's entry `at`, the style
-// may come from the entry's memo, which the cascade updates.
-const CssComputedStyle* cascade(PrCssPresentation* r, PrDomElement* element, const CssComputedStyle* PR_NULLABLE parent,
+// may come from the entry's memo, which the cascade updates. Returns the input that the style of `element` under
+// `parent` cascades from, having prepared the element for it.
+CssCascadeInput cascadeInput(PrCssPresentation* r, PrDomElement* element, const CssComputedStyle* PR_NULLABLE parent,
         CssFontBases rootFont, bool fresh = false, const RawArray<uint32_t>* PR_NULLABLE matched = nullptr,
         uint32_t at = kHashMissing) {
     cssStylePrepare(element);
@@ -4318,9 +4950,18 @@ const CssComputedStyle* cascade(PrCssPresentation* r, PrDomElement* element, con
         .fresh = fresh,
         .matched = matched,
         .pseudo = CssPseudo_None,
+        .containers = &r->containers,
     };
     if (at != kHashMissing && !fresh)
         input.memo = &r->entries.data[at].memo;
+    topLayerInput(r, element, input);
+    return input;
+}
+
+const CssComputedStyle* cascade(PrCssPresentation* r, PrDomElement* element, const CssComputedStyle* PR_NULLABLE parent,
+        CssFontBases rootFont, bool fresh = false, const RawArray<uint32_t>* PR_NULLABLE matched = nullptr,
+        uint32_t at = kHashMissing) {
+    CssCascadeInput input = cascadeInput(r, element, parent, rootFont, fresh, matched, at);
     return cssCascadeStyle(&r->rules, &r->threads.data[0].builder, &r->threads.data[0].scratch, input);
 }
 
@@ -4337,6 +4978,7 @@ const CssComputedStyle* cascadeFirst(PrCssPresentation* r, const PrDomElement* e
         .fresh = false,
         .matched = nullptr,
         .pseudo = pseudo,
+        .containers = &r->containers,
     };
     return cssCascadeStyle(&r->rules, &r->threads.data[0].builder, &r->threads.data[0].scratch, input);
 }
@@ -4345,7 +4987,68 @@ const CssComputedStyle* cascadeFirst(PrCssPresentation* r, const PrDomElement* e
 bool stylesFirsts(const PrCssPresentation* r) {
     const CssRuleIndex& line = r->rules.filed[CssPseudo_FirstLine];
     const CssRuleIndex& letter = r->rules.filed[CssPseudo_FirstLetter];
-    return !cssRuleIndexIsEmpty(line) || !cssRuleIndexIsEmpty(letter);
+    constexpr uint32_t kFirsts = (1u << CssPseudo_FirstLine) | (1u << CssPseudo_FirstLetter);
+    return !cssRuleIndexIsEmpty(line) || !cssRuleIndexIsEmpty(letter) || (r->rules.partPseudos & kFirsts) != 0;
+}
+
+// Returns the style of the highlight pseudo-element `pseudo` of `element`, which inherits as `highlight` says from
+// `parent`, with `originating` the element's own style. The caller owns a reference to the style.
+const CssComputedStyle* cascadeHighlight(PrCssPresentation* r, const PrDomElement* element, CssPseudo pseudo,
+        CssHighlightParent highlight, const CssComputedStyle* parent, const CssComputedStyle* originating) {
+    startThreads(r);
+    CssCascadeInput input{
+        .element = element,
+        .parent = parent,
+        .rootFont = r->rootFont,
+        .viewport = viewportOf(r),
+        .fresh = false,
+        .matched = nullptr,
+        .pseudo = pseudo,
+        .highlight = highlight,
+        .originating = originating,
+    };
+    return cssCascadeStyle(&r->rules, &r->threads.data[0].builder, &r->threads.data[0].scratch, input);
+}
+
+// Returns the style of the highlight pseudo-element `pseudo` of `element` (css-pseudo-4/#highlight-cascade), or null if
+// no rule styles the highlight of the element or of an ancestor, or the element has no style. The caller owns a
+// reference to the style. The highlight of an ancestor that no rule matches inherits each property of its parent's, so
+// only the highlights that a rule matches are cascaded, under the root element's.
+const CssComputedStyle* PR_NULLABLE highlightStyle(PrCssPresentation* r, const PrDomElement* element, CssPseudo pseudo) {
+    if (cssRuleIndexIsEmpty(r->rules.filed[pseudo]))
+        return nullptr;
+    auto styleOf = [&](const PrDomElement* at) -> const CssComputedStyle* {
+        uint32_t entry = cssPresentationNodeEntry(r, at);
+        return entry != kHashMissing ? r->entries.data[entry].style : nullptr;
+    };
+    if (styleOf(element) == nullptr)
+        return nullptr;
+    startThreads(r);
+    CssCascadeScratch* scratch = &r->threads.data[0].scratch;
+    // The element and the ancestors whose highlights a rule matches, from the element up, and the outermost ancestor.
+    RawArray<const PrDomElement*> matched;
+    const PrDomElement* root = element;
+    for (const PrDomElement* at = element; at != nullptr && styleOf(at) != nullptr;
+            at = domElementFromNode(domFlatParent(at))) {
+        if (cssCascadeOriginating(&r->rules, scratch, at, 1u << pseudo) != 0)
+            matched.push(at);
+        root = at;
+    }
+    if (matched.count == 0)
+        return nullptr;
+    const CssComputedStyle* rootStyle = styleOf(root);
+    const CssComputedStyle* style = cascadeHighlight(r, root, pseudo, CssHighlightParent_Element, rootStyle, rootStyle);
+    for (uint32_t i = matched.count; i-- > 0;) {
+        const PrDomElement* at = matched.data[i];
+        if (at == root)
+            continue;
+        const CssComputedStyle* inner =
+            cascadeHighlight(r, at, pseudo, CssHighlightParent_Highlight, style, styleOf(at));
+        cssComputedStyleRelease(style);
+        style = inner;
+    }
+    matched.reset();
+    return style;
 }
 
 // Brings the ::first-line and ::first-letter styles of the element at `at` up to date under `style`, its style as
@@ -4353,7 +5056,8 @@ bool stylesFirsts(const PrCssPresentation* r) {
 // applyFirsts gives them the new styles.
 void restyleFirsts(PrCssPresentation* r, uint32_t at, PrDomElement* element, const CssComputedStyle* style) {
     startThreads(r);
-    uint32_t originating = cssCascadeOriginating(&r->rules, &r->threads.data[0].scratch, element);
+    uint32_t originating = cssCascadeOriginating(&r->rules, &r->threads.data[0].scratch, element,
+        (1u << CssPseudo_FirstLine) | (1u << CssPseudo_FirstLetter));
     const CssComputedStyle* line = nullptr;
     if ((originating & (1u << CssPseudo_FirstLine)) != 0)
         line = cascadeFirst(r, element, CssPseudo_FirstLine, style);
@@ -4496,9 +5200,8 @@ const CssComputedStyle* lineStyleOf(PrCssPresentation* r, PrLayoutNode box, cons
         mixed.important = parent->important;
         mixed.locale = parent->locale;
         mixed.appearance = parent->appearance;
-        mixed.inheritsReset = parent->inheritsReset;
-        mixed.staticInline = parent->staticInline;
-        mixed.childrenAreItems = parent->childrenAreItems;
+        mixed.flags = CssStyleFlags(parent->flags & ~CssStyleFlag_Metrics);
+        mixed.legacyItems = parent->legacyItems;
         mixed.font = parent->font;
         parent = &mixed;
     }
@@ -4510,6 +5213,7 @@ const CssComputedStyle* lineStyleOf(PrCssPresentation* r, PrLayoutNode box, cons
         .fresh = false,
         .matched = nullptr,
         .pseudo = pseudo ? static_cast<CssPresentationPseudo*>(node)->pseudo : CssPseudo(CssPseudo_None),
+        .containers = &r->containers,
     };
     return cssCascadeStyle(&r->rules, &r->threads.data[0].builder, &r->threads.data[0].scratch, input);
 }
@@ -4662,6 +5366,26 @@ bool letterHolds(const PrCssPresentation* r, const CssPresentationFirsts& firsts
         prLayoutNodeText(r->tree, firsts.letterSource) == rest;
 }
 
+// Returns true if `node`, a node of the document or a pseudo-element, is `scope` or in its flat subtree, or is a
+// pseudo-element that one of those originates.
+bool presentedWithin(const PrDomNode* node, const PrDomNode* scope) {
+    for (const PrDomNode* at = node; at != nullptr; at = isPseudo(at) ? at->parent : domFlatParent(at)) {
+        if (at == scope)
+            return true;
+    }
+    return false;
+}
+
+// Returns true if the ::first-line or ::first-letter of an element waits to be applied (CssPresentationFirsts::stale),
+// as a layout's restyle of a container leaves those that reach outside it (applyFirsts).
+bool firstsStale(const PrCssPresentation* r) {
+    for (const CssPresentationFirsts& firsts : r->firsts) {
+        if (firsts.stale)
+            return true;
+    }
+    return false;
+}
+
 // Returns the number of ancestors of `node` in the flat tree.
 uint32_t flatDepth(const PrDomNode* node) {
     uint32_t depth = 0;
@@ -4680,23 +5404,71 @@ uint32_t flatDepth(const PrDomNode* node) {
 // css-pseudo-4/#first-letter-tree), so the elements are applied outermost first. If an ancestor's first line reached an
 // element's box, the element keeps the records into which the ancestor's lineRecords nested the element's own
 // ::first-line. If an ancestor's letter already holds an element's first-letter text, the element's letter restyles
-// that letter's box, with the ancestor's letter as its parent. All of them are applied again if any has a change, or if
-// a reconciliation has removed a letter's box from its place.
-void applyFirsts(PrCssPresentation* r) {
+// that letter's box, with the ancestor's letter as its parent. So the elements whose pseudo-elements may nest, each
+// with its nearest ancestor that originates one, are applied together: all of them again if any has a change, or if a
+// reconciliation has removed a letter's box from its place. Those of other elements keep their boxes.
+//
+// A non-null `scope` is a size query container whose content layout restyles (restyleContents), when no box outside its
+// flat subtree may change, since layout may be done with it. Then only the elements in the subtree are applied. Another
+// element's first line may still reach into the container (css-pseudo-4/#first-text-line), and its group stays stale
+// for the update to apply once its layout is done (cssPresentationUpdateLayout).
+void applyFirsts(PrCssPresentation* r, const PrDomElement* PR_NULLABLE scope) {
     bool any = false;
     for (uint32_t i = 0; i < r->firsts.count && !any; ++i)
         any = r->firsts.data[i].stale || !letterHolds(r, r->firsts.data[i]);
     if (!any)
         return;
+    // Each element's group is the root of a forest of the elements whose pseudo-elements nest.
+    RawArray<uint32_t> groups;
+    for (uint32_t i = 0; i < r->firsts.count; ++i)
+        groups.push(i);
+    auto groupOf = [&](uint32_t i) {
+        while (groups.data[i] != i)
+            i = groups.data[i] = groups.data[groups.data[i]];
+        return i;
+    };
+    for (uint32_t i = 0; i < r->firsts.count; ++i) {
+        for (const PrDomNode* at = domFlatParent(r->firsts.data[i].element); at != nullptr; at = domFlatParent(at)) {
+            const PrDomElement* element = domElementFromNode(at);
+            uint32_t entry = element != nullptr ? cssPresentationNodeEntry(r, element) : kHashMissing;
+            if (entry == kHashMissing || !r->entries.data[entry].originates)
+                continue;
+            uint32_t outer = firstsOf(r, element);
+            if (outer != kHashMissing) {
+                groups.data[groupOf(i)] = groupOf(outer);
+                break;
+            }
+        }
+    }
+    // A group is applied if any of its elements needs it and, with a scope, every one is in the scope.
+    enum : uint8_t { Group_Kept = 0, Group_Needed = 1, Group_Outside = 2 };
+    RawArray<uint8_t> needs;
+    for (uint32_t i = 0; i < r->firsts.count; ++i)
+        needs.push(Group_Kept);
+    for (uint32_t i = 0; i < r->firsts.count; ++i) {
+        const CssPresentationFirsts& firsts = r->firsts.data[i];
+        uint8_t& group = needs.data[groupOf(i)];
+        if (firsts.stale || !letterHolds(r, firsts))
+            group |= Group_Needed;
+        if (scope != nullptr && !presentedWithin(firsts.element, scope))
+            group |= Group_Outside;
+    }
     RawArray<uint32_t> order;
     RawArray<uint32_t> depths;
     for (uint32_t i = 0; i < r->firsts.count; ++i) {
         CssPresentationFirsts& firsts = r->firsts.data[i];
+        depths.push(flatDepth(firsts.element));
+        uint8_t group = needs.data[groupOf(i)];
+        if (group == (Group_Needed | Group_Outside))
+            firsts.stale = true;
+        if (group != Group_Needed)
+            continue;
         firsts.stale = false;
         clearFirsts(r, firsts);
         order.push(i);
-        depths.push(flatDepth(firsts.element));
     }
+    groups.reset();
+    needs.reset();
     sortItems(order.span(), [&](uint32_t a, uint32_t b) { return depths.data[a] < depths.data[b]; });
     RawArray<LinedBox> lined;
     // The held style of the letter's box for each entry of CssPresentation::firsts, or null.
@@ -4707,10 +5479,12 @@ void applyFirsts(PrCssPresentation* r) {
         uint32_t i = order.data[o];
         CssPresentationFirsts& firsts = r->firsts.data[i];
         uint32_t at = cssPresentationNodeEntry(r, firsts.element);
-        // A text field's text is not its content, so neither pseudo-element reaches it (csswg-drafts/issues/13926).
+        // A text field's text is not its content, so neither pseudo-element reaches it (csswg-drafts/issues/13926). A
+        // replaced element is no block container, whatever its display (css-display-3/#replaced-element).
         if (at == kHashMissing || !r->entries.data[at].boxed || r->entries.data[at].layoutNode == kPrLayoutNodeNone ||
                 r->entries.data[at].style == nullptr || !isBlockContainer(r->entries.data[at].style) ||
-                isTextField(firsts.element))
+                isTextField(firsts.element) ||
+                (prLayoutNodeKind(r->tree, r->entries.data[at].layoutNode) & PrLayoutNodeKindFlag_Element) == 0)
             continue;
         PrLayoutNode box = r->entries.data[at].layoutNode;
         bool reached = false;
@@ -4752,6 +5526,7 @@ void applyFirsts(PrCssPresentation* r) {
         }
         letters.data[i] = style;
         firsts.letterFull.append(letter.text.data, uint32_t(letter.text.size));
+        firsts.letterStart = uint32_t(letter.start);
         firsts.letterEnd = uint32_t(letter.end);
         firsts.letterSource = letter.box;
         firsts.letterBox = prLayoutNodeCreateElement(r->tree, kPrLayoutNodeNone, record);
@@ -4783,7 +5558,9 @@ void dropPrefetch(PrCssPresentation* r) {
 // Returns the style that a prefetch computed for `element` under `parentStyle`, or null if there is none. The walk
 // takes prefetched styles in tree order. A style computed under a different parent style is dropped, and the walk
 // computes the element's style itself. This happens if the parent presents an animation, which the cascade does not.
-// The walk takes an element's style only after its parent's, so the parent style that a prefetch read is still held.
+// The walk takes an element's style only after its parent's, so the parent style that a prefetch read is still held. A
+// prefetch computes no element's place in the top layer, whose ancestors' styles decide whether it renders there
+// (layerHolds), and so the style of an element that the top layer holds is dropped too.
 const CssComputedStyle* PR_NULLABLE takePrefetched(PrCssPresentation* r, const PrDomElement* element,
         const CssComputedStyle* PR_NULLABLE parentStyle, uint32_t* generating) {
     if (r->prefetchNext == r->prefetched.count)
@@ -4795,15 +5572,121 @@ const CssComputedStyle* PR_NULLABLE takePrefetched(PrCssPresentation* r, const P
     ++r->prefetchNext;
     const CssComputedStyle* style = next.style;
     *generating = next.generating;
-    if (next.parentStyle != parentStyle) {
+    if (next.parentStyle != parentStyle || (element->document->topLayer.count != 0 && domTopLayerContains(element))) {
         cssComputedStyleRelease(style);
         style = nullptr;
+    } else {
+        ++r->accrued.elementsStyledAhead;
     }
     if (r->prefetchNext == r->prefetched.count) {
         r->prefetched.clear();
         r->prefetchNext = 0;
     }
     return style;
+}
+
+// Drops the styles that a prefetch computed for the flat descendants of `element`, whose content the walk leaves to
+// layout, so that the walk takes the styles that follow them.
+void dropPrefetchedWithin(PrCssPresentation* r, const PrDomElement* element) {
+    while (r->prefetchNext != r->prefetched.count && r->prefetched.data[r->prefetchNext].element != element &&
+            presentedWithin(r->prefetched.data[r->prefetchNext].element, element)) {
+        cssComputedStyleRelease(r->prefetched.data[r->prefetchNext].style);
+        ++r->prefetchNext;
+    }
+    if (r->prefetchNext == r->prefetched.count) {
+        r->prefetched.clear();
+        r->prefetchNext = 0;
+    }
+}
+
+// Leaves to layout the content of `element`, at entry `at` and styled by `style`, which a walk restyles whole, if
+// `element` is a size query container that defers it (defersContents). `rematch` says whether what the content matches
+// may have changed, and `wasDeferred` whether an earlier restyle left it to layout as well. Returns true if it does.
+bool deferContents(PrCssPresentation* r, PrDomElement* element, uint32_t at, const CssComputedStyle* style,
+        bool rematch, bool wasDeferred) {
+    if (!defersContents(element, style))
+        return false;
+    r->entries.data[at].contentsDeferred = true;
+    r->entries.data[at].contentsRematch = rematch || r->features.count != 0;
+    if (!wasDeferred) {
+        domNodeRetain(element);
+        r->deferredContents.push(element);
+    }
+    dropPrefetchedWithin(r, element);
+    return true;
+}
+
+// --- Container queries ---
+
+// Keeps of the axes in which `at` was given a size those in which its style still lets layout give one: a style that a
+// change gives it may leave its box no size containment before the walk reaches it and forgets the size.
+void maskSized(CssContainerAncestor* at) {
+    if (at->sized == 0)
+        return;
+    if (at->style == nullptr || !queryContainable(at->element, at->style))
+        at->sized = 0;
+    else
+        at->sized &= cssContainerSizeAxes(at->style);
+}
+
+// Fills `at` with what container queries read of `element`: its presented style, and the size of its content box that
+// layout last styled its content for (CssPresentationEntry::querySize) in the axes that the style still has one in.
+void describeAncestor(const PrCssPresentation* r, const PrDomElement* element, CssContainerAncestor* at) {
+    uint32_t entry = cssPresentationNodeEntry(r, element);
+    const CssPresentationEntry* described = entry != kHashMissing ? &r->entries.data[entry] : nullptr;
+    at->element = element;
+    at->style = described != nullptr ? described->style : nullptr;
+    at->size = described != nullptr ? described->querySize : PrVec2{};
+    at->sized = described != nullptr ? described->querySized : 0;
+    maskSized(at);
+}
+
+// Moves `at` to the next flat tree ancestor that is an element, from the entries of the presentation `context`
+// (CssPresentation::containers). A cursor past the first is left as it is, which a source that continues from these
+// ancestors keeps for its own.
+bool nextAncestor(const void* PR_NULLABLE context, CssContainerAncestor* at) {
+    const PrCssPresentation* r = static_cast<const PrCssPresentation*>(context);
+    const PrDomElement* next =
+        at->cursor == 0 && at->self ? at->element : domElementFromNode(domFlatParent(at->element));
+    if (next == nullptr)
+        return false;
+    describeAncestor(r, next, at);
+    if (at->cursor == 0)
+        at->cursor = 1;
+    return true;
+}
+
+// The ancestors that the container queries of a prefetched element select from: its prefetched ancestors, whose styles
+// the prefetch computed before its own, then the subtree's root and its ancestors, whose styles the entries hold.
+struct PrefetchAncestors {
+    const PrCssPresentation* presentation;
+    uint32_t index;                 // the element's index among the prefetched elements
+};
+
+// The cursor of an ancestor of a prefetched element past the prefetched elements (CssContainerAncestor::cursor).
+constexpr uint32_t kPastPrefetched = UINT32_MAX;
+
+// Moves `at` to the next flat tree ancestor of a prefetched element (PrefetchAncestors). A cursor of a prefetched
+// ancestor is its index plus one.
+bool nextPrefetched(const void* PR_NULLABLE context, CssContainerAncestor* at) {
+    const PrefetchAncestors& ancestors = *static_cast<const PrefetchAncestors*>(context);
+    const PrCssPresentation* r = ancestors.presentation;
+    if (at->cursor != kPastPrefetched) {
+        uint32_t from = at->cursor == 0 ? ancestors.index : at->cursor - 1;
+        uint32_t parent = r->prefetched.data[from].parent;
+        if (parent == kHashMissing) {
+            at->element = r->prefetched.data[from].element;
+            at->cursor = kPastPrefetched;
+            return nextAncestor(r, at);
+        }
+        const CssPresentationPrefetch& above = r->prefetched.data[parent];
+        describeAncestor(r, above.element, at);
+        at->style = above.style;
+        maskSized(at);
+        at->cursor = parent + 1;
+        return true;
+    }
+    return nextAncestor(r, at);
 }
 
 // The state that the threads of a prefetch share.
@@ -4835,6 +5718,8 @@ void runPrefetch(void* PR_NULLABLE context, uint32_t slice, uint32_t) {
             if (entry.style != nullptr)
                 continue;
             entry.parentStyle = parentOf(*job, entry);
+            PrefetchAncestors ancestors{r, i};
+            CssContainerSource containers{nextPrefetched, &ancestors};
             CssCascadeInput input{
                 .element = entry.element,
                 .parent = entry.parentStyle,
@@ -4843,6 +5728,7 @@ void runPrefetch(void* PR_NULLABLE context, uint32_t slice, uint32_t) {
                 .fresh = false,
                 .matched = entry.matched,
                 .pseudo = CssPseudo_None,
+                .containers = &containers,
             };
             entry.style = cssCascadeStyle(&r->rules, &t.builder, &t.scratch, input);
             if (entry.matched == nullptr)
@@ -4856,28 +5742,25 @@ void runPrefetch(void* PR_NULLABLE context, uint32_t slice, uint32_t) {
 }
 
 // Computes the styles of the descendants of `element`, whose style is `style`, ahead of a walk that restyles each of
-// them. Divides the subtrees among the presentation's threads. Stops at the first element beyond `fresh` elements new
-// to the presentation, because the walk takes no more than that. Wakes a thread for each kPrefetchPerThread elements,
-// and does nothing for fewer than two threads' worth. `rematch` says whether what the descendants match may have
-// changed. If it has not, each descendant takes what it matched last, unless its own change, or the change of an
-// element between it and `element`, can change that.
-void prefetch(PrCssPresentation* r, PrDomElement* element, const CssComputedStyle* style, CssFontBases rootFont,
-        uint32_t fresh, bool rematch) {
+// them. Divides the subtrees among the presentation's threads. Wakes a thread for each kPrefetchPerThread elements, and
+// does nothing for fewer than two threads' worth. `rematch` says whether what the descendants match may have changed.
+// If it has not, each descendant takes what it matched last, unless its own change, or the change of an element between
+// it and `element`, can change that. If `defers`, the walk leaves to layout the content of the size query containers
+// among the descendants (Walk::defers), and none of it is computed: those that are containers as they were last styled.
+void prefetch(PrCssPresentation* r, PrDomElement* element, const CssComputedStyle* style, CssFontBases rootFont, bool rematch,
+        bool defers) {
     if (r->prefetchNext != r->prefetched.count || domAgentRestyleWidth(r->agent) == 1)
         return;
     // Lists the descendant elements in tree order, each with its parent's index and the end of its subtree.
     RawArray<uint32_t> open;
     DomFlatWalk walk;
-    for (PrDomNode* n = domFlatWalkNext(walk, element, element); n != nullptr; n = domFlatWalkNext(walk, element, n)) {
+    bool skip = false;
+    for (PrDomNode* n = domFlatWalkNext(walk, element, element); n != nullptr; n = domFlatWalkNext(walk, element, n, skip)) {
+        skip = false;
         PrDomElement* e = domElementFromNode(n);
         if (e == nullptr)
             continue;
         uint32_t entry = cssPresentationNodeEntry(r, e);
-        if (entry == kHashMissing || r->entries.data[entry].style == nullptr) {
-            if (fresh == 0)
-                break;
-            --fresh;
-        }
         PrDomNode* flatParent = domFlatParent(e);
         while (open.count != 0 && r->prefetched.data[open.last()].element != flatParent) {
             r->prefetched.data[open.last()].end = r->prefetched.count;
@@ -4893,6 +5776,8 @@ void prefetch(PrCssPresentation* r, PrDomElement* element, const CssComputedStyl
         r->prefetched.push(
             CssPresentationPrefetch{e, parent, 0, nullptr, nullptr, entry, matched, below, kGeneratingUnknown});
         open.push(r->prefetched.count - 1);
+        if (defers && entry != kHashMissing && r->entries.data[entry].style != nullptr)
+            skip = defersContents(e, r->entries.data[entry].style);
     }
     while (open.count != 0) {
         r->prefetched.data[open.last()].end = r->prefetched.count;
@@ -4926,6 +5811,8 @@ void prefetch(PrCssPresentation* r, PrDomElement* element, const CssComputedStyl
             continue;
         }
         entry.parentStyle = parentOf(job, entry);
+        PrefetchAncestors ancestors{r, root};
+        CssContainerSource containers{nextPrefetched, &ancestors};
         CssCascadeInput input{
             .element = entry.element,
             .parent = entry.parentStyle,
@@ -4934,6 +5821,7 @@ void prefetch(PrCssPresentation* r, PrDomElement* element, const CssComputedStyl
             .fresh = false,
             .matched = entry.matched,
             .pseudo = CssPseudo_None,
+            .containers = &containers,
         };
         entry.style = cssCascadeStyle(&r->rules, &r->threads.data[0].builder, &r->threads.data[0].scratch, input);
         if (entry.matched == nullptr)
@@ -4950,7 +5838,6 @@ void prefetch(PrCssPresentation* r, PrDomElement* element, const CssComputedStyl
     if (r->rules.reads.states)
         domResolveIds(r->document);
     prTaskPoolRun(pool, width, width, runPrefetch, &job);
-    r->accrued.elementsStyledAhead += count;
 }
 
 void releaseDroppedQueue(PrCssPresentation* r) {
@@ -4977,19 +5864,144 @@ void requeueReach(PrCssPresentation* r, PrDomNode* PR_NULLABLE node, CssBoxChang
     });
 }
 
-// The number of new elements that a restyle takes in between readings of the clock.
-constexpr uint32_t kDeadlineStride = 32;
+// Prepares the presentation's threads for a walk of the document, which may follow changes to the tree that their
+// matchers learned of.
+void startWalk(PrCssPresentation* r) {
+    startThreads(r);
+    for (uint32_t i = 0; i < r->threads.count; ++i)
+        cssCascadeScratchForget(&r->threads.data[i].scratch);
+    cssSiblingCounterForget(&r->keyframeSiblings);
+}
+
+// Records what the cascades read of the sizes of query containers: each reader queries containers, each container keeps
+// the truth that each condition of @container rules gave at its size (CssPresentationEntry::queryReads), and the axes
+// that container-relative lengths read of it (CssPresentationEntry::lengthAxes).
+void noteQueryReads(PrCssPresentation* r, RawArray<CssContainerRead>& reads) {
+    for (const CssContainerRead& read : reads) {
+        uint32_t reader = cssPresentationNodeEntry(r, read.reader);
+        if (reader != kHashMissing) {
+            r->entries.data[reader].queries = true;
+            r->queried = true;
+        }
+        uint32_t container = read.container != nullptr ? cssPresentationNodeEntry(r, read.container) : kHashMissing;
+        if (container == kHashMissing)
+            continue;
+        // A pseudo-element's query of its originating element, which the container's own walk restyles.
+        if (read.reader == read.container)
+            r->entries.data[container].queriesSelf = true;
+        if (read.condition == kCssContainerNone) {
+            r->entries.data[container].lengthAxes |= read.axis;
+            continue;
+        }
+        RawArray<CssPresentationQueryRead>& kept = r->entries.data[container].queryReads;
+        bool found = false;
+        for (CssPresentationQueryRead& was : kept) {
+            if (was.condition == read.condition) {
+                was.truth = read.truth;
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            kept.push(CssPresentationQueryRead{read.condition, read.truth});
+    }
+    reads.clear();
+}
+
+// Takes from the presentation's threads what the styles that a walk computed read, and forgets the tree that their
+// matchers learned of.
+void takeWalkReads(PrCssPresentation* r) {
+    for (uint32_t i = 0; i < r->threads.count; ++i) {
+        CssCascadeScratch& scratch = r->threads.data[i].scratch;
+        cssPresentationReadStructure(r, scratch.structure.span());
+        r->readsViewport = r->readsViewport || scratch.readsViewport;
+        r->countsSiblings = r->countsSiblings || scratch.siblings.readStructure;
+        cssMediaReadsAdd(&r->mediaReads, scratch.mediaReads);
+        noteQueryReads(r, scratch.containerReads);
+        r->accrued.elementsStyledCached += scratch.matchedHits;
+        scratch.matchedHits = 0;
+        cssCascadeScratchForget(&scratch);
+    }
+    r->countsSiblings = r->countsSiblings || r->keyframeSiblings.readStructure;
+    cssSiblingCounterForget(&r->keyframeSiblings);
+}
+
+// Marks for a restyle each element whose style queried a container's size, in the flat subtree of `element` without
+// `element`, so that its container queries are evaluated again. The marks reach up to `element` alone if `within` is
+// set, for a walk that visits `element` now, and to the root otherwise. Returns true if it marked any.
+bool markQueries(PrCssPresentation* r, PrDomElement* element, bool within) {
+    bool marked = false;
+    DomFlatWalk walk;
+    for (PrDomNode* n = domFlatWalkNext(walk, element, element); n != nullptr; n = domFlatWalkNext(walk, element, n)) {
+        uint32_t at = cssPresentationNodeEntry(r, n);
+        if (at == kHashMissing || !r->entries.data[at].queries)
+            continue;
+        marked = true;
+        if (!within) {
+            mark(n, DomStyleFlag_Self);
+            continue;
+        }
+        n->pending |= DomStyleFlag_Self;
+        for (PrDomNode* up = domFlatParent(n); up != nullptr && up != element; up = domFlatParent(up)) {
+            if ((up->pending & DomStyleFlag_Descendant) != 0)
+                break;
+            up->pending |= DomStyleFlag_Descendant;
+        }
+    }
+    domFlatWalkReset(walk);
+    return marked;
+}
+
+// Forgets what the content of each size query container read of it, whose conditions a new rule set numbers anew, and
+// marks each element whose style read a container's size, so that the next walk evaluates its queries in the new set.
+void forgetQueryReads(PrCssPresentation* r) {
+    for (uint32_t i = 0; i < r->entries.count; ++i) {
+        CssPresentationEntry& entry = r->entries.data[i];
+        entry.queryReads.clear();
+        entry.lengthAxes = 0;
+        entry.queriesSelf = false;
+        if (entry.queries && entry.node != nullptr && domElementFromNode(const_cast<PrDomNode*>(entry.node)) != nullptr)
+            mark(const_cast<PrDomNode*>(entry.node), DomStyleFlag_Self);
+    }
+}
+
+// Returns true if what container queries read of an element's style differs between `old` and `style`: whether it is a
+// query container and of which kind, its names, its writing mode, and its font, which the lengths of a size query
+// resolve against (css-conditional-5/#container-rule). A change to its custom properties, which style queries read,
+// restyles every descendant.
+bool queriedChanged(const CssComputedStyle* old, const CssComputedStyle* style) {
+    if (old->groups[CssStyleGroup_Box] != style->groups[CssStyleGroup_Box]) {
+        if (!cssValueRunEquals(cssComputedValue(old, PrCssProperty_ContainerType),
+                cssComputedValue(style, PrCssProperty_ContainerType)) ||
+                !cssValueRunEquals(cssComputedValue(old, PrCssProperty_ContainerName),
+                    cssComputedValue(style, PrCssProperty_ContainerName)))
+            return true;
+    }
+    CssFontBases was = cssStyleFontBases(old);
+    CssFontBases now = cssStyleFontBases(style);
+    return was.em != now.em || was.lh != now.lh || cssComputedFirstKeyword(old, PrCssProperty_WritingMode) !=
+        cssComputedFirstKeyword(style, PrCssProperty_WritingMode);
+}
 
 // The state of one update as it walks the document.
 struct Walk {
     PrCssPresentation* presentation;
     bool all;                       // every element is restyled
-    uint32_t fresh;                 // number of new elements that it may still take in, or UINT32_MAX for all
-    uint32_t taken;                 // number of new elements that it took in
-    double deadline;                // time on the monotonic clock after which it takes in no more, or 0 for none
-    bool parallel;                  // a restyle of whole subtrees is divided among the presentation's threads
+    bool parallel;                  // a restyle of whole subtrees divides them among the agent's pool
     CssFontBases rootFont;          // font bases of the root, for root-relative lengths
     PrDomElement* PR_NULLABLE body; // the body element (html/#the-body-element-2)
+
+    // The elements visited are in the flat subtree of a size query container, or are its pseudo-elements, which layout
+    // may restyle again in the update (CssPresentationDeferredAnimation).
+    bool contained;
+
+    // The size query container whose content layout restyles (restyleContents), if the walk is that restyle, and
+    // whether the walk leaves to layout the content of the other containers that it would restyle whole
+    // (CssPresentationEntry::contentsDeferred). Layout restyles the content of a container that it lays out, at the
+    // size that it gives it. One whose box it keeps as it was leaves the content to the update, which styles it after
+    // the layout and lays out again what that changes.
+    const PrDomElement* PR_NULLABLE scope;
+    bool defers;
 };
 
 // Decides whether a text node has a box, which it has if its parent has a box and the node has data. Returns true if
@@ -5053,11 +6065,51 @@ void placePseudo(PrCssPresentation* r, const PrDomElement* element, uint32_t whi
         placeBox(r, box, r->entries.data[own].layoutNode, next);
 }
 
+// Returns true if `style` is the style of an element rendered in the top layer (css-position-4/#top-layer), whose box,
+// if it has one, is a root of the layout tree, which the viewport lays out over the root's (layoutRootsOf).
+bool rendersInTopLayer(const CssComputedStyle* PR_NULLABLE style) {
+    return style != nullptr && (style->flags & CssStyleFlag_TopLayer) != 0;
+}
+
+// Returns true if an element rendered in the top layer at the entry `at` is a root of the layout tree.
+bool layeredRoot(const PrCssPresentation* r, uint32_t at) {
+    return at != kHashMissing && !isPseudo(r->entries.data[at].node) && rendersInTopLayer(r->entries.data[at].style);
+}
+
+// Returns true if `element`, styled by `style`, generates a box, where `parentBox` says whether its parent's box holds
+// its children's. A foreignObject of SVG content has a box of its own, a root of the layout tree, whatever its
+// parent's. An element rendered in the top layer has one only where its parent's box would hold it, which no ancestor
+// of display none or replaced element does (css-position-4/#top-styling).
+bool generatesOwnBox(const PrDomElement* element, const CssComputedStyle* style, bool parentBox) {
+    return (parentBox || isForeignRoot(element)) && generatesBox(element, style);
+}
+
+// Marks for a restyle each element of the top layer in the flat subtree of `element`, without `element`, whose display
+// or boxes changed. Those decide whether the elements of the top layer render there (layerHolds) and have a box
+// (generatesOwnBox), which is a root, apart from the boxes of the subtree that come and go with the element's. The
+// marks reach up to `element`, for a walk that visits it now. Returns true if it marked any.
+bool markLayered(PrCssPresentation* r, PrDomElement* element) {
+    bool marked = false;
+    for (PrDomElement* layered : r->document->topLayer) {
+        if (layered == element || !presentedWithin(layered, element))
+            continue;
+        marked = true;
+        layered->pending |= DomStyleFlag_Self;
+        for (PrDomNode* up = domFlatParent(layered); up != nullptr && up != element; up = domFlatParent(up)) {
+            if ((up->pending & DomStyleFlag_Descendant) != 0)
+                break;
+            up->pending |= DomStyleFlag_Descendant;
+        }
+    }
+    return marked;
+}
+
 // Puts the boxes of the element's children under `box`, from `next` on, in their order, between the boxes of its
 // ::before and its ::after (css-pseudo-4/#generated-content). The box of its ::marker comes first, ahead of ::before
 // (css-lists-3/#marker-pseudo). The root's page-margin boxes follow its ::after. A text control's ::field-content
 // follows ::before. A child of display contents is replaced by the boxes of its own children, and its text is set in
-// its record.
+// its record. A child rendered in the top layer, and its ::backdrop, have boxes of their own, which are roots
+// (layoutRootsOf).
 void placeChildren(PrCssPresentation* r, const PrDomElement* element, PrLayoutNode box, PrLayoutNode& next) {
     PrLayoutStyleIndex textStyle = kPrLayoutStyleNone;
     bool styled = false;
@@ -5071,7 +6123,7 @@ void placeChildren(PrCssPresentation* r, const PrDomElement* element, PrLayoutNo
             return;
         }
         PrLayoutNode node = at != kHashMissing ? r->entries.data[at].layoutNode : PrLayoutNode(kPrLayoutNodeNone);
-        if (node == kPrLayoutNodeNone)
+        if (node == kPrLayoutNodeNone || layeredRoot(r, at))
             return;
         if (domIsText(child)) {
             if (!styled)
@@ -5118,8 +6170,13 @@ void reconcile(PrCssPresentation* r, PrDomElement* element, PrLayoutNode box) {
 //
 // A text field's ::field-content generates one if its content is not none and its display generates one. It is the
 // field's text, which content normal leaves empty until the field holds a value.
+//
+// A ::backdrop generates one while its element is rendered in the top layer, if its content is not none and its display
+// generates one (css-position-4/#backdrop). Its content does not default to none, as that of ::before does.
 bool generatesPseudo(const PrDomElement* element, CssPseudo pseudo, const CssComputedStyle* style) {
     PrCssKeyword content = cssComputedFirstKeyword(style, PrCssProperty_Content);
+    if (pseudo == CssPseudo_Backdrop)
+        return rendersInTopLayer(style) && content != PrCssKeyword_None && generatesBox(element, style);
     if (pseudo == CssPseudo_FieldContent)
         return isTextField(element) && content != PrCssKeyword_None && generatesBox(element, style);
     if (cssPseudoIsMarker(pseudo)) {
@@ -5207,7 +6264,11 @@ void eachGenerated(PrCssPresentation* r, const CssComputedStyle* style, CssPseud
         fieldText(originating, isMasked(r, originating), text);
         return;
     }
-    CssValueRun content = cssComputedValue(style, PrCssProperty_Content);
+    // A ::backdrop's content decides only whether it generates a box. Like an element's, it holds no strings, counters
+    // or images (css-content-3/#content-property).
+    if (pseudo == CssPseudo_Backdrop)
+        return;
+    CssValueRun content = cssValueTreeScoped(cssComputedValue(style, PrCssProperty_Content), nullptr);
     auto counterText = [&](uint32_t at) {
         uint32_t start = at == 0 ? 0 : counters.ends.data[at - 1];
         uint32_t end = at < counters.ends.count ? counters.ends.data[at] : start;
@@ -5220,8 +6281,8 @@ void eachGenerated(PrCssPresentation* r, const CssComputedStyle* style, CssPseud
             CssColorEnvironment environment = colorEnvironmentOf(r, r->headroom, readsOutside);
             markerImage = schemeImageOf(markerImage, ColorTarget{cssStyleColorContext(style, environment), 0});
         }
-        bool shown =
-            (scheme && cssValueRunFirstKeyword(markerImage) == PrCssKeyword_None) || imageShows(r, markerImage);
+        bool shown = (scheme && cssValueRunFirstKeyword(markerImage) == PrCssKeyword_None) ||
+            imageShows(r, markerImage, readsOutside);
         if (shown) {
             image(markerImage);
             text(" ");
@@ -5242,7 +6303,7 @@ void eachGenerated(PrCssPresentation* r, const CssComputedStyle* style, CssPseud
         } else if (cssValueIsFunction(item, PrCssKeyword_Counter) || cssValueIsFunction(item, PrCssKeyword_Counters) ||
                 cssValueIsKeyword(item, PrCssKeyword_OpenQuote) || cssValueIsKeyword(item, PrCssKeyword_CloseQuote)) {
             prTextBufferAppend(&run, counterText(next++));
-        } else if (urlOf(cssValueSubtree(content, i), &reference) || isFilterImage(cssValueSubtree(content, i))) {
+        } else if (urlOf(cssValueSubtree(content, i), &reference) || generatedImage(cssValueSubtree(content, i))) {
             if (run.size != 0)
                 text(prTextBufferView(&run));
             prTextBufferClear(&run);
@@ -5336,16 +6397,21 @@ void applyGenerated(PrCssPresentation* r, CssPresentationEntry& entry) {
     PrLayoutStyleIndex record = kPrLayoutStyleNone;
     bool reads = false;
     const PrDomElement* originating = domElementFromNode(pseudo->parent);
+    // An image that is loading projects the pseudo-element again when it loads.
+    r->projecting = node;
     eachGenerated(r, entry.style, pseudo->pseudo, originating, pseudo->counters, &reads,
         [&](PrStringView text) { prLayoutNodeCreateText(r->tree, box, text); }, [&](CssValueRun value) {
-            // A generated image, or a transparent image, which paints nothing.
+            // A generated image, or a transparent image, which paints nothing. A generated image that cannot be
+            // displayed has no box, as a missing image has none.
             bool generated = generatedImage(value);
             if (generated || cssValueRunFirstKeyword(value) == PrCssKeyword_None) {
-                PrLayoutNaturalSize natural;
-                if (generated)
-                    natural = generatedNaturalOf(r, value, imageDrawingOf(r, entry.style));
-                else
-                    natural = prLayoutNaturalSizeNone();
+                PrLayoutNaturalSize natural = prLayoutNaturalSizeNone();
+                if (generated) {
+                    CssColorEnvironment environment = colorEnvironmentOf(r, r->headroom, &reads);
+                    ColorTarget target{cssStyleColorContext(entry.style, environment), 0};
+                    if (!generatedNaturalOf(r, value, target, imageDrawingOf(r, entry.style), &natural))
+                        return;
+                }
                 if (isMarker)
                     natural = markerImageSize(natural, entry.style->font.em);
                 PrLayoutStyleIndex painted = anonymousRecord(r, entry.style, generated ? value : CssValueRun{}, &reads);
@@ -5398,6 +6464,102 @@ CssPresentationPseudo* createPseudo(PrDomNode* parent, CssPseudo which) {
     return pseudo;
 }
 
+// Keeps the styles before the update of `target`, whose entry is at `at`: `element` or one of the pseudo-elements that
+// it originates, which layout may restyle again in the update. They are its base style `oldBase` and presented style
+// `old`, null if the update styles it first. Its animations then wait for the update's layout
+// (CssPresentationDeferredAnimation).
+void holdBeforeChange(PrCssPresentation* r, uint32_t at, const PrDomNode* target, const PrDomElement* element,
+        const CssComputedStyle* PR_NULLABLE oldBase, const CssComputedStyle* PR_NULLABLE old) {
+    CssPresentationEntry& entry = r->entries.data[at];
+    if (entry.deferredAnimation != 0)
+        return;
+    domNodeRetain(const_cast<PrDomElement*>(element));
+    if (oldBase != nullptr)
+        cssComputedStyleRetain(oldBase);
+    if (old != nullptr)
+        cssComputedStyleRetain(old);
+    r->deferredAnimations.push(CssPresentationDeferredAnimation{
+        .target = target,
+        .element = element,
+        .oldBase = oldBase,
+        .old = old,
+    });
+    entry.deferredAnimation = r->deferredAnimations.count;
+}
+
+// Returns true if an earlier restyle of the entry's target in this update gave its animations a base style, which a
+// later one replaces (CssPresentationDeferredAnimation::base).
+bool restylesAnimations(const PrCssPresentation* r, const CssPresentationEntry& entry) {
+    return entry.deferredAnimation != 0 && r->deferredAnimations.data[entry.deferredAnimation - 1].base != nullptr;
+}
+
+// Starts, changes and cancels the animations of `target`, whose entry is at `at`, as its base style changes from
+// `oldBase` to `base` (cssAnimateRestyled). A target whose styles before the update are held (holdBeforeChange) waits
+// for the update's layout instead, with `base` as its latest base style.
+void restyleAnimations(PrCssPresentation* r, uint32_t at, const PrDomNode* target,
+        const CssComputedStyle* PR_NULLABLE oldBase, const CssComputedStyle* PR_NULLABLE old,
+        const CssComputedStyle* base, const CssAnimateContext& context, const CssColorEnvironment& environment) {
+    CssPresentationEntry& entry = r->entries.data[at];
+    if (entry.deferredAnimation == 0) {
+        cssAnimateRestyled(r, target, oldBase, old, base, context, environment);
+        return;
+    }
+    CssPresentationDeferredAnimation& deferred = r->deferredAnimations.data[entry.deferredAnimation - 1];
+    cssComputedStyleRelease(deferred.base);
+    cssComputedStyleRelease(deferred.parent);
+    cssComputedStyleRetain(base);
+    if (context.parent != nullptr)
+        cssComputedStyleRetain(context.parent);
+    deferred.base = base;
+    deferred.parent = context.parent;
+    deferred.rootFont = context.rootFont;
+    deferred.environment = environment;
+}
+
+// Decides the animations of the restyles that waited for this update's layout (CssPresentationDeferredAnimation), from
+// each target's styles before the update to its last base style, and marks each target that has animations to present
+// them. Returns true if any did, which the update then styles and lays out again.
+bool decideDeferredAnimations(PrCssPresentation* r) {
+    if (r->deferredAnimations.count == 0)
+        return false;
+    bool decided = false;
+    for (uint32_t i = 0; i < r->deferredAnimations.count; ++i) {
+        CssPresentationDeferredAnimation& deferred = r->deferredAnimations.data[i];
+        const PrDomNode* target = deferred.target;
+        uint32_t own = target != nullptr ? cssPresentationNodeEntry(r, target) : kHashMissing;
+        if (own != kHashMissing && r->entries.data[own].style == nullptr) {
+            // A pseudo-element that the update ended without generating loses its animations.
+            r->entries.data[own].deferredAnimation = 0;
+            cssAnimateForget(r, target);
+            domNodeRelease(const_cast<PrDomElement*>(deferred.element));
+        } else if (target != nullptr && deferred.base == nullptr) {
+            r->entries.data[own].deferredAnimation = 0;
+            domNodeRelease(const_cast<PrDomElement*>(deferred.element));
+        } else if (target != nullptr) {
+            uint32_t at = cssPresentationNodeEntry(r, target);
+            r->entries.data[at].deferredAnimation = 0;
+            CssAnimateContext context{deferred.parent, deferred.rootFont, viewportOf(r)};
+            // A target with no animations before the decision or after it presents its base style, as the walk did.
+            bool animated = cssAnimateHas(r, target);
+            cssAnimateRestyled(r, target, deferred.oldBase, deferred.old, deferred.base, context, deferred.environment);
+            // What the keyframes' cascades read of containers is noted as a walk's reads are.
+            noteQueryReads(r, r->threads.data[0].scratch.containerReads);
+            if (animated || cssAnimateHas(r, target)) {
+                mark(const_cast<PrDomNode*>(target), DomStyleFlag_Animate);
+                r->changed = true;
+                decided = true;
+            }
+            domNodeRelease(const_cast<PrDomElement*>(deferred.element));
+        }
+        cssComputedStyleRelease(deferred.oldBase);
+        cssComputedStyleRelease(deferred.old);
+        cssComputedStyleRelease(deferred.base);
+        cssComputedStyleRelease(deferred.parent);
+    }
+    r->deferredAnimations.clear();
+    return decided;
+}
+
 // Returns true if a pseudo-element of the entry at `at`, or a marker of one, has a change marked on it.
 bool pseudoMarked(const PrCssPresentation* r, uint32_t at) {
     for (const CssPresentationPseudo* pseudo : r->entries.data[at].pseudos) {
@@ -5412,6 +6574,14 @@ bool pseudoMarked(const PrCssPresentation* r, uint32_t at) {
 
 void visitMarkerOf(Walk& w, uint32_t at, CssPseudo kind, PrDomElement* element,
     const CssComputedStyle* PR_NULLABLE style, bool restyle, bool suppressed);
+
+// Leaves the element, which the top layer holds, or its ::backdrop, to the restyle after the layout whose restyle of a
+// size query container's content reached it (Walk::scope, layeredStale).
+void deferLayered(PrCssPresentation* r, PrDomElement* element) {
+    mark(element, DomStyleFlag_Self);
+    r->changed = true;
+    r->layeredStale = true;
+}
 
 // Brings the pseudo-element `kind` that the entry at `at` holds at `which` up to date: its style, under `parent`, the
 // presented style of what originates it, its animations, its box, and whether it takes part in the counter pass.
@@ -5435,17 +6605,21 @@ bool visitPseudo(Walk& w, uint32_t at, uint32_t which, CssPseudo kind, PrDomElem
         pseudo->pending = 0;
     bool kept = own != kHashMissing && r->entries.data[own].style != nullptr;
     const CssComputedStyle* base = nullptr;
+    // The input that the pseudo-element's style cascades from, alike for its base style and its animated custom
+    // properties.
+    CssCascadeInput input{
+        .element = element,
+        .parent = parent,
+        .rootFont = w.rootFont,
+        .viewport = viewportOf(r),
+        .fresh = false,
+        .matched = nullptr,
+        .pseudo = cascadedPseudo(element, kind),
+        .containers = &r->containers,
+        .topLayer = pseudoInTopLayer(kind, parent),
+    };
     if (restyle && generating) {
         PR_ASSERT(parent != nullptr);
-        CssCascadeInput input{
-            .element = element,
-            .parent = parent,
-            .rootFont = w.rootFont,
-            .viewport = viewportOf(r),
-            .fresh = false,
-            .matched = nullptr,
-            .pseudo = cascadedPseudo(element, kind),
-        };
         base = cssCascadeStyle(&r->rules, &r->threads.data[0].builder, &r->threads.data[0].scratch, input);
     } else if (!restyle && !suppressed && kept) {
         const CssPresentationEntry& entry = r->entries.data[own];
@@ -5467,7 +6641,11 @@ bool visitPseudo(Walk& w, uint32_t at, uint32_t which, CssPseudo kind, PrDomElem
             cssCountersChanged(r, element);
         entry.counts = false;
         entry.listItem = false;
-        if (entry.animated)
+        // A pseudo-element that layout may generate again in the update keeps its animations, which the decision
+        // forgets if it ends the update not generated (decideDeferredAnimations).
+        if (restyle && w.contained && entry.style != nullptr)
+            holdBeforeChange(r, own, pseudo, element, entry.base != nullptr ? entry.base : entry.style, entry.style);
+        if (entry.animated && entry.deferredAnimation == 0)
             cssAnimateForget(r, pseudo);
         entry.animated = false;
         entry.sideEffects = CssAnimateSideEffects{};
@@ -5490,17 +6668,27 @@ bool visitPseudo(Walk& w, uint32_t at, uint32_t which, CssPseudo kind, PrDomElem
     // The style that the pseudo-element presents: its base style with its animations, sampled again if the time moved
     // them.
     const CssComputedStyle* pseudoStyle = old;
+    if (restyle && w.contained)
+        holdBeforeChange(r, own, pseudo, element, old != nullptr ? oldBase : nullptr, old);
     if (restyle || ((flags & DomStyleFlag_Animate) != 0 && old != nullptr)) {
         bool animationReads = false;
         CssColorEnvironment environment = colorEnvironmentOf(r, r->headroom, &animationReads);
         const CssStyleValues* initial = r->styles.initial[CssStyleGroup_Animation];
-        if (restyle && (entry.animated || base->groups[CssStyleGroup_Animation] != initial || cssAnimateHas(r, pseudo))) {
+        if (restyle && (entry.animated || restylesAnimations(r, entry) ||
+                base->groups[CssStyleGroup_Animation] != initial || cssAnimateHas(r, pseudo))) {
             CssAnimateContext context{parent, w.rootFont, viewportOf(r)};
-            cssAnimateRestyled(r, pseudo, old != nullptr ? oldBase : nullptr, old, base, context, environment);
+            restyleAnimations(r, own, pseudo, old != nullptr ? oldBase : nullptr, old, base, context, environment);
         }
         entry.animated = cssAnimateHas(r, pseudo);
         if (entry.animated) {
-            pseudoStyle = cssAnimateApply(r, pseudo, base, false, environment);
+            CssAnimateContext context{parent, w.rootFont, viewportOf(r)};
+            const CssComputedStyle* animatedBase = base;
+            if (cssAnimateInvolvesCascade(r, pseudo, base, false))
+                animatedBase = cssAnimateCascade(r, pseudo, base, input, false, context);
+            else
+                cssComputedStyleRetain(base);
+            pseudoStyle = cssAnimateApply(r, pseudo, animatedBase, false, environment);
+            cssComputedStyleRelease(animatedBase);
         } else {
             pseudoStyle = base;
             cssComputedStyleRetain(pseudoStyle);
@@ -5626,12 +6814,24 @@ bool visitPseudos(Walk& w, uint32_t at, PrDomElement* element, const CssComputed
     // A text field's part is its own, which no rule for unusual boxes suppresses.
     if (restyle && holds && isTextField(element))
         generating |= 1u << CssPseudo_FieldContent;
+    // An element rendered in the top layer has a ::backdrop while it has a box (css-position-4/#backdrop). Its box is a
+    // root before the element's, rather than among the children's (layoutRootsOf).
+    bool boxed = r->entries.data[at].boxed;
+    if (restyle && boxed && rendersInTopLayer(style))
+        generating |= 1u << CssPseudo_Backdrop;
     if (generating == 0 && !any)
         return false;
     for (uint32_t which = 0; which < kCssPresentationPseudos; ++which) {
         CssPseudo kind = CssPseudo(CssPseudo_Before + which);
-        bool hidden = kind == CssPseudo_FieldContent ? !holds : suppressed;
-        changed = visitPseudo(w, at, which, kind, element, style, restyle, (generating & (1u << kind)) != 0, hidden) || changed;
+        if (kind == CssPseudo_Backdrop && w.scope != nullptr) {
+            if (restyle && ((generating & (1u << kind)) != 0 || r->entries.data[at].pseudos[which] != nullptr))
+                deferLayered(r, element);
+            continue;
+        }
+        bool hidden = kind == CssPseudo_FieldContent ? !holds : kind == CssPseudo_Backdrop ? !boxed : suppressed;
+        bool made = visitPseudo(w, at, which, kind, element, style, restyle, (generating & (1u << kind)) != 0, hidden);
+        if (kind != CssPseudo_Backdrop)
+            changed = made || changed;
     }
     return changed;
 }
@@ -5644,33 +6844,33 @@ bool visitPseudos(Walk& w, uint32_t at, PrDomElement* element, const CssComputed
 bool visitElement(Walk& w, PrDomElement* element, const CssComputedStyle* PR_NULLABLE parentStyle, ParentChange parent,
         bool forced, bool rematch, bool parentBox) {
     PrCssPresentation* r = w.presentation;
+    if (w.scope != nullptr && element != w.scope && r->document->topLayer.count != 0 && domTopLayerContains(element)) {
+        deferLayered(r, element);
+        return false;
+    }
     ++r->accrued.elementsVisited;
     DomStyleFlags flags = element->pending;
     element->pending = 0;
     uint32_t at = entryFor(r, element);
     const CssComputedStyle* old = r->entries.data[at].style;
     const CssComputedStyle* oldBase = r->entries.data[at].base != nullptr ? r->entries.data[at].base : old;
+    bool wasLayered = rendersInTopLayer(old);
     bool carried = r->features.count != 0 && carries(element, r->features.data, r->features.count);
     bool matches = w.all || rematch || old == nullptr || (flags & DomStyleFlag_Self) != 0 || carried;
     // The style that the element presents takes the parent's value of a property that does not inherit if its base
     // style or one of its animations does.
     bool restyle = matches || forced || parent == ParentChange_Inherited ||
-        (parent == ParentChange_Reset && (oldBase->inheritsReset || old->inheritsReset));
+        (parent == ParentChange_Reset && ((oldBase->flags | old->flags) & CssStyleFlag_InheritsReset) != 0);
     bool animate = (flags & DomStyleFlag_Animate) != 0 && old != nullptr;
-    if (old == nullptr) {
-        ++w.taken;
-        if (w.fresh != UINT32_MAX)
-            --w.fresh;
-        // The clock is read periodically, as new elements are taken in.
-        if (w.deadline != 0 && w.taken % kDeadlineStride == 0 && prTimeMonotonicMilliseconds() > w.deadline)
-            w.fresh = 0;
-    }
     ParentChange change = ParentChange_None;
     bool customChanged = false;
     // The pseudo-elements that may generate a box, if a prefetch found them with the style.
     uint32_t generating = kGeneratingUnknown;
-    // An element that only its animations change keeps its custom properties.
+    // Whether the style that the element presents keeps its custom properties.
     bool sameCustom = true;
+    // Whether the base styles' custom properties compared, and how.
+    bool baseCompared = false;
+    bool sameBaseCustom = false;
     // Whether the restyle changed the element's counter properties or whether it is a list item, and whether it changed
     // the element's style containment, which scopes the counters of its subtree.
     bool countersChanged = false;
@@ -5678,9 +6878,16 @@ bool visitElement(Walk& w, PrDomElement* element, const CssComputedStyle* PR_NUL
     // Whether the restyle changed a computed value, which is all that SVG content reads.
     bool valuesChanged = false;
     const CssComputedStyle* style = old;
+    // Whether what container queries read of the element changed, its display changed while the top layer holds any
+    // element, and its font changed, decided while its old style is held.
+    bool queriesChanged = false;
+    bool displayChanged = false;
+    bool fontChanged = old == nullptr;
     if (restyle || animate) {
         const CssComputedStyle* base = oldBase;
         if (restyle) {
+            if (w.contained)
+                holdBeforeChange(r, at, element, element, old != nullptr ? oldBase : nullptr, old);
             base = takePrefetched(r, element, parentStyle, &generating);
             if (base == nullptr) {
                 const RawArray<uint32_t>* cached = matches ? nullptr : cachedMatches(r, at);
@@ -5692,30 +6899,47 @@ bool visitElement(Walk& w, PrDomElement* element, const CssComputedStyle* PR_NUL
             // What the element matched last decides its pseudo-elements, as it decides its style.
             if (!matches && cachedMatches(r, at) != nullptr && generating == kGeneratingUnknown)
                 generating = r->entries.data[at].generating;
-            // The style that an element presents has the custom properties of its base style, whatever its animations
-            // do. Comparing the custom properties of the base styles therefore says whether those that the element
-            // presents changed.
-            sameCustom = old != nullptr && cssCustomPropertiesEqual(oldBase->custom, base->custom);
-            if (old != nullptr && sameStyle(oldBase, base, sameCustom))
+            sameBaseCustom = old != nullptr && cssCustomPropertiesEqual(oldBase->custom, base->custom);
+            baseCompared = true;
+            if (old != nullptr && sameStyle(oldBase, base, sameBaseCustom))
                 ++r->accrued.elementsStyledUnchanged;
         } else {
             cssComputedStyleRetain(base);
         }
-        // An element with no animations and an initial animation group starts no animations.
+        // An element with no animations and an initial animation group starts no animations, and declares no timelines
+        // unless it declared them before.
         CssPresentationEntry& entry = r->entries.data[at];
         const CssStyleValues* initial = r->styles.initial[CssStyleGroup_Animation];
         // Animated colors resolve for the display, as the box's colors do. A new headroom then restyles the element.
         bool animationReads = false;
         CssColorEnvironment environment = colorEnvironmentOf(r, r->headroom, &animationReads);
-        if (restyle &&
-                (entry.animated || base->groups[CssStyleGroup_Animation] != initial || cssAnimateHas(r, element))) {
+        if (restyle && (entry.animated || restylesAnimations(r, entry) ||
+                base->groups[CssStyleGroup_Animation] != initial || cssAnimateHas(r, element) ||
+                cssAnimateDeclaresTimelines(r, element))) {
             CssAnimateContext context{parentStyle, w.rootFont, viewportOf(r)};
-            cssAnimateRestyled(r, element, old != nullptr ? oldBase : nullptr, old, base, context, environment);
+            restyleAnimations(r, at, element, old != nullptr ? oldBase : nullptr, old, base, context, environment);
         }
+        // The end of a transition that carried the element to display none stops its CSS animations. A restyle that
+        // waits for the layout decides the element's transitions later.
         entry.animated = cssAnimateHas(r, element);
+        if (entry.animated && entry.deferredAnimation == 0) {
+            cssAnimateStopUnrendered(r, element, base);
+            entry.animated = cssAnimateHas(r, element);
+        }
         if (entry.animated) {
-            // A compositor runs the composited animations. The element's box keeps its base effects, as a layer.
-            style = cssAnimateApply(r, element, base, false, environment);
+            // The animations of custom properties apply in the cascade, under those of the longhands. A compositor runs
+            // the composited animations. The element's box keeps its base effects, as a layer.
+            const CssComputedStyle* animatedBase = base;
+            bool layered = layerHolds(r, element);
+            if (cssAnimateInvolvesCascade(r, element, base, layered)) {
+                CssAnimateContext context{parentStyle, w.rootFont, viewportOf(r)};
+                CssCascadeInput input = cascadeInput(r, element, parentStyle, w.rootFont, false, cachedMatches(r, at));
+                animatedBase = cssAnimateCascade(r, element, base, input, layered, context);
+            } else {
+                cssComputedStyleRetain(base);
+            }
+            style = cssAnimateApply(r, element, animatedBase, false, environment);
+            cssComputedStyleRelease(animatedBase);
             if (animate)
                 ++r->accrued.elementsAnimated;
         } else {
@@ -5733,6 +6957,11 @@ bool visitElement(Walk& w, PrDomElement* element, const CssComputedStyle* PR_NUL
             else
                 entry.direction = CssPresentationDirection_Ltr;
         }
+        // The custom properties presented are the base styles' unless animations gave them, which compared once.
+        if (baseCompared && old != nullptr && old->custom == oldBase->custom && style->custom == base->custom)
+            sameCustom = sameBaseCustom;
+        else
+            sameCustom = old != nullptr && cssCustomPropertiesEqual(old->custom, style->custom);
         change = changeOf(old, style, sameCustom);
         valuesChanged = style != old && (old == nullptr || !sameStyle(old, style, sameCustom));
         // A change to the custom properties restyles every descendant, because descendants inherit them.
@@ -5752,6 +6981,11 @@ bool visitElement(Walk& w, PrDomElement* element, const CssComputedStyle* PR_NUL
             requeueReach(r, element->parent, CssBoxChange_Children);
         if (old != nullptr && r->refined && styleReaches(element, old, style))
             requeueReach(r, element, CssBoxChange_Style);
+        queriesChanged = old != nullptr && style != old && r->queried && queriedChanged(old, style);
+        displayChanged = r->document->topLayer.count != 0 && old != nullptr && style != old &&
+            cssComputedFirstKeyword(old, PrCssProperty_Display) !=
+            cssComputedFirstKeyword(style, PrCssProperty_Display);
+        fontChanged = old == nullptr || old->groups[CssStyleGroup_Font] != style->groups[CssStyleGroup_Font];
         cssComputedStyleRelease(entry.base);
         cssComputedStyleRelease(old);
         entry.style = style;
@@ -5781,23 +7015,59 @@ bool visitElement(Walk& w, PrDomElement* element, const CssComputedStyle* PR_NUL
         // (css-values-4/#font-relative-lengths).
         CssFontBases rootFont = cssStyleFontBases(style);
         // rex, rcap, rch and ric also read the root's font. A page that has measured no metric has never read it.
-        bool metrics = r->readsMetrics &&
-            (old == nullptr || old->groups[CssStyleGroup_Font] != style->groups[CssStyleGroup_Font]);
+        bool metrics = r->readsMetrics && fontChanged;
         if ((rootFont.em != w.rootFont.em || rootFont.lh != w.rootFont.lh || metrics) && !w.all)
             w.all = true;
         w.rootFont = rootFont;
     }
-    bool subtree = forced || (flags & DomStyleFlag_Subtree) != 0 || customChanged;
+    // A change to what container queries read of the element evaluates again the queries of its descendants that read
+    // its size, as does a change that leaves it no box that layout gives a size in an axis that it gave one in. Layout
+    // gives a size only to a box under size containment (PrLayoutQueryState), and the element forgets the size that its
+    // content was styled for in each other axis, before its descendants are styled. Each such change changes or erases
+    // the container's box, so that layout gives it its size again when it lays the box out.
+    bool requeried = false;
+    if (old != nullptr && style != old) {
+        CssPresentationEntry& queried = r->entries.data[at];
+        CssContainerAxisFlags sizable = 0;
+        if (queried.querySized != 0 && queryContainable(element, style))
+            sizable = cssContainerSizeAxes(style) & (CssContainerAxisFlag_Width | CssContainerAxisFlag_Height);
+        bool unsized = (queried.querySized & ~sizable) != 0;
+        if (unsized || queriesChanged) {
+            queried.querySized &= sizable;
+            if (queried.querySized == 0)
+                queried.querySize = PrVec2{};
+            queried.queryReads.clear();
+            queried.lengthAxes = 0;
+            requeried = markQueries(r, element, true);
+        }
+    }
+    // Content that an earlier restyle left to layout is restyled with this one.
+    bool wasDeferred = r->entries.data[at].contentsDeferred;
+    bool rematchBefore = false;
+    bool madeBefore = false;
+    if (wasDeferred) {
+        rematchBefore = r->entries.data[at].contentsRematch;
+        madeBefore = r->entries.data[at].contentsMade;
+        r->entries.data[at].contentsDeferred = false;
+        r->entries.data[at].contentsRematch = false;
+        r->entries.data[at].contentsMade = false;
+    }
+    bool subtree = forced || (flags & DomStyleFlag_Subtree) != 0 || customChanged || wasDeferred;
     // What the descendants match changes with a change that reaches the subtree, or with the features that this element
     // pushes.
-    bool childRematch = rematch || (flags & DomStyleFlag_Subtree) != 0;
-    // For a change that restyles every descendant, their styles are computed ahead in parallel, if a caller waits for
-    // the result.
-    if (w.parallel && domFlatHasChildren(element) && (w.all || subtree))
-        prefetch(r, element, style, w.rootFont, w.fresh, w.all || childRematch || (flags & DomStyleFlag_Features) != 0);
+    bool childRematch = rematch || (flags & DomStyleFlag_Subtree) != 0 || rematchBefore;
+    // A restyle of every element of the content of a size query container leaves them to layout, which restyles them
+    // once it gives the container its size (restyleContents). Styled here, at the size that layout gave the container
+    // last, those whose styles read it would be styled again at a new one. A layout that keeps the container's box as
+    // it was leaves them to the update, which styles them at that size (restyleDeferredContents).
+    bool defer = w.defers && element != w.scope && (w.all || subtree) && parentBox && style != nullptr &&
+        deferContents(r, element, at, style, w.all || childRematch || (flags & DomStyleFlag_Features) != 0,
+            wasDeferred);
+    // For a change that restyles every descendant, their styles are computed ahead in parallel.
+    if (w.parallel && !defer && domFlatHasChildren(element) && (w.all || subtree))
+        prefetch(r, element, style, w.rootFont, w.all || childRematch || (flags & DomStyleFlag_Features) != 0, w.defers);
 
-    // A foreignObject of SVG content has a box of its own, a root of the layout tree, whatever its parent's.
-    bool box = (parentBox || isForeignRoot(element)) && generatesBox(element, style);
+    bool box = generatesOwnBox(element, style, parentBox);
     bool contents = parentBox && passesBoxes(element, style);
     CssBoxTraits traits = cssBoxTraits(element);
     bool replaced = traits.kind == CssBoxKind_Replaced;
@@ -5834,10 +7104,20 @@ bool visitElement(Walk& w, PrDomElement* element, const CssComputedStyle* PR_NUL
         if (replaced && imageDrawingOf(r, style) != r->entries.data[at].imageDrawing)
             queueBox(r, at, CssPresentationBoxOp_Content);
     }
+    // A box rendered in the top layer is a root rather than a child of its parent's box.
+    if (rendersInTopLayer(style) != wasLayered)
+        boxChanged = true;
+    bool relayered = r->document->topLayer.count != 0 && (boxChanged || displayChanged) && markLayered(r, element);
     if (box) {
         r->entries.data[at].replaced = replaced;
         r->entries.data[at].semiReplaced = semiReplaced;
     }
+    // A box that a restyle made as it left the content to layout has its children's boxes found as the content is
+    // styled.
+    if (defer)
+        r->entries.data[at].contentsMade = made || madeBefore;
+    else
+        made = made || madeBefore;
     // The counters change with a participant's counter properties, and with the boxes of the subtrees that hold
     // participants. An element whose counter properties, display and box are unchanged changes no counter.
     if (old == nullptr || countersChanged || scopeChanged || boxChanged) {
@@ -5854,17 +7134,24 @@ bool visitElement(Walk& w, PrDomElement* element, const CssComputedStyle* PR_NUL
     if (box && replaced && !made && (flags & DomStyleFlag_Content) != 0)
         queueBox(r, at, CssPresentationBoxOp_Content);
 
+    // Layout may restyle again the pseudo-elements and the flat subtree of a size query container.
+    bool contained = w.contained;
+    bool inner = contained || (style != nullptr && cssContainerSizeAxes(style) != 0);
+
     // The pseudo-elements' boxes are among the children's.
+    w.contained = inner;
     bool pseudos = visitPseudos(w, at, element, style, childBox, restyle || style != old || boxChanged, generating);
+    w.contained = contained;
 
     // The features by which an ancestor's change restyles descendants also apply under this element, together with the
     // element's own features.
     uint32_t features = r->features.count;
-    if ((flags & DomStyleFlag_Features) != 0)
+    if (!defer && (flags & DomStyleFlag_Features) != 0)
         pushFeatures(r, element);
     bool checking = r->features.count != 0;
-    bool visit = made || w.all || subtree || change != ParentChange_None || checking ||
-        (flags & (DomStyleFlag_Descendant | DomStyleFlag_Children)) != 0;
+    bool visit =
+        !defer && (made || w.all || subtree || change != ParentChange_None || checking || requeried || relayered ||
+            (flags & (DomStyleFlag_Descendant | DomStyleFlag_Children)) != 0);
     if (!visit) {
         if (pseudos && contents)
             return true;
@@ -5876,37 +7163,26 @@ bool visitElement(Walk& w, PrDomElement* element, const CssComputedStyle* PR_NUL
     // A change that reaches every child, or added children, makes the walk look at each child. Otherwise only the
     // marked children have anything to do.
     bool every = children || checking || change != ParentChange_None || w.all || subtree;
-    // Once the walk may take in no more new elements, the remaining new children wait for a later update, which visits
-    // the element for them. Children that are already in are visited as usual.
-    bool held = false;
     auto showsBox = [&](const PrDomNode* child) {
         return nodeBoxes && ((traits.flags & CssBoxTraitFlag_ShowsOneChild) == 0 || child == traits.shownChild);
     };
+    w.contained = inner;
     domFlatEach(element, [&](PrDomNode* child) PR_FORCE_INLINE_LAMBDA {
         if (!every && child->pending == 0)
             return;
         if (PrDomElement* e = domElementFromNode(child)) {
             bool marked = e->pending != 0;
             uint32_t entry = cssPresentationNodeEntry(r, e);
-            bool fresh = entry == kHashMissing || r->entries.data[entry].style == nullptr;
-            if (fresh && (held || w.fresh == 0)) {
-                held = true;
-                return;
-            }
             bool unseen = entry == kHashMissing || (nodeBoxes && !r->entries.data[entry].boxed && made);
             if (marked || unseen || checking || change != ParentChange_None || w.all || made || subtree)
                 children |= visitElement(w, e, style, change, subtree, childRematch, showsBox(child));
         } else if (domIsText(child)) {
-            // New text waits if a new element before it waits. Text costs the walk nothing of its own.
             bool fresh = cssPresentationNodeEntry(r, child) == kHashMissing;
-            if (fresh && held)
-                return;
             if (made || child->pending != 0 || w.all || fresh)
                 children |= visitText(w, child, showsBox(child));
         }
     });
-    if (held)
-        mark(element, DomStyleFlag_Children);
+    w.contained = contained;
     r->features.count = features;
     // The boxes of the children of an element of display contents are children of its parent's box, and its text is set
     // in its record.
@@ -5987,8 +7263,11 @@ const PrDomElement* PR_NULLABLE fallbackAround(const PrDomElement* element) {
 // since the content of its svg element draws it: it is rendered if it and its ancestors in that content are displayed
 // and none is never rendered. An element there that the presentation did not style, such as an HTML element outside a
 // foreignObject, is rendered if its parent is. A canvas's fallback content has no box either, and counts if it is
-// displayed and the canvas is rendered (html/#being-used-as-relevant-canvas-fallback-content).
+// displayed and the canvas is rendered (html/#being-used-as-relevant-canvas-fallback-content). An element that a modal
+// dialog blocks is inert whatever its style (html/#blocked-by-a-modal-dialog).
 bool interactive(const PrCssPresentation* r, const PrDomElement* element) {
+    if (domBlockedBy(domModalBlocker(element->document), element))
+        return false;
     const PrDomElement* parent = domElementFromNode(element->parent);
     bool svgContent = parent != nullptr && parent->space == PrDomNamespace_Svg && parent->tag != PrDomTag_ForeignObject;
     if (svgContent && neverRendered(element))
@@ -6023,11 +7302,12 @@ uint32_t edgeSideOf(PrCssProperty property, bool* padding) {
     return PrRectSide_Count;
 }
 
-// Returns true if the resolved value of `property` can be a used value, which a layout decides.
+// Returns true if the resolved value of `property` can be a used value, which a layout decides, or depends on one, as a
+// transform's matrix resolves its percentages against the reference box. Only these read the layout tree.
 bool resolvesFromLayout(PrCssProperty property) {
     bool padding = false;
     return edgeSideOf(property, &padding) != PrRectSide_Count || property == PrCssProperty_Width ||
-        property == PrCssProperty_Height ||
+        property == PrCssProperty_Height || property == PrCssProperty_Transform ||
         property == PrCssProperty_TransformOrigin || property == PrCssProperty_PerspectiveOrigin ||
         property == PrCssProperty_GridTemplateColumns || property == PrCssProperty_GridTemplateRows;
 }
@@ -6141,7 +7421,8 @@ bool snapsAsBorderWidth(PrCssProperty property) {
 
 // Writes the resolved value of the color `computed`, its used value, and returns true, or returns false if it is not a
 // color that resolves: a keyword, currentcolor included, resolves to sRGB, written with rgb(), and a function that
-// reads the element resolves in its own space (cssom-1/#resolved-values).
+// reads the element resolves in its own space, written as a legacy color if it is one (cssColorsAreLegacy)
+// (cssom-1/#resolved-values).
 bool writeResolvedColor(PrTextBuffer* out, CssValueRun computed, const CssColorContext& context) {
     CssColor color{};
     bool resolvable = computed.count != 0 && (computed.values[0].kind == PrCssValueKind_Keyword ||
@@ -6153,63 +7434,55 @@ bool writeResolvedColor(PrTextBuffer* out, CssValueRun computed, const CssColorC
         PrColor srgb = cssColorToSrgb(color);
         auto channel = [](float c) { return uint8_t(prF32Clamp(c, 0, 1) * 255 + 0.5f); };
         cssValuePoolAddColor(&pool, PrColor8{channel(srgb.r), channel(srgb.g), channel(srgb.b), channel(srgb.a)});
+    } else if (cssColorsAreLegacy(computed.values, 0, computed.count,
+            cssUsesDarkScheme(context.style, context.environment), CssLegacyMissing_Modern)) {
+        cssValuePoolAddLegacyColor(&pool, color, 0);
     } else {
-        cssValuePoolAddColorComponents(&pool, color);
+        cssValuePoolAddColorComponents(&pool, color, 0);
     }
     cssSerializeValues(out, cssValuePoolRun(&pool, CssValueSpan{0, pool.values.count}));
     cssValuePoolReset(&pool);
     return true;
 }
 
-// Returns the index of the text node of the URL that the value at `index` of `run` names: a url token, or the string of
-// url() or src(). Returns kArrayMissing for any other value.
-uint32_t urlTextAt(CssValueRun run, uint32_t index) {
-    const CssValueNode* value = &run.values[index];
-    if (value->kind == PrCssValueKind_Url)
-        return index;
-    bool function = value->kind == PrCssValueKind_Function &&
-        (cssValueKeyword(value) == PrCssKeyword_Url || cssValueKeyword(value) == PrCssKeyword_Src);
-    if (function && value->next > 1 && value[1].kind == PrCssValueKind_String)
-        return index + 1;
-    return kArrayMissing;
+// Returns the document's base URL, which the engine resolves every URL of a style against
+// (css-values-4/#relative-urls), serialized. The caller resets the string.
+PrRawString documentBase(PrCssPresentation* r) {
+    PrUrl* base = domDocumentBaseUrl(r->document);
+    PrRawString href = prUrlSerialize(base, PrUrlSerialization_Whole);
+    prUrlDestroy(base);
+    return href;
 }
 
-// Serializes a computed value with each URL in it made absolute, against the document's base URL, which the engine
-// resolves every URL of a style against (css-values-4/#relative-urls). A URL of a fragment alone is a local URL and
-// stays as written (css-values-4/#local-urls), as does one that does not parse.
+// Serializes a computed value with each relative URL in it made absolute against the document's base URL. A URL of a
+// fragment alone is a local URL and stays as written (css-values-4/#local-urls), as does one that does not parse.
 void serializeAbsoluteUrls(PrTextBuffer* out, PrCssPresentation* r, CssValueRun computed) {
-    bool urls = false;
-    for (uint32_t i = 0; i < computed.count && !urls; ++i)
-        urls = urlTextAt(computed, i) != kArrayMissing;
-    if (!urls) {
+    if (!cssValueRunHasNonLocalUrl(computed)) {
         cssSerializeValues(out, computed);
         return;
     }
     CssValuePool pool{};
     CssValueSpan span = cssValuePoolAddRun(&pool, computed);
-    PrUrl* base = domDocumentBaseUrl(r->document);
-    for (uint32_t i = span.start; i < span.start + span.count; ++i) {
-        CssValueRun run = cssValuePoolRun(&pool, span);
-        uint32_t at = urlTextAt(run, i - span.start);
-        if (at == kArrayMissing)
-            continue;
-        PrStringView reference = cssValueText(run, &run.values[at]);
-        PrUrl* parsed = nullptr;
-        if (reference.size != 0 && reference.data[0] != '#' &&
-                prUrlCreate(reference, base, PrCharset_Utf8, &parsed) == PrStatus_Ok) {
-            PrRawString absolute = prUrlSerialize(parsed, PrUrlSerialization_Whole);
-            PrStringView view = prRawStringView(&absolute);
-            uint32_t start = cssValuePoolAddText(&pool, view);
-            CssValueNode& node = pool.values.data[span.start + at];
-            node.text.start = start;
-            node.text.length = uint32_t(view.size);
-            prRawStringReset(&absolute);
-        }
-        prUrlDestroy(parsed);
-    }
-    prUrlDestroy(base);
+    PrRawString base = documentBase(r);
+    cssValueResolveUrls(&pool, span, prRawStringView(&base));
+    prRawStringReset(&base);
     cssSerializeValues(out, cssValuePoolRun(&pool, span));
     cssValuePoolReset(&pool);
+}
+
+// Writes `value`, the computed value of the registered property `registration`, with each relative URL in it resolved
+// against the document's base URL.
+void writeAbsoluteRegistered(PrTextBuffer* out, PrCssPresentation* r, const CssRegistration* registration, PrStringView value) {
+    PrRawString href = documentBase(r);
+    CssParser parser;
+    cssParserInit(&parser);
+    CssFontUnits units = 0;
+    CssStyleContext context{};
+    if (cssRegistrationCompute(&parser, registration, value, prRawStringView(&href), context, 0, &units, out) ==
+            CssRegisteredValue_Invalid)
+        prTextBufferAppend(out, value);
+    cssParserReset(&parser);
+    prRawStringReset(&href);
 }
 
 // Serializes the resolved value of `property` (cssom-1/#resolved-values). For width and height, this is the used value
@@ -6274,8 +7547,10 @@ void serializeResolved(PrTextBuffer* out, PrCssPresentation* r, const CssCompute
             return;
         }
     }
-    bool hasBox = node != kPrLayoutNodeNone && (prLayoutNodeKind(r->tree, node) == PrLayoutNodeKind_Replaced ||
-        !prLayoutDisplayIsInlineBox(displayOf(cssComputedValue(style, PrCssProperty_Display))));
+    // The tree is read only for a value that a layout decides, whose caller laid out and holds the tree.
+    bool hasBox = resolvesFromLayout(property) && node != kPrLayoutNodeNone &&
+        (prLayoutNodeKind(r->tree, node) == PrLayoutNodeKind_Replaced ||
+            !prLayoutDisplayIsInlineBox(displayOf(cssComputedValue(style, PrCssProperty_Display))));
     if (property == PrCssProperty_Transform) {
         CssValueRun transform = cssComputedValue(style, PrCssProperty_Transform);
         if (transform.count == 0 || cssValueIsKeyword(transform.values, PrCssKeyword_None)) {
@@ -6350,7 +7625,7 @@ void serializeResolved(PrTextBuffer* out, PrCssPresentation* r, const CssCompute
         prTextBufferAppend(out, "px");
         return;
     }
-    if (resolvesFromLayout(property) && hasBox && !gridTracks && side == PrRectSide_Count) {
+    if (hasBox && !gridTracks && side == PrRectSide_Count) {
         PrLayoutStyle record = prLayoutStyleRecord(r->tree, prLayoutNodeStyle(r->tree, node));
         PrLayoutBoxStyle box = prLayoutBoxStyleRecord(r->tree, record.groups[PrLayoutGroup_Box]);
         bool width = property == PrCssProperty_Width;
@@ -6492,14 +7767,17 @@ void projectCanvas(PrCssPresentation* r, PrDomElement* root, PrDomElement* PR_NU
             bodyEntry.readsOutside = false;
             r->projecting = body;
             prLayoutNodeSetStyle(r->tree, bodyEntry.layoutNode,
-                project(r, bodyEntry.style, Presentation{}, bodyEntry.sideEffects, &bodyEntry.readsOutside));
+                project(r, bodyEntry.style, remembering(Presentation{}, body), bodyEntry.sideEffects,
+                    &bodyEntry.readsOutside));
+            noteRemembering(r, bodyEntry);
             r->readsOutside = r->readsOutside || bodyEntry.readsOutside;
         }
         r->projecting = root;
         setCanvasColor(r, rootEntry.style, &rootEntry.readsOutside);
-        Presentation alone{.fillsViewport = domIsOuterSvg(root)};
+        Presentation alone = remembering(Presentation{.fillsViewport = domIsOuterSvg(root)}, root);
         PrLayoutStyleIndex rootRecord =
             project(r, rootEntry.style, alone, rootEntry.sideEffects, &rootEntry.readsOutside);
+        noteRemembering(r, rootEntry);
         prLayoutNodeSetStyle(r->tree, rootEntry.layoutNode, rootRecord);
         r->readsOutside = r->readsOutside || rootEntry.readsOutside;
         return;
@@ -6521,17 +7799,19 @@ void projectCanvas(PrCssPresentation* r, PrDomElement* root, PrDomElement* PR_NU
     // can be one (css-overflow-3/#overflow-propagation).
     bool scrolls = overflowsVisibly(rootEntry.style) && !overflowsVisibly(bodyEntry.style) &&
         domIsHtml(body, PrDomTag_Body);
-    Presentation rootShare{
+    Presentation rootShare = remembering(Presentation{
         .background = propagates ? bodyEntry.style : nullptr,
         .overflow = scrolls ? bodyEntry.style : nullptr,
         .flow = bodyEntry.style,
-    };
+    }, root);
     setCanvasColor(r, rootEntry.style, &reads);
-    Presentation bodyShare{.dropBackground = propagates, .dropOverflow = scrolls};
+    Presentation bodyShare = remembering(Presentation{.dropBackground = propagates, .dropOverflow = scrolls}, body);
     r->projecting = root;
     prLayoutNodeSetStyle(r->tree, rootEntry.layoutNode, project(r, rootEntry.style, rootShare, rootEntry.sideEffects, &reads));
+    noteRemembering(r, rootEntry);
     r->projecting = body;
     prLayoutNodeSetStyle(r->tree, bodyEntry.layoutNode, project(r, bodyEntry.style, bodyShare, bodyEntry.sideEffects, &reads));
+    noteRemembering(r, bodyEntry);
     rootEntry.readsOutside = reads;
     bodyEntry.readsOutside = reads;
     r->readsOutside = r->readsOutside || reads;
@@ -6545,7 +7825,9 @@ const CssComputedStyle* presentedStyle(PrCssPresentation* r, uint32_t at) {
         cssComputedStyleRetain(entry.style);
         return entry.style;
     }
-    const CssComputedStyle* base = entry.base != nullptr ? entry.base : entry.style;
+    const CssComputedStyle* base = cssAnimateCascadeStyle(r, entry.node);
+    if (base == nullptr)
+        base = entry.base != nullptr ? entry.base : entry.style;
     return cssAnimateApply(r, entry.node, base, true, colorEnvironmentOf(r, r->headroom, nullptr));
 }
 
@@ -6568,6 +7850,18 @@ uint32_t keptPseudoOf(const PrCssPresentation* r, uint32_t at, CssPseudo pseudo)
     return own != kHashMissing && r->entries.data[own].style != nullptr ? own : kHashMissing;
 }
 
+// Returns how many container reads the cascades of the presentation's first thread have recorded, for discardReads.
+uint32_t readsMark(const PrCssPresentation* r) {
+    return r->threads.data[0].scratch.containerReads.count;
+}
+
+// Forgets the container reads that the first thread's cascades recorded since `mark` (readsMark). A cascade outside a
+// walk computes a style that the presentation does not keep, so nothing restyles for what it read, and its reads would
+// outlive the rules and the elements that they name.
+void discardReads(PrCssPresentation* r, uint32_t mark) {
+    r->threads.data[0].scratch.containerReads.resize(mark);
+}
+
 // Returns the style of an entry's element as presented, or of its pseudo-element `pseudo`, with one reference that the
 // caller holds. A pseudo-element's style is the one the presentation keeps, with its animations, or else is computed on
 // request under the presented style of what originates it.
@@ -6581,6 +7875,7 @@ const CssComputedStyle* targetStyle(PrCssPresentation* r, uint32_t at, CssPseudo
     if (pseudo == CssPseudo_None)
         return style;
     startThreads(r);
+    uint32_t reads = readsMark(r);
     auto cascadePseudo = [&](const CssComputedStyle* parent, CssPseudo target) {
         CssCascadeInput input{
             .element = static_cast<const PrDomElement*>(r->entries.data[at].node),
@@ -6590,6 +7885,8 @@ const CssComputedStyle* targetStyle(PrCssPresentation* r, uint32_t at, CssPseudo
             .fresh = false,
             .matched = nullptr,
             .pseudo = target,
+            .containers = &r->containers,
+            .topLayer = pseudoInTopLayer(target, parent),
         };
         const CssComputedStyle* made =
             cssCascadeStyle(&r->rules, &r->threads.data[0].builder, &r->threads.data[0].scratch, input);
@@ -6602,10 +7899,13 @@ const CssComputedStyle* targetStyle(PrCssPresentation* r, uint32_t at, CssPseudo
         style = cascadePseudo(style, CssPseudo_After);
     else if (pseudo == CssPseudo_FirstLetter)
         style = cascadePseudo(style, CssPseudo_FirstLine);
-    return cascadePseudo(style, pseudo);
+    style = cascadePseudo(style, pseudo);
+    discardReads(r, reads);
+    return style;
 }
 
-// The properties that a computed style lists, in the order of their names.
+// The properties that a computed style lists: the standard ones in the order of their names, then the vendor-prefixed
+// ones in the order of theirs (cssom-1/#dom-window-getcomputedstyle).
 struct ComputedOrder {
     PrCssProperty properties[PrCssProperty_Count];
     uint32_t count;
@@ -6619,7 +7919,13 @@ ComputedOrder buildComputedOrder() {
             order.properties[order.count++] = group.properties[i];
     }
     sortItems(Span(order.properties, order.count), [](PrCssProperty a, PrCssProperty b) {
-        return prStringCompare(cssPropertyName(a), cssPropertyName(b)) < 0;
+        PrStringView aName = cssPropertyName(a);
+        PrStringView bName = cssPropertyName(b);
+        bool aPrefixed = aName.size != 0 && aName.data[0] == '-';
+        bool bPrefixed = bName.size != 0 && bName.data[0] == '-';
+        if (aPrefixed != bPrefixed)
+            return bPrefixed;
+        return prStringCompare(aName, bName) < 0;
     });
     return order;
 }
@@ -6672,6 +7978,17 @@ void describeNode(PrTextBuffer* out, const PrDomNode* node) {
     }
 }
 
+// Returns the ::first-letter whose box is `box` (CssPresentationFirsts::letterBox), or null.
+const CssPresentationFirsts* PR_NULLABLE letterAt(const PrCssPresentation* r, PrLayoutNode box) {
+    if (box == kPrLayoutNodeNone)
+        return nullptr;
+    for (const CssPresentationFirsts& firsts : r->firsts) {
+        if (firsts.letterBox == box)
+            return &firsts;
+    }
+    return nullptr;
+}
+
 // The first difference prCssPresentationVerify found.
 struct Difference {
     const PrDomNode* PR_NULLABLE node;
@@ -6687,9 +8004,8 @@ bool differs(Difference* out, const PrDomNode* node, const char* what) {
 
 // The names of the style groups, for reports.
 constexpr const char* kGroupNames[] = {
-    "font",      "color",     "box",  "flex", "decoration",   "background",
-    "effect",    "compositing", "animation", "generated", "list", "svg",
-    "svg geometry", "table", "typography", "grid", "fragmentation", "scroll",
+    "font", "text", "color", "box", "flex", "legacy box", "decoration", "background", "effect", "compositing", "animation",
+    "generated", "list", "interpolation", "svg", "svg geometry", "table", "typography", "grid", "fragmentation", "scroll",
 };
 static_assert(countOf(kGroupNames) == CssStyleGroup_Count);
 
@@ -6738,6 +8054,8 @@ bool verifyPseudo(PrCssPresentation* r, PrDomElement* element, uint32_t at, uint
             .fresh = true,
             .matched = nullptr,
             .pseudo = cascadedPseudo(element, kind),
+            .containers = &r->containers,
+            .topLayer = pseudoInTopLayer(kind, style),
         };
         fresh = cssCascadeStyle(&r->rules, &r->threads.data[0].builder, &r->threads.data[0].scratch, input);
     }
@@ -6754,6 +8072,10 @@ bool verifyPseudo(PrCssPresentation* r, PrDomElement* element, uint32_t at, uint
         name = "its ::before::marker";
     else if (kind == CssPseudo_AfterMarker)
         name = "its ::after::marker";
+    else if (kind == CssPseudo_FieldContent)
+        name = "its ::field-content";
+    else if (kind == CssPseudo_Backdrop)
+        name = "its ::backdrop";
     bool same = true;
     bool kept = own != kHashMissing && r->entries.data[own].style != nullptr;
     // An element whose box holds no children keeps the styles of its pseudo-elements until its box holds them again,
@@ -6800,12 +8122,8 @@ bool verifyPseudo(PrCssPresentation* r, PrDomElement* element, uint32_t at, uint
         bool contentReads = false;
         eachGenerated(r, cached, kind, element, pseudo->counters, &contentReads, [&](PrStringView generated) {
             // A first letter taken from generated text has its own box before the text's box, and the text's box holds
-            // the rest of the text (CssPresentationFirsts::letterBox).
-            const CssPresentationFirsts* taken = nullptr;
-            for (uint32_t k = 0; k < r->firsts.count && run != kPrLayoutNodeNone && taken == nullptr; ++k) {
-                if (r->firsts.data[k].letterBox == run)
-                    taken = &r->firsts.data[k];
-            }
+            // the rest of the text.
+            const CssPresentationFirsts* taken = letterAt(r, run);
             if (taken != nullptr)
                 run = prLayoutNodeNextSibling(r->tree, run);
             bool text = run != kPrLayoutNodeNone && prLayoutNodeKind(r->tree, run) == PrLayoutNodeKind_Text;
@@ -6818,8 +8136,21 @@ bool verifyPseudo(PrCssPresentation* r, PrDomElement* element, uint32_t at, uint
         }, [&](CssValueRun value) {
             PrStringView reference{};
             CssPresentationImage* loaded = urlOf(value, &reference) ? imageOf(r, reference) : nullptr;
-            bool painted = generatedImage(value) || cssValueRunFirstKeyword(value) == PrCssKeyword_None;
-            if (!painted && (loaded == nullptr || loaded->state != CssPresentationImageState_Loaded))
+            bool shown = cssValueRunFirstKeyword(value) == PrCssKeyword_None;
+            if (generatedImage(value)) {
+                // The verification registers no node to wait on an image.
+                const PrDomNode* projecting = r->projecting;
+                r->projecting = nullptr;
+                bool reads = false;
+                CssColorEnvironment environment = colorEnvironmentOf(r, r->headroom, &reads);
+                ColorTarget target{cssStyleColorContext(cached, environment), 0};
+                PrLayoutNaturalSize natural{};
+                shown = generatedNaturalOf(r, value, target, imageDrawingOf(r, cached), &natural);
+                r->projecting = projecting;
+            } else if (!shown) {
+                shown = loaded != nullptr && loaded->state == CssPresentationImageState_Loaded;
+            }
+            if (!shown)
                 return;
             content = content && run != kPrLayoutNodeNone &&
                 prLayoutNodeKind(r->tree, run) == PrLayoutNodeKind_Replaced;
@@ -6830,12 +8161,20 @@ bool verifyPseudo(PrCssPresentation* r, PrDomElement* element, uint32_t at, uint
             same = differs(out, element, name);
             prTextBufferAppend(&out->what, ": the boxes of its content");
         }
-        if (same && node != expected) {
-            same = differs(out, element, name);
-            prTextBufferAppend(&out->what, ": the box is not at its place among its parent's boxes");
+        // A ::backdrop's box is a root (layoutRootsOf).
+        if (kind == CssPseudo_Backdrop) {
+            if (same && prLayoutNodeParent(r->tree, node) != kPrLayoutNodeNone) {
+                same = differs(out, element, name);
+                prTextBufferAppend(&out->what, ": the box is not a root");
+            }
+        } else {
+            if (same && node != expected) {
+                same = differs(out, element, name);
+                prTextBufferAppend(&out->what, ": the box is not at its place among its parent's boxes");
+            }
+            if (same)
+                expected = prLayoutNodeNextSibling(r->tree, expected);
         }
-        if (same)
-            expected = prLayoutNodeNextSibling(r->tree, expected);
     }
     cssComputedStyleRelease(fresh);
     return same;
@@ -6861,10 +8200,20 @@ bool verifyElement(PrCssPresentation* r, PrDomElement* element, const CssCompute
         same = differs(out, domNode, "the locale");
     if (same && fresh->appearance != base->appearance)
         same = differs(out, domNode, "the used appearance");
-    if (same && fresh->staticInline != base->staticInline)
+    if (same && ((fresh->flags ^ base->flags) & CssStyleFlag_StaticInline) != 0)
         same = differs(out, domNode, "whether its display was inline-level before it was blockified");
-    if (same && fresh->childrenAreItems != base->childrenAreItems)
+    if (same && ((fresh->flags ^ base->flags) & CssStyleFlag_ChildrenAreItems) != 0)
         same = differs(out, domNode, "whether its children are flex or grid items");
+    if (same && fresh->legacyItems != base->legacyItems)
+        same = differs(out, domNode, "its legacy justify-items, which its children may take");
+    if (same && ((fresh->flags ^ base->flags) & CssStyleFlag_LegacyClamp) != 0)
+        same = differs(out, domNode, "whether its display is a legacy box whose lines clamp");
+    if (same && ((fresh->flags ^ base->flags) & CssStyleFlag_ChildrenAreLegacyItems) != 0)
+        same = differs(out, domNode, "whether its children are the items of a legacy box");
+    if (same && ((fresh->flags ^ base->flags) & CssStyleFlag_LegacyItem) != 0)
+        same = differs(out, domNode, "whether it is an item of a legacy box");
+    if (same && ((fresh->flags ^ base->flags) & CssStyleFlag_TopLayer) != 0)
+        same = differs(out, domNode, "whether it is rendered in the top layer");
     for (uint32_t g = 0; same && g < CssStyleGroup_Count; ++g) {
         if (fresh->groups[g] != base->groups[g]) {
             same = differs(out, domNode, "the computed values of the style group ");
@@ -6875,7 +8224,7 @@ bool verifyElement(PrCssPresentation* r, PrDomElement* element, const CssCompute
     cssComputedStyleRelease(fresh);
     if (!same)
         return false;
-    bool box = (parentBox || isForeignRoot(element)) && generatesBox(element, cached);
+    bool box = generatesOwnBox(element, cached, parentBox);
     bool contents = parentBox && passesBoxes(element, cached);
     if (contents != r->entries.data[at].contents)
         return differs(out, domNode, "whether its parent's box holds its children's boxes");
@@ -6917,7 +8266,8 @@ bool verifyElement(PrCssPresentation* r, PrDomElement* element, const CssCompute
                     (content.kind == PrLayoutContentKind_Embed && content.embed != embedOf(element)) ||
                     (content.kind == PrLayoutContentKind_Image) != (sized && picture != nullptr) ||
                     (content.kind == PrLayoutContentKind_Image &&
-                        (content.image != picture || content.upright != drawing.oriented)) ||
+                        (content.image != picture || content.upright != drawing.oriented ||
+                            !prTextureTimelineEqual(&content.timeline, &element->state->timeline))) ||
                     content.kind == PrLayoutContentKind_DrawList || (content.kind == PrLayoutContentKind_Painter) != painted ||
                     (content.kind == PrLayoutContentKind_Painter && !domIsOuterSvg(element) &&
                         (content.painter.context != vector.context ||
@@ -6930,6 +8280,13 @@ bool verifyElement(PrCssPresentation* r, PrDomElement* element, const CssCompute
     }
     if (box && (prLayoutNodeKind(r->tree, node) == PrLayoutNodeKind_LineBreak) != isLineBreak(element))
         return differs(out, domNode, "the box's kind");
+    // The box of an element rendered in the top layer, and that of its ::backdrop, are roots (layoutRootsOf).
+    bool layered = box && rendersInTopLayer(cached);
+    if (layered && prLayoutNodeParent(r->tree, node) != kPrLayoutNodeNone)
+        return differs(out, domNode, "the box rendered in the top layer is not a root");
+    PrLayoutNode backdrop = kPrLayoutNodeNone;
+    if (!verifyPseudo(r, element, at, kBackdropPseudo, CssPseudo_Backdrop, cached, layered, box, rootFont, out, backdrop))
+        return false;
     box = box && holdsChildren(element);
     // The boxes of the children of an element of display contents are children of its parent's box, starting at the
     // place that `cursor` names.
@@ -6950,20 +8307,23 @@ bool verifyElement(PrCssPresentation* r, PrDomElement* element, const CssCompute
     };
     if (!pseudoSame(kMarkerPseudo) || !pseudoSame(kBeforePseudo) || !pseudoSame(kFieldContentPseudo))
         return false;
+    // A text control's children are its default value, which its ::field-content shows, and they have no boxes.
+    bool childBoxes = box && !isTextField(element);
     DomFlatChildren children = domFlatChildren(element);
     while (PrDomNode* child = domFlatNext(children)) {
         PrDomElement* e = domElementFromNode(child);
         if (e != nullptr) {
-            if (!verifyElement(r, e, cached, box && !isTextField(element), rootFont, out, expected))
+            if (!verifyElement(r, e, cached, childBoxes, rootFont, out, expected))
                 return false;
         } else if (!domIsText(child)) {
             continue;
-        } else if (box && prRawStringView(&static_cast<PrDomCharacterData*>(child)->data).size != 0 &&
+        } else if (childBoxes && prRawStringView(&static_cast<PrDomCharacterData*>(child)->data).size != 0 &&
                 layoutNodeOf(r, child) == kPrLayoutNodeNone) {
             return differs(out, child, "the text node should generate a box and has none");
         }
-        // A foreignObject's box is a root, among no box's children.
-        PrLayoutNode childBox = e != nullptr && isForeignRoot(e) ? PrLayoutNode(kPrLayoutNodeNone) : layoutNodeOf(r, child);
+        // The box of a foreignObject or of an element rendered in the top layer is a root, among no box's children.
+        bool root = e != nullptr && (isForeignRoot(e) || layeredRoot(r, cssPresentationNodeEntry(r, e)));
+        PrLayoutNode childBox = root ? PrLayoutNode(kPrLayoutNodeNone) : layoutNodeOf(r, child);
         if (childBox != kPrLayoutNodeNone && domIsText(child)) {
             bool reads = false;
             PrLayoutStyleIndex textStyle = kPrLayoutStyleNone;
@@ -6973,6 +8333,10 @@ bool verifyElement(PrCssPresentation* r, PrDomElement* element, const CssCompute
                 return differs(out, child, "the record the text is set in");
         }
         if (childBox != kPrLayoutNodeNone) {
+            // A first letter taken from the text has its own box before the text's box.
+            const CssPresentationFirsts* taken = letterAt(r, expected);
+            if (taken != nullptr && taken->letterSource == childBox)
+                expected = prLayoutNodeNextSibling(r->tree, expected);
             if (childBox != expected)
                 return differs(out, child, "the box is not at its place among its parent's boxes");
             expected = prLayoutNodeNextSibling(r->tree, expected);
@@ -7015,6 +8379,18 @@ bool verifyCounters(PrCssPresentation* r, Difference* out) {
     return check.same;
 }
 
+// Returns true if the boxes have each ::first-line and ::first-letter as their elements' styles last gave them: none is
+// stale, and each letter's box is where applyFirsts put it.
+bool verifyFirsts(const PrCssPresentation* r, Difference* out) {
+    for (const CssPresentationFirsts& firsts : r->firsts) {
+        if (firsts.stale)
+            return differs(out, firsts.element, "a ::first-line or ::first-letter style that its boxes lack");
+        if (!letterHolds(r, firsts))
+            return differs(out, firsts.element, "the box of the first letter is not where it was put");
+    }
+    return true;
+}
+
 // Returns true if the content of each outermost svg element that has a box matches content built from scratch.
 bool verifySvgs(PrCssPresentation* r, Difference* out) {
     for (uint32_t i = 0; i < r->svgs.count; ++i) {
@@ -7035,46 +8411,6 @@ bool verifySvgs(PrCssPresentation* r, Difference* out) {
     return true;
 }
 
-// The minimum number of new elements that a job takes in, so that a load makes progress however long its jobs take.
-constexpr uint32_t kMinJobElements = 64;
-
-// The number of new elements that a job takes in per millisecond, which a presentation assumes until its jobs measure
-// it.
-constexpr double kInitialJobRate = 200;
-
-// Returns the number of new elements that the next job takes in. This is the number that the measured rates allow in
-// the budget, using the lower of the rate at which the presentation's thread lays out elements and the rate at which
-// the caller styles them.
-uint32_t jobShare(const PrCssPresentation* r) {
-    if (r->jobBudget <= 0)
-        return UINT32_MAX;
-    double rate = r->jobRate > 0 ? r->jobRate : kInitialJobRate;
-    if (r->restyleRate > 0 && r->restyleRate < rate)
-        rate = r->restyleRate;
-    double share = rate * r->jobBudget;
-    if (share < kMinJobElements)
-        return kMinJobElements;
-    return share < double(UINT32_MAX - 1) ? uint32_t(share) : UINT32_MAX - 1;
-}
-
-// Updates the job rate from the last job, if it took in enough new elements to measure it.
-void measureJob(PrCssPresentation* r) {
-    if (r->agent->worker == nullptr || r->jobTaken < kMinJobElements)
-        return;
-    double time = prLayoutWorkerJobTime(r->agent->worker, r->tree);
-    if (time <= 0)
-        return;
-    double rate = double(r->jobTaken) / time;
-    r->jobRate = r->jobRate > 0 ? (r->jobRate + rate) / 2 : rate;
-}
-
-// How much of the content that is new to the presentation a restyle takes in.
-enum {
-    RestyleReach_All,               // every new element, which a synchronous query needs
-    RestyleReach_Job,               // the rest of the next job's share (newLeft), within the job's budget
-};
-typedef uint8_t RestyleReach;
-
 // Starts loading the faces that text requested, and brings the presentation's font set up to date with the document's
 // fonts (css-fonts-4/#font-face-rule, css-font-loading-3/#font-face-load). The document's fonts are the CSS-connected
 // faces of its sheets and the faces added to its FontFaceSet. The set holds each face as pending until it loads. Then
@@ -7082,7 +8418,9 @@ typedef uint8_t RestyleReach;
 // presentation, so that the next layout sees it.
 void syncFonts(PrCssPresentation* r) {
     auto keyAt = [&](uint32_t at) { return r->fontFaces.data[at].key; };
-    auto addressAt = [&](uint32_t at) { return uint64_t(uintptr_t(r->fontFaces.data[at].face)); };
+    auto hashOf = [](const PrCssFontFace* face, const PrDomNode* PR_NULLABLE tree) {
+        return prHashPointer(face, uint64_t(uintptr_t(tree)));
+    };
     uint64_t keys[16];
     uint32_t count = 0;
     while ((count = prFontSetTakeLoads(r->fonts, keys, 16)) != 0) {
@@ -7093,24 +8431,48 @@ void syncFonts(PrCssPresentation* r) {
             PrCssFontFace* face = r->fontFaces.data[at].face;
             if (face->status == PrCssFontFaceStatus_Unloaded)
                 cssFontFaceLoad(face, r->document);
+            // A shadow tree's face is in no set, and the document's set waits while it loads.
+            if (r->fontFaces.data[at].tree != nullptr && face->status == PrCssFontFaceStatus_Loading)
+                cssFontsEnvironmentLoading(r->document);
         }
     }
     CssRoot* style = cssDocumentRoot(r->document);
     if (style->fontsVersion == r->fontsVersion && !r->rulesStale && !r->restyleAll)
         return;
     r->fontsVersion = style->fontsVersion;
+    // The document's faces, then those of each shadow tree's sheets (css-shadow-1/#shadow-names), each with its tree.
     RawArray<PrCssFontFace* PR_NONNULL> faces;
     cssDocumentFontFaces(r->document, &faces);
+    uint32_t documentFaces = faces.count;
+    RawArray<const PrDomNode*> trees;
+    trees.resizeZeroed(faces.count);
+    if (r->document->slots != nullptr) {
+        for (PrDomNode* node = r->document; node != nullptr; node = domShadowIncludingNext(r->document, node)) {
+            PrDomShadowRoot* shadow = domNodeShadowRoot(node);
+            if (shadow == nullptr || shadow->style == nullptr)
+                continue;
+            cssTreeFontFaces(shadow->style, &faces);
+            while (trees.count < faces.count)
+                trees.push(shadow);
+        }
+    }
+    auto entryOf = [&](const PrCssFontFace* face, const PrDomNode* PR_NULLABLE tree) {
+        return r->fontFaceSources.find(hashOf(face, tree), [&](uint32_t at) {
+            return r->fontFaces.data[at].face == face && r->fontFaces.data[at].tree == tree;
+        });
+    };
     // The faces that left the document leave the set. The indexes are rebuilt over the faces that stay.
-    KeyIndex current;
+    HashIndex current;
     for (uint32_t i = 0; i < faces.count; ++i)
-        current.insert(uint64_t(uintptr_t(faces.data[i])), i);
+        current.insert(hashOf(faces.data[i], trees.data[i]), i);
     bool changed = false;
     uint32_t kept = 0;
     for (uint32_t i = 0; i < r->fontFaces.count; ++i) {
         CssPresentationFontFace& known = r->fontFaces.data[i];
-        uint64_t address = uint64_t(uintptr_t(known.face));
-        if (current.find(address, [&](uint32_t at) { return uint64_t(uintptr_t(faces.data[at])); }) != kHashMissing) {
+        uint32_t at = current.find(hashOf(known.face, known.tree), [&](uint32_t c) {
+            return faces.data[c] == known.face && trees.data[c] == known.tree;
+        });
+        if (at != kHashMissing) {
             r->fontFaces.data[kept++] = known;
             continue;
         }
@@ -7122,14 +8484,18 @@ void syncFonts(PrCssPresentation* r) {
     current.reset();
     r->fontFaces.count = kept;
     r->fontFaceKeys.rebuild(r->fontFaces.count, keyAt);
-    r->fontFaceAddresses.rebuild(r->fontFaces.count, addressAt);
+    r->fontFaceSources.clear();
+    for (uint32_t i = 0; i < r->fontFaces.count; ++i)
+        r->fontFaceSources.insert(hashOf(r->fontFaces.data[i].face, r->fontFaces.data[i].tree), i);
     // The set ranks the faces in the order of the font source (css-font-loading-3/#fontfaceset-set-entries), so that a
     // face added for a rule that was put back ranks at the position of its rule.
     RawArray<uint64_t> order;
     bool added = false;
+    PrTextBuffer scoped{};
     for (uint32_t i = 0; i < faces.count; ++i) {
         PrCssFontFace* face = faces.data[i];
-        uint32_t index = r->fontFaceAddresses.find(uint64_t(uintptr_t(face)), addressAt);
+        const PrDomNode* tree = trees.data[i];
+        uint32_t index = entryOf(face, tree);
         PrRawString family = prRawStringNull();
         PrFontFaceDescriptor descriptor{};
         RawArray<PrFontCodePointRange> ranges;
@@ -7138,16 +8504,24 @@ void syncFonts(PrCssPresentation* r) {
         if (index == kHashMissing) {
             cssFontFaceRetain(face);
             described = cssFontFaceDescribe(face, &family, &descriptor, &ranges, &variations);
+            // A shadow tree's face is of the tree's family, which references from the tree and the trees in it reach.
+            if (described && tree != nullptr) {
+                prTextBufferClear(&scoped);
+                prTextBufferAppend(&scoped, descriptor.family);
+                cssAppendTreeFamilyScope(&scoped, tree);
+                descriptor.family = prTextBufferView(&scoped);
+            }
             index = r->fontFaces.count;
             uint64_t key = ++r->nextFontFaceKey;
             r->fontFaces.push(CssPresentationFontFace{
                 .face = face,
+                .tree = tree,
                 .key = key,
                 .status = PrCssFontFaceStatus_Unloaded,
                 .described = described,
             });
             r->fontFaceKeys.insert(key, index);
-            r->fontFaceAddresses.insert(uint64_t(uintptr_t(face)), index);
+            r->fontFaceSources.insert(hashOf(face, tree), index);
             if (described) {
                 prFontSetAddPending(r->fonts, &descriptor, key);
                 // A face whose source the document has already decoded is set immediately, with no frame of fallback.
@@ -7155,6 +8529,8 @@ void syncFonts(PrCssPresentation* r) {
                 if (const PrFont* cached = cssFontFaceCachedFont(face, r->document)) {
                     prFontSetLoaded(r->fonts, key, cached);
                     cssFontFaceLoad(face, r->document);
+                    if (tree != nullptr && face->status == PrCssFontFaceStatus_Loading)
+                        cssFontsEnvironmentLoading(r->document);
                 }
             }
             changed = changed || described;
@@ -7178,6 +8554,8 @@ void syncFonts(PrCssPresentation* r) {
         ranges.reset();
         variations.reset();
     }
+    prTextBufferReset(&scoped);
+    trees.reset();
     if (added)
         prFontSetOrder(r->fonts, order.data, order.count);
     order.reset();
@@ -7185,6 +8563,8 @@ void syncFonts(PrCssPresentation* r) {
     r->unloadedFacesVersion = style->fontSetVersion;
     for (uint32_t i = 0; i < faces.count; ++i)
         r->unloadedFaces += faces.data[i]->status == PrCssFontFaceStatus_Unloaded ? 1 : 0;
+    // The document's FontFaceSet holds the document's faces alone.
+    faces.count = documentFaces;
     cssFontsSourceSynced(r->document, faces);
     faces.reset();
     if (!changed)
@@ -7196,8 +8576,7 @@ void syncFonts(PrCssPresentation* r) {
     if (r->readsMetrics) {
         for (uint32_t i = 0; i < r->entries.count; ++i) {
             const CssPresentationEntry& entry = r->entries.data[i];
-            if (entry.node != nullptr && entry.style != nullptr &&
-                    (entry.style->readsFontMetrics || entry.style->readsRootMetrics))
+            if (entry.node != nullptr && entry.style != nullptr && (entry.style->flags & CssStyleFlag_Metrics) != 0)
                 mark(seen(const_cast<PrDomNode*>(entry.node)), DomStyleFlag_Self);
         }
     }
@@ -7237,11 +8616,65 @@ void updateCounters(PrCssPresentation* r) {
     r->accrued.counterSteps += r->counterScratch.steps.count;
 }
 
+// Styles again the hosts of the shadow trees whose @font-face rules define other families than `was` gave them, with
+// their subtrees. Those families decide the computed font-family of the elements in the trees and in the trees in them
+// (cssScopeFamilies), which their hosts' subtrees hold.
+void familiesChanged(PrCssPresentation* r, const RawArray<CssTreeFamily>& was) {
+    const RawArray<CssTreeFamily>& now = r->rules.treeFamilies;
+    if (was.count == 0 && now.count == 0)
+        return;
+    auto hashOf = [](const CssTreeFamily& family) {
+        return uint32_t(prHashString(prRawStringView(&family.family), uint64_t(uintptr_t(family.tree))));
+    };
+    auto indexOf = [&](const RawArray<CssTreeFamily>& families, HashIndex& index) {
+        for (uint32_t i = 0; i < families.count; ++i)
+            index.insert(hashOf(families.data[i]), i);
+    };
+    auto holds = [&](const RawArray<CssTreeFamily>& families, const HashIndex& index, const CssTreeFamily& family) {
+        return index.find(hashOf(family), [&](uint32_t at) {
+            return families.data[at].tree == family.tree &&
+                prRawStringView(&families.data[at].family) == prRawStringView(&family.family);
+        }) != kHashMissing;
+    };
+    HashIndex wasIndex;
+    HashIndex nowIndex;
+    indexOf(was, wasIndex);
+    indexOf(now, nowIndex);
+    HashIndex treeIndex;
+    RawArray<const PrDomNode*> trees;
+    auto listed = [&](const PrDomNode* tree) {
+        auto same = [&](uint32_t at) { return trees.data[at] == tree; };
+        return treeIndex.find(prHashPointer(tree, 0), same) != kHashMissing;
+    };
+    auto changed = [&](const RawArray<CssTreeFamily>& from, const RawArray<CssTreeFamily>& to, const HashIndex& index) {
+        for (const CssTreeFamily& family : from) {
+            if (!holds(to, index, family) && !listed(family.tree)) {
+                treeIndex.insert(prHashPointer(family.tree, 0), trees.count);
+                trees.push(family.tree);
+            }
+        }
+    };
+    changed(was, now, nowIndex);
+    changed(now, was, wasIndex);
+    // A tree that left the document is not visited, and its elements left with it.
+    if (trees.count != 0) {
+        RawArray<uint32_t> none;
+        for (PrDomNode* node = r->document; node != nullptr; node = domShadowIncludingNext(r->document, node)) {
+            PrDomShadowRoot* shadow = domNodeShadowRoot(node);
+            if (shadow != nullptr && listed(shadow))
+                restyleReach(r, shadow->host, true, false, false, true, none);
+        }
+    }
+    wasIndex.reset();
+    nowIndex.reset();
+    treeIndex.reset();
+    trees.reset();
+}
+
 // Brings styles up to date with the document, for a viewport of `extent`, decides which nodes have boxes, and queues
-// the resulting changes to the tree (applyBoxes). It neither reads nor writes the tree, so it can run while the
-// presentation's thread holds the tree. New elements beyond `reach` wait for a later restyle, which the presentation
-// keeps as pending work. Returns true if anything changed, which leaves the tree out of date.
-bool restyle(PrCssPresentation* r, PrLayoutVec extent, RestyleReach reach) {
+// the resulting changes to the tree (applyBoxes). It reads nothing of the tree. Returns true if anything changed, which
+// leaves the tree out of date.
+bool restyle(PrCssPresentation* r, PrLayoutVec extent) {
 
     syncFonts(r);
     bool resized = extent != r->extent;
@@ -7251,7 +8684,10 @@ bool restyle(PrCssPresentation* r, PrLayoutVec extent, RestyleReach reach) {
     // change for the walk. A change that makes a use stale is a change of the document, which the presentation has
     // heard.
     domUsesSync(r->document);
-    if (r->mediaStale && !r->restyleAll && cssRuleSetMediaChanged(&r->rules, r->document->media))
+    // A style whose if() tested a media feature that changed may change with it, as a rule whose media query does.
+    bool readsChanged = cssMediaReadsAny(r->mediaReads) &&
+        !cssMediaReadsAgree(r->mediaReads, r->mediaRead, *r->document->media);
+    if (r->mediaStale && !r->restyleAll && (readsChanged || cssRuleSetMediaChanged(&r->rules, r->document->media)))
         r->restyleAll = true;
     bool mediaChanged = r->mediaStale;
     r->mediaStale = false;
@@ -7276,11 +8712,13 @@ bool restyle(PrCssPresentation* r, PrLayoutVec extent, RestyleReach reach) {
     if (outsideChanged || everyBox)
         svgInvalidate(r);
     // The replaced elements that show SVG images take their content again, because the variant that draws them may
-    // change.
+    // change. An element that loads an image without showing it as a replaced element, as an image button that shows
+    // its alternative text does, has no content to take.
     for (uint32_t i = 0; mediaChanged && i < r->entries.count; ++i) {
         const CssPresentationEntry& entry = r->entries.data[i];
         const PrDomElement* element = entry.node != nullptr ? domElementFromNode(entry.node) : nullptr;
-        if (element != nullptr && entry.boxed && element->state != nullptr && element->state->variants.painter != nullptr)
+        if (element != nullptr && entry.boxed && entry.replaced && element->state != nullptr &&
+                element->state->variants.painter != nullptr)
             queueBox(r, i, CssPresentationBoxOp_Content);
     }
     for (uint32_t i = 0; reproject && i < r->entries.count; ++i) {
@@ -7308,6 +8746,8 @@ bool restyle(PrCssPresentation* r, PrLayoutVec extent, RestyleReach reach) {
     bool all = r->restyleAll || (resized && r->readsViewport);
     if (all)
         r->readsViewport = false;
+    if (r->restyleAll)
+        r->mediaReads = CssMediaReads{};
     // The user agent's rules change only with the document's conditions and media, either of which restyles every
     // element. A change to the document's sheets files them again over the same user agent's rules.
     if (r->restyleAll || r->userAgentRules.generation == 0) {
@@ -7317,13 +8757,21 @@ bool restyle(PrCssPresentation* r, PrLayoutVec extent, RestyleReach reach) {
     if (r->restyleAll || r->rulesStale) {
         RawArray<CssTreeSheets> trees;
         treeSheets(r->document, trees);
-        RawArray<const CssRuleData* PR_NONNULL> counterStyles;
+        RawArray<CssFiledCounterStyle> counterStyles;
         counterStyles.append(r->rules.counterStyleRules.span());
+        RawArray<CssTreeFamily> families;
+        for (const CssTreeFamily& family : r->rules.treeFamilies)
+            families.push(CssTreeFamily{family.tree, prRawStringClone(&family.family)});
         cssRuleSetBuild(&r->rules, &r->userAgentRules, trees.data, trees.count, r->document->media);
         trees.reset();
-        const RawArray<const CssRuleData* PR_NONNULL>& now = r->rules.counterStyleRules;
+        forgetQueryReads(r);
+        familiesChanged(r, families);
+        for (CssTreeFamily& family : families)
+            prRawStringReset(&family.family);
+        families.reset();
+        const RawArray<CssFiledCounterStyle>& now = r->rules.counterStyleRules;
         if (now.count != counterStyles.count ||
-                !prMemEquals(now.data, counterStyles.data, now.count * sizeof(const CssRuleData*)))
+                !prMemEquals(now.data, counterStyles.data, now.count * sizeof(CssFiledCounterStyle)))
             counterStylesChanged(r);
         counterStyles.reset();
     }
@@ -7331,61 +8779,43 @@ bool restyle(PrCssPresentation* r, PrLayoutVec extent, RestyleReach reach) {
     r->changed = false;
     r->restyleAll = false;
     r->rulesStale = false;
-    startThreads(r);
-    for (uint32_t i = 0; i < r->threads.count; ++i)
-        cssCascadeScratchForget(&r->threads.data[i].scratch);
+    startWalk(r);
     queuedDirections(r, all);
     PrDomElement* root = domDocumentElement(r->document);
     if (root != nullptr) {
         PrDomElement* body = domIsHtml(root, PrDomTag_Html) ? domDocumentBody(r->document) : nullptr;
-        // A restyle for a job takes no longer than the job's budget.
-        bool job = reach == RestyleReach_Job;
-        double deadline = job && r->jobBudget > 0 ? prTimeMonotonicMilliseconds() + r->jobBudget : 0;
-        // The restyles of a load are background work, which uses only this thread. A caller that waits for the restyle,
-        // or a change after all the content is in, counts as someone waiting.
-        bool loading = r->document->readiness == DomReadiness_Loading || r->holding;
+        // The restyles that a rendering update makes as the document loads are background work, which uses only this
+        // thread. A caller that waits for the restyle, as a script's or the user's read does, or a change once the
+        // content is in, goes wide.
+        bool background = r->settling && r->document->readiness == DomReadiness_Loading;
+        // A new extent likely gives the size query containers new sizes, at which layout restyles their content anyway.
+        // Any other change likely leaves them their sizes, and layout keeps their boxes as they were: content styled
+        // here is then laid out in one pass, and that of a new box, which only its readers of the container's size need
+        // restyled by layout, is styled in parallel with the rest of the walk.
         Walk w{
             .presentation = r,
             .all = all,
-            .fresh = job ? r->newLeft : UINT32_MAX,
-            .taken = 0,
-            .deadline = deadline,
-            .parallel = !job || !loading,
+            .parallel = !background,
             .rootFont = r->rootFont,
             .body = body,
+            .defers = resized,
         };
         visitElement(w, root, nullptr, ParentChange_None, false, false, true);
         r->rootFont = w.rootFont;
         if (r->countersStale)
             updateCounters(r);
-        if (reach == RestyleReach_Job)
-            r->newLeft = w.fresh;
-        r->newTaken += w.taken;
     }
     dropPrefetch(r);
     r->invalidations.clear();
     r->invalidationIndex.clear();
     r->document->pending = 0;
-    // What the restyle styled can render, the animations pending since included.
-    cssAnimateRendered(r);
-    for (uint32_t i = 0; i < r->threads.count; ++i) {
-        const RawArray<CssStructureRead>& structure = r->threads.data[i].scratch.structure;
-        for (uint32_t k = 0; k < structure.count; ++k) {
-            uint32_t at = cssPresentationNodeEntry(r, structure.data[k].node);
-            if (at != kHashMissing)
-                r->entries.data[at].structure |= structure.data[k].flags;
-        }
-        r->readsViewport = r->readsViewport || r->threads.data[i].scratch.readsViewport;
-        r->accrued.elementsStyledCached += r->threads.data[i].scratch.matchedHits;
-        r->threads.data[i].scratch.matchedHits = 0;
-        cssCascadeScratchForget(&r->threads.data[i].scratch);
-    }
-    // New content that was held back marked the elements that it waits under, and the next update visits them.
-    r->holding = root != nullptr && root->pending != 0;
-    if (r->holding)
-        r->changed = true;
+    takeWalkReads(r);
     r->layoutStale = true;
     ++r->version;
+    // The CSS animations that name a timeline find it among the elements that are styled, as content that a restyle has
+    // yet to take in is not yet rendered, and the targets of those that took another timeline are styled again on it.
+    if (cssAnimateResolveTimelines(r))
+        restyle(r, extent);
     // The root's style decides the room that viewport-relative lengths leave out, so a change to that room restyles
     // what reads them, as a new extent does.
     PrVec2 gutters = unitGuttersOf(r, root != nullptr ? cssPresentationStyle(r, root) : nullptr);
@@ -7394,24 +8824,10 @@ bool restyle(PrCssPresentation* r, PrLayoutVec extent, RestyleReach reach) {
         if (r->readsViewport) {
             r->restyleAll = true;
             r->changed = true;
-            restyle(r, extent, reach);
+            restyle(r, extent);
         }
     }
     return true;
-}
-
-// Restyles ahead of the next job, and updates the restyle rate if the restyle took in enough new elements to measure
-// it.
-void restyleAhead(PrCssPresentation* r, PrLayoutVec extent) {
-    uint32_t taken = r->newTaken;
-    PrTimePerf started = prTimePerfNow();
-    restyle(r, extent, RestyleReach_Job);
-    double time = prTimePerfMilliseconds(started, prTimePerfNow());
-    taken = r->newTaken - taken;
-    if (taken < kMinJobElements || time <= 0)
-        return;
-    double rate = double(taken) / time;
-    r->restyleRate = r->restyleRate > 0 ? (r->restyleRate + rate) / 2 : rate;
 }
 
 // Returns whether a user's wheel anywhere over the document's viewport waits for the document. It does if the window,
@@ -7427,19 +8843,31 @@ PrLayoutWheelEvents viewportWheelEvents(const PrCssPresentation* r) {
     return waits ? PrLayoutWheelEvents_Blocking : PrLayoutWheelEvents_Passive;
 }
 
-// Brings the tree up to date with the changes that the restyles queued since it was last brought up to date, on the
-// thread that holds the tree. Erases the boxes of the nodes that no longer generate one, makes the boxes of the nodes
-// that now do, sets their records and text, puts the children's boxes under their parents' boxes, and sets the root and
-// what the canvas takes. The tree's target pixel ratio is the media environment's resolution, which font metrics,
-// border widths and painting snap to.
-void applyBoxes(PrCssPresentation* r) {
+// Gives the tree what the media environment decides for every box: its target pixel ratio, the environment's
+// resolution, which font metrics, border widths and painting snap to, and its scrollbars.
+void applyEnvironment(PrCssPresentation* r) {
     prLayoutTreeSetTargetPixelRatio(r->tree, cssMediaEnvironmentPixelRatio(r->document->media));
     prLayoutTreeSetScrollbarKind(r->tree, cssMediaEnvironmentScrollbarKind(r->document->media));
     prLayoutTreeSetScrollbarsWhileActive(r->tree, cssMediaEnvironmentScrollbarsWhileActive(r->document->media));
     prLayoutTreeSetViewportScrollbars(r->tree, cssMediaEnvironmentViewportScrollbars(r->document->media));
-    prLayoutTreeSetViewportWheelEvents(r->tree, viewportWheelEvents(r));
+}
+
+// Brings the tree up to date with the changes that the restyles queued since it was last brought up to date. Erases the
+// boxes of the nodes that no longer generate one, makes the boxes of the nodes that now do, sets their records and
+// text, puts the children's boxes under their parents' boxes, and sets the root and what the canvas takes.
+//
+// A non-null `scope` is a size query container whose content layout restyles (restyleContents), when no box outside the
+// container may change, since layout may be done with it. Its style containment keeps its counters and quotes in it
+// (css-conditional-5/#container-type), so its content's restyle queues no box outside it. The ::first-line and
+// ::first-letter that reach into it are left to applyFirsts.
+void applyBoxes(PrCssPresentation* r, const PrDomElement* PR_NULLABLE scope) {
+    bool boxesChanged = r->boxQueue.count != 0;
     PrDomElement* root = domDocumentElement(r->document);
     PrDomElement* body = root != nullptr && domIsHtml(root, PrDomTag_Html) ? domDocumentBody(r->document) : nullptr;
+#if PR_ASSERTIONS
+    for (const PrDomNode* node : r->boxQueue)
+        PR_ASSERT(scope == nullptr || presentedWithin(node, scope));
+#endif
     // The canvas takes the styles of the root and the body, so it is projected again if either box is made or restyled,
     // or if either element has a different box.
     bool canvas = false;
@@ -7528,7 +8956,10 @@ void applyBoxes(PrCssPresentation* r) {
     }
     r->boxQueue.clear();
     releaseDroppedQueue(r);
-    applyFirsts(r);
+    applyFirsts(r, scope);
+    // The first-line styles that applying the boxes computed read container sizes as a walk's styles do.
+    if (r->threads.count != 0)
+        noteQueryReads(r, r->threads.data[0].scratch.containerReads);
     // No queue or box refers to the pseudo-elements dropped before now.
     for (uint32_t i = 0; i < r->retired.count; ++i)
         freePseudo(r->retired.data[i]);
@@ -7551,13 +8982,31 @@ void applyBoxes(PrCssPresentation* r) {
     for (uint32_t i = 0; i < r->retiredSvgs.count; ++i)
         freeSvg(r->retiredSvgs.data[i]);
     r->retiredSvgs.clear();
+    cssPresentationMarkSelection(r, boxesChanged);
 }
 
-// Appends to `out` the roots that the presentation lays out: the box of the document's root in the viewport of
-// `extent`, then the content of each foreignObject that the content of an svg element draws, at the size of its
-// positioning rectangle. A foreignObject comes after those around it, whose drawings draw it (prLayoutNodeDraw).
-void layoutRootsOf(const PrCssPresentation* r, PrLayoutVec extent, RawArray<PrLayoutRoot>* out) {
-    out->push(PrLayoutRoot{r->root, extent});
+// Appends to `out` the boxes rendered in the top layer, which the viewport lays out over the root's box, in the order
+// of the top layer: for each element rendered there that has a box, the box of its ::backdrop, if it has one, and then
+// its own (css-position-4/#top-layer).
+void topLayerOf(const PrCssPresentation* r, RawArray<PrLayoutNode>* out) {
+    if (r->root == kPrLayoutNodeNone)
+        return;
+    for (const PrDomElement* layered : r->document->topLayer) {
+        uint32_t at = cssPresentationNodeEntry(r, layered);
+        if (!layeredRoot(r, at) || r->entries.data[at].layoutNode == kPrLayoutNodeNone)
+            continue;
+        const CssPresentationPseudo* backdrop = r->entries.data[at].pseudos[kBackdropPseudo];
+        uint32_t own = backdrop != nullptr ? cssPresentationNodeEntry(r, backdrop) : kHashMissing;
+        if (own != kHashMissing && r->entries.data[own].layoutNode != kPrLayoutNodeNone)
+            out->push(r->entries.data[own].layoutNode);
+        out->push(r->entries.data[at].layoutNode);
+    }
+}
+
+// Appends to `out` the roots that the presentation lays out besides the viewport's: the content of each foreignObject
+// that the content of an svg element draws, at the size of its positioning rectangle. A foreignObject comes after those
+// around it, whose drawings draw it (prLayoutNodeDraw).
+void layoutRootsOf(const PrCssPresentation* r, RawArray<PrLayoutRoot>* out) {
     if (r->foreignBoxes == 0 || r->svgs.count == 0)
         return;
     struct Ordered {
@@ -7574,7 +9023,8 @@ void layoutRootsOf(const PrCssPresentation* r, PrLayoutVec extent, RawArray<PrLa
             uint32_t depth = 0;
             for (const PrDomNode* up = found.data[k].element; up != nullptr; up = up->parent)
                 ++depth;
-            roots.push(Ordered{depth, PrLayoutRoot{found.data[k].root, prLayoutVecFromPx(found.data[k].extent)}});
+            PrLayoutRoot root{.node = found.data[k].root, .extent = prLayoutVecFromPx(found.data[k].extent)};
+            roots.push(Ordered{depth, root});
         }
     }
     sortItems(roots.span(), [](const Ordered& a, const Ordered& b) { return a.depth < b.depth; });
@@ -7583,8 +9033,128 @@ void layoutRootsOf(const PrCssPresentation* r, PrLayoutVec extent, RawArray<PrLa
     roots.reset();
 }
 
+// Restyles the content of the size query container `element` for the size that its entry now holds: the elements in its
+// flat subtree whose styles read a container's size, or all of them if a restyle left them to layout
+// (CssPresentationEntry::contentsDeferred), which a walk from the container restyles as any walk does, with what that
+// changes, and the container's pseudo-elements if their styles read its size. The walk changes nothing of the
+// container's own style, which reads no size of its own, nor outside its subtree. The boxes that it changes apply at
+// once, so that layout lays out the content in its new styles. If `defers`, the walk leaves to layout the content of
+// the containers in the content (Walk::defers).
+void restyleContents(PrCssPresentation* r, PrDomElement* element, bool defers) {
+    uint32_t at = cssPresentationNodeEntry(r, element);
+    bool self = r->entries.data[at].queriesSelf;
+    r->entries.data[at].queriesSelf = false;
+    // Content that is restyled whole needs no mark of the elements that read the container.
+    if (!r->entries.data[at].contentsDeferred && !markQueries(r, element, true) && !self)
+        return;
+    element->pending |= DomStyleFlag_Descendant | (self ? DomStyleFlag_Self : 0);
+    startWalk(r);
+    const PrDomElement* parent = domElementFromNode(domFlatParent(element));
+    uint32_t above = parent != nullptr ? cssPresentationNodeEntry(r, parent) : kHashMissing;
+    const CssComputedStyle* parentStyle = above != kHashMissing ? r->entries.data[above].style : nullptr;
+    PrDomElement* root = domDocumentElement(r->document);
+    PrDomElement* body = root != nullptr && domIsHtml(root, PrDomTag_Html) ? domDocumentBody(r->document) : nullptr;
+    Walk w{
+        .presentation = r,
+        .all = false,
+        .parallel = true,
+        .rootFont = r->rootFont,
+        .body = body,
+        .scope = element,
+        .defers = defers,
+    };
+    visitElement(w, element, parentStyle, ParentChange_None, false, false, true);
+    if (r->countersStale)
+        updateCounters(r);
+    dropPrefetch(r);
+    takeWalkReads(r);
+    ++r->version;
+    applyBoxes(r, element);
+}
+
+// Brings the content of the size query container whose box is `container` to the size of its content box that `state`
+// gives (PrLayoutStyler::styleContents). A size that gives every condition that the content's styles read of the
+// container the truth that it gave before, and changes no axis that their container-relative lengths read, restyles
+// nothing, unless a restyle left the content to layout (CssPresentationEntry::contentsDeferred).
+void styleContents(void* PR_NULLABLE context, PrLayoutNode container, const PrLayoutQueryState* state) {
+    PrCssPresentation* r = static_cast<PrCssPresentation*>(context);
+    PrDomElement* element = domElementFromNode(cssPresentationNodeFromLayout(r, container));
+    PR_ASSERT(element != nullptr);
+    uint32_t at = cssPresentationNodeEntry(r, element);
+    PrVec2 size = prLayoutVecToPx(state->contentBox);
+    CssContainerAxisFlags sized = CssContainerAxisFlags(
+        ((state->axes & PrLayoutQueryAxisFlag_Width) != 0 ? CssContainerAxisFlag_Width : 0) |
+            ((state->axes & PrLayoutQueryAxisFlag_Height) != 0 ? CssContainerAxisFlag_Height : 0));
+    CssPresentationEntry& entry = r->entries.data[at];
+    bool deferred = entry.contentsDeferred;
+    if (!deferred && entry.querySize == size && entry.querySized == sized)
+        return;
+    // The axes in which the size changed, or layout came to give or stopped giving one.
+    CssContainerAxisFlags moved = CssContainerAxisFlags(entry.querySized ^ sized);
+    if ((sized & entry.querySized & CssContainerAxisFlag_Width) != 0 && size.x != entry.querySize.x)
+        moved |= CssContainerAxisFlag_Width;
+    if ((sized & entry.querySized & CssContainerAxisFlag_Height) != 0 && size.y != entry.querySize.y)
+        moved |= CssContainerAxisFlag_Height;
+    entry.querySize = size;
+    entry.querySized = sized;
+    bool changed = deferred || (entry.lengthAxes & moved) != 0;
+    startThreads(r);
+    CssContainerAncestor described{};
+    describeAncestor(r, element, &described);
+    for (uint32_t i = 0; i < r->entries.data[at].queryReads.count && !changed; ++i) {
+        const CssPresentationQueryRead& read = r->entries.data[at].queryReads.data[i];
+        CssTruth truth = cssCascadeContainerQuery(&r->rules, &r->threads.data[0].scratch, read.condition,
+            &r->containers, described, r->rootFont, viewportOf(r));
+        changed = truth != read.truth;
+    }
+    if (!changed)
+        return;
+    r->entries.data[at].queryReads.clear();
+    r->entries.data[at].lengthAxes = 0;
+    // The containers in the content likely take new sizes with it.
+    restyleContents(r, element, true);
+}
+
+// Restyles the content that a restyle left to layout (CssPresentationEntry::contentsDeferred) of each size query
+// container that layout did not lay out, at the size that layout gave the container last: one whose box layout kept as
+// it was, a box that a table column group holds, or one that a foreignObject holds, which layout lays out as SVG places
+// it. Those restyles leave nothing more to layout, and the update lays out what they changed. Returns true if any
+// content was restyled.
+bool restyleDeferredContents(PrCssPresentation* r) {
+    if (r->deferredContents.count == 0)
+        return false;
+    bool restyled = false;
+    for (uint32_t i = 0; i < r->deferredContents.count; ++i) {
+        PrDomElement* element = r->deferredContents.data[i];
+        uint32_t at = cssPresentationNodeEntry(r, element);
+        if (at != kHashMissing && r->entries.data[at].contentsDeferred) {
+            r->entries.data[at].queryReads.clear();
+            r->entries.data[at].lengthAxes = 0;
+            restyleContents(r, element, false);
+            restyled = true;
+        }
+        domNodeRelease(element);
+    }
+    r->deferredContents.clear();
+    return restyled;
+}
+
+// Brings the content of the outermost svg elements up to date with what the restyles that the update made as it laid
+// out noted for it (CssPresentation::svgUpdate). Returns true if the boxes are then to be laid out again.
+bool updateSvgsAfterLayout(PrCssPresentation* r) {
+    if (r->svgUpdate == nullptr || r->svgNotes.count == 0)
+        return false;
+    // The boxes that name a reference whose source changed take it again, as before the layout.
+    if (r->svgUpdate(r)) {
+        cssPresentationUpdateBoxes(r, r->extent);
+        r->svgUpdate(r);
+    }
+    return r->layoutStale;
+}
+
 // Records the work done since the last update as the stats of this update.
 void closeUpdate(PrCssPresentation* r) {
+    cssPresentationStatsAdd(&r->sinceTaken, &r->accrued);
     r->stats = r->accrued;
     r->accrued = PrCssPresentationStats{};
 }
@@ -7594,8 +9164,7 @@ void repaintPainters(PrCssPresentation* r) {
     if (!r->paintersStale)
         return;
     r->paintersStale = false;
-    if (prLayoutTreeRepaintPainters(r->tree))
-        r->sceneStale = true;
+    prLayoutTreeRepaintPainters(r->tree);
 }
 
 // Returns the used appearance of the elements that a sheet for `appearance` styles, or None for every element.
@@ -7665,10 +9234,221 @@ bool describeLink(void* PR_NULLABLE context, PrLayoutScrollLink link, PrLayoutSc
 }
 
 // Moves a scroll container of the presentation's tree for its scroller, as the document's own scroll.
-void moveLink(void* PR_NULLABLE context, PrLayoutScrollLink link, PrLayoutVec offset) {
+void moveLink(void* PR_NULLABLE context, PrLayoutScrollLink link, PrLayoutScrollVec offset) {
     PrCssPresentation* r = static_cast<PrCssPresentation*>(context);
     if (linkLives(r->tree, link.node))
-        scrollTree(r, link.node, offset, CssPresentationScrollBy_Document);
+        scrollTree(r, link.node, offset);
+}
+
+// Returns the extent of the document's viewport as its host now gives it, which may depend on another document's
+// layout: a frame's on its iframe's box. A host that gives none leaves the extent that the presentation last had.
+PrLayoutVec currentExtent(const PrCssPresentation* presentation) {
+    const DomDocumentHost* host = presentation->document->host;
+    PrVec2 viewport{};
+    if (host != nullptr && host->viewport != nullptr && host->viewport(host->context, &viewport))
+        return prLayoutVecFromPx(viewport);
+    return presentation->extent;
+}
+
+// The physical axis of a scroll container that a progress-based timeline follows, and whether the container's scroll
+// origin is at the far end of it: the right or the bottom (css-writing-modes-4/#logical-to-physical).
+struct TimelineAxis {
+    bool vertical;
+    bool flipped;
+};
+
+// Returns the axis that `axis` names in the writing mode and direction of `style`, the scroll container's.
+TimelineAxis timelineAxis(const CssComputedStyle* PR_NULLABLE style, PrCssScrollAxis axis) {
+    PrCssKeyword mode = PrCssKeyword_HorizontalTb;
+    bool rtl = false;
+    if (style != nullptr) {
+        mode = cssComputedFirstKeyword(style, PrCssProperty_WritingMode);
+        rtl = cssComputedFirstKeyword(style, PrCssProperty_Direction) == PrCssKeyword_Rtl;
+    }
+    bool vertical = mode == PrCssKeyword_VerticalRl || mode == PrCssKeyword_VerticalLr ||
+        mode == PrCssKeyword_SidewaysRl || mode == PrCssKeyword_SidewaysLr;
+    // The block axis runs from the right in the right-to-left vertical modes, and the inline axis of a vertical mode
+    // from the bottom where its lines run upward: rtl, or ltr in sideways-lr.
+    bool flippedX = vertical ? mode == PrCssKeyword_VerticalRl || mode == PrCssKeyword_SidewaysRl : rtl;
+    bool flippedY = vertical && (mode == PrCssKeyword_SidewaysLr ? !rtl : rtl);
+    bool y = axis == PrCssScrollAxis_Y || (axis == PrCssScrollAxis_Block && !vertical) ||
+        (axis == PrCssScrollAxis_Inline && vertical);
+    return TimelineAxis{y, y ? flippedY : flippedX};
+}
+
+// Returns the element whose style decides how a scroll container scrolls: its own, or for the viewport, which
+// kPrLayoutNodeNone stands for, the root's, which propagates to it.
+const PrDomElement* PR_NULLABLE scrollStyleElementOf(PrCssPresentation* r, PrLayoutNode container) {
+    if (container == kPrLayoutNodeNone)
+        return domDocumentElement(r->document);
+    const PrDomNode* node = cssPresentationBoxNode(r, container);
+    return node != nullptr ? domElementFromNode(node) : nullptr;
+}
+
+// Returns true if the scroll container, or the viewport for kPrLayoutNodeNone, scrolls along `axis` in its writing
+// mode: its overflow along it is not clip, nor for an element's box visible, which does not scroll
+// (scroll-animations-1/#scroll-notation).
+bool scrollsAlong(PrCssPresentation* r, PrLayoutNode container, PrCssScrollAxis axis) {
+    const PrDomElement* element = scrollStyleElementOf(r, container);
+    const CssComputedStyle* style = element != nullptr ? cssPresentationStyle(r, element) : nullptr;
+    if (style == nullptr)
+        return container == kPrLayoutNodeNone;
+    bool vertical = timelineAxis(style, axis).vertical;
+    PrCssKeyword overflow =
+        cssComputedFirstKeyword(style, vertical ? PrCssProperty_OverflowY : PrCssProperty_OverflowX);
+    return overflow != PrCssKeyword_Clip && (container == kPrLayoutNodeNone || overflow != PrCssKeyword_Visible);
+}
+
+// Returns the nearest scroll container around `box` that scrolls along `axis`, or kPrLayoutNodeNone for the viewport.
+PrLayoutNode scrollContainerAlong(PrCssPresentation* r, PrLayoutNode box, PrCssScrollAxis axis) {
+    PrLayoutNode container = prLayoutNodeScrollContainer(r->tree, box);
+    while (container != kPrLayoutNodeNone && !scrollsAlong(r, container, axis))
+        container = prLayoutNodeScrollContainer(r->tree, container);
+    return container;
+}
+
+// Returns the box of the element, or of its pseudo-element `pseudo`, that a progress-based timeline follows, or
+// kPrLayoutNodeNone.
+PrLayoutNode timelineBox(PrCssPresentation* r, const PrDomElement* PR_NULLABLE element, CssPseudo pseudo) {
+    if (element == nullptr || element->document != r->document || !domIsConnected(element))
+        return kPrLayoutNodeNone;
+    const PrDomNode* node = pseudo == CssPseudo_None ? element : cssPresentationPseudoNode(r, element, pseudo);
+    return node != nullptr ? layoutNodeOf(r, node) : PrLayoutNode(kPrLayoutNodeNone);
+}
+
+// Returns the inset of a view progress timeline's visibility range from the start of the scrollport, or from its end if
+// `end`, along an axis on which the scrollport is `size` px: auto, which is the scroll padding `padding` on that edge,
+// or a <length-percentage> of the scrollport's size (scroll-animations-1/#view-timeline-inset). An item that gives one
+// inset gives it to both edges.
+double viewInset(const CssValueList& inset, bool end, double size, PrLayoutUnit padding) {
+    CssValueRun run = cssValueListRun(&inset);
+    uint32_t at = run.count;
+    for (uint32_t i = 0, n = 0; i < run.count; i += run.values[i].next, ++n) {
+        if (n == 0 || (end && n == 1))
+            at = i;
+    }
+    double px = 0;
+    if (at == run.count || cssValueIsKeyword(&run.values[at], PrCssKeyword_Auto) || !cssResolveLength(run, at, size, &px))
+        return prLayoutUnitToPxDouble(padding);
+    return px;
+}
+
+// The scroll container that a progress-based timeline follows, as a box, or kPrLayoutNodeNone for the viewport, and the
+// axis along it.
+struct TimelinePlace {
+    PrLayoutNode container;
+    TimelineAxis axis;
+};
+
+// Writes the box of what the progress-based timeline follows, and the scroll container that it follows in the last
+// layout, with that container's scroll info. Returns false if the box has none, or if it finds no scroll container that
+// scrolls along its axis where it looks for one: the nearest around the box, the viewport for root, or the box itself
+// for self (scroll-animations-1/#scroll-notation).
+bool timelineContainer(PrCssPresentation* r, const PrCssTimeline* timeline, PrLayoutNode* box, PrLayoutNode* container,
+        PrLayoutScrollInfo* info) {
+    const CssTimelineSource& source = timeline->source;
+    *box = timelineBox(r, timeline->element, source.pseudo);
+    if (*box == kPrLayoutNodeNone)
+        return false;
+    *container = scrollContainerAlong(r, *box, source.axis);
+    // An element's own scroll is the viewport's if it is the document's scrolling element.
+    bool viewportsOwn = timeline->element == prCssDocumentScrollingElement(r->document) &&
+        source.pseudo == CssPseudo_None;
+    if (timeline->kind == PrCssTimelineKind_Scroll && source.scroller == CssTimelineScroller_Root)
+        *container = kPrLayoutNodeNone;
+    else if (timeline->kind == PrCssTimelineKind_Scroll && source.scroller == CssTimelineScroller_Self)
+        *container = viewportsOwn ? PrLayoutNode(kPrLayoutNodeNone) : *box;
+    return prLayoutNodeScrollInfo(r->tree, *container, info) && info->scrollContainer &&
+        scrollsAlong(r, *container, source.axis);
+}
+
+// Writes where the last layout put what the progress-based timeline follows, the element of the scroll container that
+// it found, and, if `place` is not null, that container's place. Returns false if timelineContainer finds none.
+bool timelineGeometry(PrCssPresentation* r, const PrCssTimeline* timeline, CssTimelineGeometry* out,
+        PrDomElement* PR_NULLABLE* scroller, TimelinePlace* PR_NULLABLE place = nullptr) {
+    *scroller = nullptr;
+    const CssTimelineSource& source = timeline->source;
+    PrLayoutNode box = kPrLayoutNodeNone;
+    PrLayoutNode container = kPrLayoutNodeNone;
+    PrLayoutScrollInfo info{};
+    if (!timelineContainer(r, timeline, &box, &container, &info))
+        return false;
+    PrDomElement* scrolling = prCssDocumentScrollingElement(r->document);
+    if (container == kPrLayoutNodeNone) {
+        *scroller = scrolling;
+    } else {
+        const PrDomNode* node = cssPresentationBoxNode(r, container);
+        *scroller = node != nullptr ? domElementFromNode(const_cast<PrDomNode*>(node)) : nullptr;
+    }
+    const PrDomElement* styled = scrollStyleElementOf(r, container);
+    TimelineAxis axis = timelineAxis(styled != nullptr ? cssPresentationStyle(r, styled) : nullptr, source.axis);
+    if (place != nullptr)
+        *place = TimelinePlace{.container = container, .axis = axis};
+    auto along = [&](PrDVec2 px) { return axis.vertical ? px.y : px.x; };
+    double low = along(prLayoutScrollVecToPx(PrLayoutScrollVec{info.range.left, info.range.top}));
+    double high = along(prLayoutScrollVecToPx(PrLayoutScrollVec{info.range.right, info.range.bottom}));
+    double position = along(prLayoutScrollVecToPx(info.offset));
+    *out = CssTimelineGeometry{};
+    out->position = axis.flipped ? -position : position;
+    out->range = axis.flipped ? -low : high;
+    if (timeline->kind != PrCssTimelineKind_View)
+        return true;
+    // The subject's border box and the scrollport, unscrolled and untransformed, along the axis from the scroll origin
+    // (scroll-animations-1/#view-timelines-ranges).
+    PrLayoutRect port{};
+    if (container != kPrLayoutNodeNone)
+        port = prLayoutNodeBounds(r->tree, container, PrLayoutCoordinates_Layout);
+    auto alongUnits = [&](PrLayoutVec vec) { return prLayoutUnitToPxDouble(axis.vertical ? vec.y : vec.x); };
+    double portStart = prLayoutUnitToPxDouble(axis.vertical ? port.top : port.left) + alongUnits(info.portOffset);
+    double portSize = alongUnits(info.portExtent);
+    PrLayoutRect subject = prLayoutNodeBounds(r->tree, box, PrLayoutCoordinates_Layout);
+    double subjectLow = prLayoutUnitToPxDouble(axis.vertical ? subject.top : subject.left) - portStart;
+    double subjectHigh = prLayoutUnitToPxDouble(axis.vertical ? subject.bottom : subject.right) - portStart;
+    out->subjectStart = axis.flipped ? portSize - subjectHigh : subjectLow;
+    out->subjectEnd = axis.flipped ? portSize - subjectLow : subjectHigh;
+    PrLayoutUnit padding[PrRectSide_Count] = {};
+    prLayoutNodeScrollPadding(r->tree, container, padding);
+    PrRectSide startSide = axis.vertical ? PrRectSide_Top : PrRectSide_Left;
+    PrRectSide endSide = axis.vertical ? PrRectSide_Bottom : PrRectSide_Right;
+    if (axis.flipped) {
+        PrRectSide side = startSide;
+        startSide = endSide;
+        endSide = side;
+    }
+    out->visibleStart = viewInset(source.inset, false, portSize, padding[startSide]);
+    out->visibleEnd = portSize - viewInset(source.inset, true, portSize, padding[endSide]);
+    return true;
+}
+
+// Returns the layout node that shows the composited effects of a target, whose box is a layer for them, or
+// kPrLayoutNodeNone if the target has none.
+PrLayoutNode compositedNode(const PrCssPresentation* presentation, const PrDomNode* target) {
+    uint32_t at = cssPresentationNodeEntry(presentation, target);
+    if (at != kHashMissing && presentation->entries.data[at].sideEffects.layer)
+        return presentation->entries.data[at].layoutNode;
+    return kPrLayoutNodeNone;
+}
+
+// Brings the computed style of `element` up to date: restyles the document for `extent`, and lays it out if the style
+// of the element or of one of its flat tree ancestors, which it may inherit, read the size of a query container, which
+// layout gives as it styles the container's content (PrLayoutStyler).
+void styleCurrent(PrCssPresentation* r, const PrDomElement* element, PrLayoutVec extent) {
+    restyle(r, extent);
+    // Animations that wait for the update's layout are decided as the update completes, and content that a restyle for
+    // a new extent left to layout is styled as layout lays it out.
+    if (r->deferredAnimations.count != 0 || r->deferredContents.count != 0) {
+        cssPresentationFlush(r);
+        return;
+    }
+    if (!r->layoutStale || !r->queried)
+        return;
+    for (const PrDomElement* at = element; at != nullptr; at = domElementFromNode(domFlatParent(at))) {
+        uint32_t entry = cssPresentationNodeEntry(r, at);
+        if (entry != kHashMissing && r->entries.data[entry].queries) {
+            cssPresentationFlush(r);
+            return;
+        }
+    }
 }
 
 } // namespace
@@ -7693,6 +9473,14 @@ void cssPresentationRuleChanged(PrCssPresentation* presentation, const CssRuleDa
         addFeatures(presentation, root, features);
     }
     features.reset();
+}
+
+void cssPresentationReadStructure(PrCssPresentation* presentation, Span<const CssStructureRead> reads) {
+    for (const CssStructureRead& read : reads) {
+        uint32_t at = cssPresentationNodeEntry(presentation, read.node);
+        if (at != kHashMissing)
+            presentation->entries.data[at].structure |= read.flags;
+    }
 }
 
 void cssPresentationResourceLoaded(PrCssPresentation* presentation) {
@@ -7787,11 +9575,13 @@ void cssPresentationAttributeChanged(PrCssPresentation* presentation, PrDomEleme
     }
     if (!html)
         return;
-    // A style that reads attributes through attr() restyles its element: the element's inline style, or a rule whose
-    // attr() takes its name from another function.
+    // A style that reads attributes through attr() restyles its element: the element's inline style, a rule whose
+    // attr() takes its name from another function, or one whose attr() substitutes an attribute's value that holds an
+    // attr() in turn.
     const CssElementStyle* style = element->style;
     if (presentation->rules.reads.attributes ||
-            (style != nullptr && style->inlineStyle != nullptr && cssBlockReadsAttributes(&style->inlineStyle->block))) {
+            (style != nullptr && style->inlineStyle != nullptr && cssBlockReadsAttributes(&style->inlineStyle->block)) ||
+            (presentation->rules.reads.nestedAttributes && cssElementNestsAttr(element))) {
         presentation->changed = true;
         mark(element, DomStyleFlag_Self);
     }
@@ -7899,7 +9689,7 @@ void cssPresentationShadowAttached(PrCssPresentation* presentation, PrDomElement
     presentation->changed = true;
     // The rules match by scope once the document has a shadow tree whose sheets style it alone, which a use element's
     // does not (dom_use.h). Filing them again changes no light element's matches.
-    if (!presentation->rules.scoped && host->document->slots->scopes)
+    if (!presentation->rules.shadows && host->document->slots->scopes)
         presentation->rulesStale = true;
     for (PrDomNode* child = host->first; child != nullptr; child = child->next)
         forget(presentation, child);
@@ -7913,6 +9703,29 @@ void cssPresentationWheelListenersChanged(PrCssPresentation* presentation, PrDom
     presentation->entries.data[at].reprojectPending = true;
     presentation->changed = true;
     mark(element, DomStyleFlag_Self);
+}
+
+void cssPresentationTopLayerChanged(PrCssPresentation* presentation, PrDomElement* element) {
+    presentation->changed = true;
+    presentation->layoutStale = true;
+    mark(element, DomStyleFlag_Self);
+}
+
+void cssPresentationProcessTopLayerRemovals(PrCssPresentation* presentation) {
+    PrDomDocument* document = presentation->document;
+    if (document->topLayerRemovals.count == 0)
+        return;
+    RawArray<PrDomElement*> removed;
+    for (PrDomElement* element : document->topLayerRemovals) {
+        uint32_t at = cssPresentationNodeEntry(presentation, element);
+        const CssPresentationEntry* entry = at != kHashMissing ? &presentation->entries.data[at] : nullptr;
+        bool rendered = entry != nullptr && entry->style != nullptr && (entry->boxed || entry->contents);
+        if (!rendered || cssComputedFirstKeyword(entry->style, PrCssProperty_Overlay) != PrCssKeyword_Auto)
+            removed.push(element);
+    }
+    for (PrDomElement* element : removed)
+        domTopLayerRemoveImmediately(element);
+    removed.reset();
 }
 
 void cssPresentationStatesChanged(PrCssPresentation* presentation, PrDomElement* element) {
@@ -7965,49 +9778,136 @@ void cssPresentationFlush(PrCssPresentation* presentation) {
         host->updatePresentation(host->context);
         return;
     }
-    PrVec2 viewport{};
-    PrLayoutVec extent = presentation->extent;
-    if (host != nullptr && host->viewport != nullptr && host->viewport(host->context, &viewport))
-        extent = prLayoutVecFromPx(viewport);
-    prCssPresentationUpdate(presentation, extent);
+    prCssPresentationUpdate(presentation, currentExtent(presentation));
+}
+
+void cssPresentationRememberSizes(PrCssPresentation* presentation) {
+    PrCssPresentation* r = presentation;
+    for (PrDomElement* element : r->dropRemembered) {
+        if (!domIsConnected(element)) {
+            element->state->remembersInline = false;
+            element->state->remembersBlock = false;
+        }
+        domNodeRelease(element);
+    }
+    r->dropRemembered.clear();
+    cssPresentationFlush(r);
+    for (const PrDomNode* node : r->remembering)
+        rememberSize(r, r->entries.data[cssPresentationNodeEntry(r, node)]);
 }
 
 void cssPresentationUpdateBoxes(PrCssPresentation* presentation, PrLayoutVec extent) {
-    own(presentation);
-    restyle(presentation, extent, RestyleReach_All);
-    if (presentation->layoutStale)
-        applyBoxes(presentation);
+    restyle(presentation, extent);
+    if (presentation->layoutStale || presentation->selectionStale) {
+        applyEnvironment(presentation);
+        applyBoxes(presentation, nullptr);
+    }
+    // The listeners that make the wheel wait over the whole viewport include the window's, which no change reports, so
+    // each update finds them.
+    prLayoutTreeSetViewportWheelEvents(presentation->tree, viewportWheelEvents(presentation));
 }
 
 bool cssPresentationUpdateLayout(PrCssPresentation* presentation, PrLayoutVec extent) {
-    closeUpdate(presentation);
     repaintPainters(presentation);
-    // A viewport that lays out pages lays them out in their page boxes, so its extent changes no style or box. It still
-    // places the pages across the viewport.
-    if (!presentation->layoutStale && extent == presentation->laidOutIn) {
+    RawArray<PrLayoutRoot> roots;
+    RawArray<PrLayoutNode> layered;
+    bool laidOut = false;
+    for (;;) {
+        // A viewport that lays out pages lays them out in their page boxes, so its extent changes no style or box. It
+        // still places the pages across the viewport.
+        if (presentation->layoutStale || extent != presentation->laidOutIn) {
+            presentation->layoutStale = false;
+            presentation->laidOutIn = extent;
+            roots.clear();
+            layoutRootsOf(presentation, &roots);
+            layered.clear();
+            topLayerOf(presentation, &layered);
+            PrLayoutViewport viewport{
+                .root = presentation->root,
+                .extent = extent,
+                .topLayer = layered.data,
+                .topLayerCount = layered.count,
+            };
+            prLayoutTreeLayout(presentation->tree, &viewport, roots.data, roots.count);
+            laidOut = true;
+        }
+        // The content left to layout that it did not lay out is styled. The animations of the restyles that waited for
+        // the layout start from the styles before the update, and the update styles them again, and lays them out, to
+        // present them. The ::first-line and ::first-letter that a layout's restyle of a container's content left stale
+        // apply as well, and the elements of the top layer and the ::backdrop that it left (layeredStale) are styled.
+        bool restyled = restyleDeferredContents(presentation);
+        bool decided = decideDeferredAnimations(presentation);
+        bool relayered = presentation->layeredStale;
+        presentation->layeredStale = false;
+        // The animations that name a timeline find it among what the layout's restyles styled, as after a restyle.
+        bool retimed = cssAnimateResolveTimelines(presentation);
+        if (restyled || decided || retimed || relayered || firstsStale(presentation)) {
+            presentation->layoutStale = true;
+            cssPresentationUpdateBoxes(presentation, presentation->extent);
+            continue;
+        }
+        // The svg content takes what the restyles of the layout noted, as the update brings it up to date before it
+        // lays out, and is laid out again if that changed its boxes.
+        if (!updateSvgsAfterLayout(presentation))
+            break;
+    }
+    roots.reset();
+    layered.reset();
+    // The update's work includes the restyles that its layout made.
+    closeUpdate(presentation);
+    if (!laidOut) {
         // A face that left with its sheet may have been the last face that the set waited for.
         cssFontsReadinessChanged(presentation->document);
         return false;
     }
-    presentation->layoutStale = false;
-    presentation->laidOutIn = extent;
-    RawArray<PrLayoutRoot> roots;
-    layoutRootsOf(presentation, extent, &roots);
-    prLayoutTreeLayout(presentation->tree, roots.data, roots.count);
-    roots.reset();
     svgsResized(presentation);
     anchorsMoved(presentation);
-    presentation->sceneStale = presentation->sceneStale || !prLayoutTreeSceneIsCurrent(presentation->tree);
     // The faces that the layout asked for start loading. A set that waited on this layout and loads no face is loaded.
     syncFonts(presentation);
     cssFontsReadinessChanged(presentation->document);
-    // What this update laid out belongs to no job.
-    presentation->newTaken = 0;
     return true;
 }
 
+bool cssPresentationMeasureTimeline(PrCssPresentation* presentation, const PrCssTimeline* timeline,
+        CssTimelineGeometry* out, PrDomElement* PR_NULLABLE* scroller) {
+    return timelineGeometry(presentation, timeline, out, scroller);
+}
+
+bool cssPresentationTimelineContainer(PrCssPresentation* presentation, const PrCssTimeline* timeline, PrLayoutNode* out) {
+    PrLayoutNode box = kPrLayoutNodeNone;
+    PrLayoutScrollInfo info{};
+    return timelineContainer(presentation, timeline, &box, out, &info);
+}
+
+bool cssPresentationTrackScroll(PrCssPresentation* presentation, const PrCssTimeline* timeline, PrLayoutTrackScroll* out) {
+    CssTimelineGeometry geometry{};
+    PrDomElement* scroller = nullptr;
+    TimelinePlace place{};
+    if (!timelineGeometry(presentation, timeline, &geometry, &scroller, &place))
+        return false;
+    double start = 0;
+    double end = 0;
+    cssTimelineCoverRange(timeline->kind, geometry, &start, &end);
+    *out = PrLayoutTrackScroll{
+        .container = place.container,
+        .vertical = place.axis.vertical,
+        .flipped = place.axis.flipped,
+        .start = start,
+        .end = end,
+        .limit = geometry.range,
+    };
+    return start < end;
+}
+
+void cssPresentationSampleTimeline(PrCssPresentation* presentation, PrCssTimeline* timeline) {
+    CssTimelineGeometry geometry{};
+    PrDomElement* scroller = nullptr;
+    bool found = cssPresentationMeasureTimeline(presentation, timeline, &geometry, &scroller);
+    cssTimelineSample(timeline, scroller, found ? &geometry : nullptr);
+}
+
 bool cssPresentationSvgsResized(PrCssPresentation* presentation) {
-    return presentation->svgs.count != 0 && own(presentation);
+    return presentation->svgs.count != 0 && svgsResized(presentation);
 }
 
 PrLayoutNode cssPresentationBox(const PrCssPresentation* presentation, const PrDomNode* node) {
@@ -8018,7 +9918,7 @@ PrLayoutNode cssPresentationScrollBox(PrCssPresentation* presentation, const PrD
     if (domIsHtml(element, PrDomTag_Input)) {
         PrLayoutNode text = prCssPresentationFieldText(presentation, element);
         if (text != kPrLayoutNodeNone)
-            return prLayoutNodeParent(cssPresentationOwnTree(presentation), text);
+            return prLayoutNodeParent(presentation->tree, text);
     }
     return cssPresentationBox(presentation, element);
 }
@@ -8028,11 +9928,14 @@ PrDomNode* PR_NULLABLE cssPresentationNodeFromLayout(const PrCssPresentation* pr
 }
 
 void cssPresentationHits(PrCssPresentation* presentation, PrLayoutVec point, uint32_t limit, RawArray<PrDomNode*>* out) {
-    own(presentation);
     PrLayoutTree* tree = presentation->tree;
     uint32_t start = out->count;
+    // A node that a modal dialog makes inert hit tests as if its pointer-events were none, with the boxes that it
+    // generates (html/#blocked-by-a-modal-dialog, css-ui-4/#inert).
+    const PrDomElement* blocker = domModalBlocker(presentation->document);
     auto add = [&](PrDomNode* PR_NULLABLE node) {
-        if (node != nullptr && out->count - start < limit && out->find(node) == kArrayMissing)
+        if (node != nullptr && out->count - start < limit && !domBlockedBy(blocker, node) &&
+                out->find(node) == kArrayMissing)
             out->push(node);
     };
     // Most points hit few boxes, which one walk finds. Only if those boxes give too few nodes does a second walk find
@@ -8089,13 +9992,76 @@ const CssComputedStyle* PR_NULLABLE cssPresentationStyle(const PrCssPresentation
 }
 
 bool cssPresentationIsInteractive(PrCssPresentation* presentation, const PrDomElement* element) {
-    restyle(presentation, presentation->extent, RestyleReach_All);
+    styleCurrent(presentation, element, presentation->extent);
     return interactive(presentation, element);
+}
+
+bool cssPresentationIsInert(PrCssPresentation* presentation, const PrDomElement* element) {
+    if (domBlockedBy(domModalBlocker(element->document), element))
+        return true;
+    styleCurrent(presentation, element, presentation->extent);
+    const CssComputedStyle* style = cssPresentationStyle(presentation, element);
+    return style != nullptr && cssComputedFirstKeyword(style, PrCssProperty_Interactivity) == PrCssKeyword_Inert;
 }
 
 const PrDomNode* PR_NULLABLE cssPresentationBoxNode(const PrCssPresentation* presentation, PrLayoutNode box) {
     const PrDomNode* node = presented(presentation, box);
     return node != nullptr && !isPseudo(node) ? node : nullptr;
+}
+
+const PrDomNode* PR_NULLABLE cssPresentationTextSource(const PrCssPresentation* presentation, PrLayoutNode text,
+        uint32_t* start) {
+    *start = 0;
+    PrLayoutTree* tree = presentation->tree;
+    const PrDomNode* node = presented(presentation, text);
+    if (node != nullptr) {
+        if (!domIsText(node))
+            return nullptr;
+        for (const CssPresentationFirsts& firsts : presentation->firsts) {
+            if (firsts.letterSource == text && firsts.letterBox != kPrLayoutNodeNone)
+                *start = firsts.letterEnd;
+        }
+        return node;
+    }
+    // A first letter's text has no key: its box's parent is the letter's box.
+    PrLayoutNode parent = prLayoutNodeIsValid(tree, text) ? prLayoutNodeParent(tree, text) : kPrLayoutNodeNone;
+    for (const CssPresentationFirsts& firsts : presentation->firsts) {
+        if (parent == kPrLayoutNodeNone || firsts.letterBox != parent)
+            continue;
+        const PrDomNode* source = presented(presentation, firsts.letterSource);
+        if (source == nullptr || !domIsText(source))
+            return nullptr;
+        *start = firsts.letterStart;
+        return source;
+    }
+    return nullptr;
+}
+
+bool cssPresentationTextBox(const PrCssPresentation* presentation, const PrDomNode* text, uint32_t offset, bool upstream,
+        PrLayoutTextPosition* out) {
+    PrLayoutTree* tree = presentation->tree;
+    PrLayoutNode box = layoutNodeOf(presentation, text);
+    bool shows = box != kPrLayoutNodeNone && prLayoutNodeIsValid(tree, box) &&
+        prLayoutNodeKind(tree, box) == PrLayoutNodeKind_Text;
+    if (!shows)
+        return false;
+    for (const CssPresentationFirsts& firsts : presentation->firsts) {
+        if (firsts.letterSource != box || firsts.letterBox == kPrLayoutNodeNone ||
+                !prLayoutNodeIsValid(tree, firsts.letterBox))
+            continue;
+        if (offset > firsts.letterEnd || (offset == firsts.letterEnd && !upstream)) {
+            *out = PrLayoutTextPosition{box, offset - firsts.letterEnd};
+            return true;
+        }
+        PrLayoutNode letter = prLayoutNodeFirstChild(tree, firsts.letterBox);
+        if (letter == kPrLayoutNodeNone)
+            return false;
+        uint32_t at = offset > firsts.letterStart ? offset - firsts.letterStart : 0;
+        *out = PrLayoutTextPosition{letter, at};
+        return true;
+    }
+    *out = PrLayoutTextPosition{box, offset};
+    return true;
 }
 
 const CssComputedStyle* cssPresentationStyleUnder(PrCssPresentation* presentation, const PrDomElement* element,
@@ -8114,8 +10080,12 @@ const CssComputedStyle* cssPresentationStyleUnder(PrCssPresentation* presentatio
         .matched = nullptr,
         .pseudo = CssPseudo_None,
     };
+    topLayerInput(presentation, element, input);
     CssPresentationThread& thread = presentation->threads.data[0];
-    return cssCascadeStyle(&presentation->rules, &thread.builder, &thread.scratch, input);
+    uint32_t reads = readsMark(presentation);
+    const CssComputedStyle* style = cssCascadeStyle(&presentation->rules, &thread.builder, &thread.scratch, input);
+    discardReads(presentation, reads);
+    return style;
 }
 
 const CssComputedStyle* PR_NULLABLE cssPresentationPseudoStyleUnder(PrCssPresentation* presentation,
@@ -8125,10 +10095,12 @@ const CssComputedStyle* PR_NULLABLE cssPresentationPseudoStyleUnder(PrCssPresent
     startThreads(presentation);
     cssStylePrepare(const_cast<PrDomElement*>(element));
     cssCascadeScratchForget(&presentation->threads.data[0].scratch);
-    uint32_t originating = cssCascadeOriginating(&presentation->rules, &presentation->threads.data[0].scratch, element);
-    if ((originating & (1u << pseudo)) == 0)
+    if (cssCascadeOriginating(&presentation->rules, &presentation->threads.data[0].scratch, element, 1u << pseudo) == 0)
         return nullptr;
-    return cascadeFirst(presentation, element, pseudo, parent);
+    uint32_t reads = readsMark(presentation);
+    const CssComputedStyle* style = cascadeFirst(presentation, element, pseudo, parent);
+    discardReads(presentation, reads);
+    return style;
 }
 
 const CssComputedStyle* cssPresentationStyleOfBlocks(PrCssPresentation* presentation,
@@ -8208,7 +10180,7 @@ CssColorEnvironment cssPresentationColorEnvironment(const PrCssPresentation* pre
 }
 
 CssColorContext cssPresentationColorContext(PrCssPresentation* presentation, const PrDomElement* element) {
-    restyle(presentation, presentation->extent, RestyleReach_All);
+    styleCurrent(presentation, element, presentation->extent);
     CssColorEnvironment environment = cssPresentationColorEnvironment(presentation);
     const CssComputedStyle* style = cssPresentationStyle(presentation, element);
     if (style == nullptr)
@@ -8217,8 +10189,12 @@ CssColorContext cssPresentationColorContext(PrCssPresentation* presentation, con
 }
 
 const CssComputedStyle* PR_NULLABLE cssPresentationStyleCurrent(PrCssPresentation* presentation, const PrDomElement* element) {
-    restyle(presentation, presentation->extent, RestyleReach_All);
+    styleCurrent(presentation, element, presentation->extent);
     return cssPresentationStyle(presentation, element);
+}
+
+void cssPresentationRestyleDeferredContents(PrCssPresentation* presentation) {
+    restyleDeferredContents(presentation);
 }
 
 void cssPresentationEffectChanged(PrCssPresentation* presentation, const PrDomElement* element) {
@@ -8249,14 +10225,9 @@ void cssPresentationAnimateTarget(PrCssPresentation* presentation, const PrDomEl
     presentation->changed = true;
 }
 
-PrLayoutTree* cssPresentationOwnTree(PrCssPresentation* presentation) {
-    own(presentation);
-    return presentation->tree;
-}
-
 bool cssPresentationMapFromContent(PrCssPresentation* presentation, const PrDomElement* element, PrDVec2* points,
         uint32_t count) {
-    PrLayoutTree* tree = cssPresentationOwnTree(presentation);
+    PrLayoutTree* tree = presentation->tree;
     PrLayoutNode box = layoutNodeOf(presentation, element);
     if (box == kPrLayoutNodeNone)
         return false;
@@ -8268,8 +10239,7 @@ bool cssPresentationMapFromContent(PrCssPresentation* presentation, const PrDomE
     return prLayoutNodeMapFromBox(tree, box, points, count);
 }
 
-void cssPresentationScrollTo(PrCssPresentation* presentation, PrLayoutNode node, PrLayoutVec offset, bool smooth) {
-    own(presentation);
+void cssPresentationScrollTo(PrCssPresentation* presentation, PrLayoutNode node, PrLayoutScrollVec offset, bool smooth) {
     PrCssPresentation* r = presentation;
     const CssMediaEnvironment* media = r->document->media;
     bool reduced = smooth && media != nullptr &&
@@ -8277,23 +10247,16 @@ void cssPresentationScrollTo(PrCssPresentation* presentation, PrLayoutNode node,
     PrLayoutScrollInfo info{};
     if (smooth && !reduced && prLayoutNodeScrollInfo(r->tree, node, &info) && info.scrollContainer) {
         // The smooth scroll ends within the range as the last layout left it, as an instant scroll does.
-        auto clamp = [](PrLayoutUnit unit, PrLayoutUnit least, PrLayoutUnit greatest) {
-            return unit < least ? least : unit > greatest ? greatest : unit;
-        };
-        PrLayoutVec to{
-            clamp(offset.x, info.range.left, info.range.right),
-            clamp(offset.y, info.range.top, info.range.bottom),
-        };
+        PrLayoutScrollVec to = prLayoutScrollClamp(offset, info.range);
         if (to == info.offset) {
             prLayoutScrollerCancel(r->scroller, PrLayoutScrollLink{.node = node});
             return;
         }
-        double now = cssAnimations(r->document).time;
-        prLayoutScrollerScrollTo(r->scroller, PrLayoutScrollLink{.node = node}, to, true, now);
+        prLayoutScrollerScrollTo(r->scroller, PrLayoutScrollLink{.node = node}, to, true, r->scrollTime);
         return;
     }
     prLayoutScrollerCancel(r->scroller, PrLayoutScrollLink{.node = node});
-    scrollTree(presentation, node, offset, CssPresentationScrollBy_Document);
+    scrollTree(presentation, node, offset);
 }
 
 bool cssPresentationScrollsSmoothly(PrCssPresentation* presentation, PrLayoutNode node, PrCssScrollBehavior behavior) {
@@ -8309,37 +10272,30 @@ bool cssPresentationScrollsSmoothly(PrCssPresentation* presentation, PrLayoutNod
     return style != nullptr && cssComputedFirstKeyword(style, PrCssProperty_ScrollBehavior) == PrCssKeyword_Smooth;
 }
 
-PrLayoutVec cssPresentationScrollTrial(PrCssPresentation* presentation, PrLayoutNode node, PrLayoutVec offset) {
-    own(presentation);
+PrLayoutScrollVec cssPresentationScrollTrial(PrCssPresentation* presentation, PrLayoutNode node, PrLayoutScrollVec offset) {
     PrLayoutScrollInfo info{};
     if (!prLayoutNodeScrollInfo(presentation->tree, node, &info) || !info.scrollContainer)
         return offset;
-    auto clamp = [](PrLayoutUnit unit, PrLayoutUnit least, PrLayoutUnit greatest) {
-        return unit < least ? least : unit > greatest ? greatest : unit;
-    };
-    PrLayoutVec to{
-        clamp(offset.x, info.range.left, info.range.right),
-        clamp(offset.y, info.range.top, info.range.bottom),
-    };
+    PrLayoutScrollVec to = prLayoutScrollClamp(offset, info.range);
     prLayoutNodeSetScroll(presentation->tree, node, to);
     return to;
 }
 
-void cssPresentationStepSmoothScrolls(PrCssPresentation* presentation, double milliseconds) {
+void cssPresentationStepSmoothScrolls(PrCssPresentation* presentation, PrClockTime time) {
+    presentation->scrollTime = time;
     if (!prLayoutScrollerRunning(presentation->scroller))
         return;
-    own(presentation);
     // A smooth scroll that arrives ends with scrollend, though its last step may move nothing, as one whose eased
     // offset already rounds to its target does.
     auto arrived = [](void* context, PrLayoutScrollLink link) {
         queueScrolled(static_cast<PrCssPresentation*>(context), link.node);
     };
-    prLayoutScrollerStep(presentation->scroller, milliseconds, arrived, presentation);
+    prLayoutScrollerStep(presentation->scroller, time, arrived, presentation);
 }
 
 void cssPresentationRunScrollSteps(PrCssPresentation* presentation) {
     for (uint32_t i = 0; i < presentation->anchorMoves.count; ++i) {
-        if (presentation->anchorMoves.data[i].delta != PrLayoutVec{})
+        if (presentation->anchorMoves.data[i].delta != PrLayoutScrollVec{})
             queueScrolled(presentation, presentation->anchorMoves.data[i].node);
     }
     presentation->anchorMoves.clear();
@@ -8368,7 +10324,7 @@ void cssPresentationRunScrollSteps(PrCssPresentation* presentation) {
                 continue;
             PrDomEventInit init = prDomEventInitDefault();
             init.bubbles = target == target->document;
-            domEventFire(target, name, init);
+            domEventFire(target, name, domDocumentNow(target->document), init);
         }
     }
     for (uint32_t i = 0; i < targets.count; ++i)
@@ -8379,17 +10335,22 @@ void cssPresentationRunScrollSteps(PrCssPresentation* presentation) {
 void cssPresentationSendAnimationEvents(PrCssPresentation* presentation) {
     // Listeners can start and cancel animations. The events of those animations wait for the next update.
     RawArray<CssAnimateEvent> events = cssAnimateTakeEvents(presentation->document);
+    PrClockTime now = domDocumentNow(presentation->document);
     for (uint32_t i = 0; i < events.count; ++i) {
         CssAnimateEvent& e = events.data[i];
         PrDomEvent* event;
         if (e.kind == PrDomEventKind_AnimationPlayback) {
             PrCssAnimationPlaybackEventInit init = prCssAnimationPlaybackEventInitDefault();
+            init.event.timeStamp = now;
             init.currentTime = e.currentTime;
             init.timelineTime = e.timelineTime;
+            init.currentPercent = e.percent;
+            init.timelinePercent = e.percent;
             event = prCssAnimationPlaybackEventCreate(e.type, &init);
         } else {
             PrDomEventInit init = prDomEventInitDefault();
             init.bubbles = true;
+            init.timeStamp = now;
             if (e.kind == PrDomEventKind_Transition)
                 event = domEventCreate<PrCssTransitionEvent>(e.type, init, PrDomEventKind_Transition);
             else
@@ -8425,17 +10386,23 @@ const PrDomNode* PR_NULLABLE cssPresentationPseudoNode(const PrCssPresentation* 
     return nullptr;
 }
 
+bool cssPresentationIsCurrent(const PrCssPresentation* presentation) {
+    return !presentation->changed && !cssAnimations(presentation->document).awaitsRender &&
+        !presentation->paintersStale && !prLayoutTreeTexturesStale(presentation->tree) &&
+        cssDocumentRoot(presentation->document)->fontsVersion == presentation->fontsVersion &&
+        !cssPresentationAwaitsFontRequests(presentation);
+}
+
 bool cssPresentationHasWork(const PrCssPresentation* presentation) {
     const CssAnimations& animations = cssAnimations(presentation->document);
     bool driven = false;
     for (uint32_t i = 0; i < animations.drivers.count && !driven; ++i)
         driven = animations.drivers.data[i].hasEvents(animations.drivers.data[i].context);
     // A smooth scroll moves, and fires scroll events, at each rendering update until it ends.
-    return presentation->scrolled.count != 0 || presentation->anchorMoves.count != 0 ||
-        prLayoutScrollerRunning(presentation->scroller) ||
-        animations.events.count != 0 || driven || presentation->changed || presentation->paintersStale ||
-        cssDocumentRoot(presentation->document)->fontsVersion != presentation->fontsVersion ||
-        cssPresentationAwaitsFontRequests(presentation);
+    return !cssPresentationIsCurrent(presentation) || presentation->scrolled.count != 0 ||
+        presentation->anchorMoves.count != 0 || prLayoutScrollerRunning(presentation->scroller) ||
+        animations.events.count != 0 || driven ||
+        viewportWheelEvents(presentation) != prLayoutTreeViewportWheelEvents(presentation->tree);
 }
 
 bool cssPresentationAwaitsFontRequests(const PrCssPresentation* presentation) {
@@ -8452,8 +10419,16 @@ bool cssPresentationAwaitsFontRequests(const PrCssPresentation* presentation) {
     return !counted || presentation->unloadedFaces != 0;
 }
 
+bool cssPresentationLoadsTreeFaces(const PrCssPresentation* presentation) {
+    for (const CssPresentationFontFace& known : presentation->fontFaces) {
+        if (known.tree != nullptr && known.face->status == PrCssFontFaceStatus_Loading)
+            return true;
+    }
+    return false;
+}
+
 void cssPresentationUpdateStyle(PrCssPresentation* presentation) {
-    restyle(presentation, presentation->extent, RestyleReach_Job);
+    restyle(presentation, presentation->extent);
     // The sync may have settled what the set waited for, and no layout follows to report it.
     cssFontsReadinessChanged(presentation->document);
 }
@@ -8496,7 +10471,7 @@ bool cssPresentationComputedValue(PrCssPresentation* presentation, const PrDomEl
     // A flow-relative property resolves as its physical counterpart, using the element's own writing mode and
     // direction.
     if (cssIsFlowRelative(property)) {
-        restyle(presentation, presentation->extent, RestyleReach_All);
+        styleCurrent(presentation, element, presentation->extent);
         uint32_t at = cssPresentationNodeEntry(presentation, element);
         if (at == kHashMissing || presentation->entries.data[at].style == nullptr)
             return true;
@@ -8507,11 +10482,11 @@ bool cssPresentationComputedValue(PrCssPresentation* presentation, const PrDomEl
         property = cssPhysicalProperty(property, writingMode, direction);
     }
     // Only a used size or origin reads the layout. Every other resolved value is the computed value, which a restyle
-    // provides.
+    // provides, unless the size of a query container decides it.
     if (resolvesFromLayout(property))
         cssPresentationFlush(presentation);
     else
-        restyle(presentation, presentation->extent, RestyleReach_All);
+        styleCurrent(presentation, element, presentation->extent);
     uint32_t at = cssPresentationNodeEntry(presentation, element);
     if (at == kHashMissing || presentation->entries.data[at].style == nullptr ||
             cssStyleSlot(property).group == CssStyleGroup_Count)
@@ -8551,40 +10526,45 @@ bool cssPresentationStyledValue(PrCssPresentation* presentation, const PrDomElem
 
 bool cssPresentationComputedCustomValue(PrCssPresentation* presentation, const PrDomElement* element, CssPseudo pseudo,
         PrStringView name, PrTextBuffer* out) {
-    restyle(presentation, presentation->extent, RestyleReach_All);
+    // A custom property reads no layout, unless the size of a query container decides it, but its value may read the
+    // viewport and the media environment.
+    styleCurrent(presentation, element, currentExtent(presentation));
     uint32_t at = cssPresentationNodeEntry(presentation, element);
     if (at == kHashMissing || presentation->entries.data[at].style == nullptr)
         return true;
     const CssComputedStyle* style = targetStyle(presentation, at, pseudo);
     PrStringView value{};
-    if (cssCustomValue(style->custom, name, &value))
-        prTextBufferAppend(out, value);
+    if (cssCustomValue(style->custom, name, &value)) {
+        // A registered URL that its sheet left relative is made absolute against the document's base URL, as for a
+        // longhand (serializeAbsoluteUrls). A computed value computes to itself, so only its URLs change.
+        const CssRegistration* registration = cssRegistryFind(&presentation->rules.registry, name, cssCustomHash(name));
+        if (registration != nullptr && cssRegistrationHasUrl(registration) && prStringContains(value, "url("))
+            writeAbsoluteRegistered(out, presentation, registration, value);
+        else
+            prTextBufferAppend(out, value);
+    }
     cssComputedStyleRelease(style);
     return true;
 }
 
-void cssPresentationPrepareJob(PrCssPresentation* presentation, PrLayoutVec extent) {
-    own(presentation);
-    repaintPainters(presentation);
-    measureJob(presentation);
-    restyle(presentation, extent, RestyleReach_Job);
-    applyBoxes(presentation);
+void cssPresentationStatsAdd(PrCssPresentationStats* sum, const PrCssPresentationStats* add) {
+    sum->elementsVisited += add->elementsVisited;
+    sum->elementsStyled += add->elementsStyled;
+    sum->elementsStyledAhead += add->elementsStyledAhead;
+    sum->elementsStyledUnchanged += add->elementsStyledUnchanged;
+    sum->elementsStyledCached += add->elementsStyledCached;
+    sum->elementsAnimated += add->elementsAnimated;
+    sum->boxesCreated += add->boxesCreated;
+    sum->boxesErased += add->boxesErased;
+    sum->counterSteps += add->counterSteps;
+    sum->svgNodesBuilt += add->svgNodesBuilt;
+    sum->svgsVisited += add->svgsVisited;
 }
 
-void cssPresentationPostJob(PrCssPresentation* presentation, PrLayoutVec extent, PrLayoutVec viewport) {
-    closeUpdate(presentation);
-    presentation->layoutStale = false;
-    presentation->sceneStale = false;
-    presentation->jobTaken = presentation->newTaken;
-    presentation->newTaken = 0;
-    presentation->newLeft = jobShare(presentation);
-    presentation->laidOutIn = viewport;
-    RawArray<PrLayoutRoot> roots;
-    layoutRootsOf(presentation, viewport, &roots);
-    prLayoutWorkerPost(domAgentLayoutWorker(presentation->agent), presentation->tree, roots.data, roots.count);
-    roots.reset();
-    // The next job's styles are computed while this one lays out, and wait for it to take their boxes.
-    restyleAhead(presentation, extent);
+PrCssPresentationStats cssPresentationTakeFrameStats(PrCssPresentation* presentation) {
+    PrCssPresentationStats taken = presentation->sinceTaken;
+    presentation->sinceTaken = PrCssPresentationStats{};
+    return taken;
 }
 
 bool cssPresentationUsesDarkScheme(const PrCssPresentation* presentation, const PrDomElement* element) {
@@ -8603,7 +10583,13 @@ PrCssPresentation* prCssPresentationCreate(const PrCssPresentationDesc* desc) {
     r->document = desc->document;
     domDocumentRetain(r->document);
     r->fonts = prFontSetCreate(prTextFontSet(desc->font));
-    PrLayoutTreeDesc treeDesc{.font = desc->font, .shaper = desc->shaper, .targetPixelRatio = 1};
+    PrLayoutTreeDesc treeDesc{
+        .font = desc->font,
+        .shaper = desc->shaper,
+        .targetPixelRatio = 1,
+        .styler = PrLayoutStyler{.context = r, .styleContents = styleContents},
+    };
+    r->containers = CssContainerSource{nextAncestor, r};
     r->tree = prLayoutTreeCreate(&treeDesc);
     PrLayoutScrollerHost host{.context = r, .describe = describeLink, .move = moveLink};
     r->scroller = prLayoutScrollerCreate(&host);
@@ -8625,9 +10611,9 @@ PrCssPresentation* prCssPresentationCreate(const PrCssPresentationDesc* desc) {
     prMutexInit(&r->measuring);
     cssStyleTableInit(&r->styles);
     r->agent = desc->agent;
-    r->newLeft = UINT32_MAX;
     r->changed = true;
     r->restyleAll = true;
+    r->compositing = true;
     cssPresentationAttach(r, r->document);
     return r;
 }
@@ -8636,14 +10622,10 @@ void prCssPresentationDestroy(PrCssPresentation* PR_NULLABLE presentation) {
     PrCssPresentation* r = presentation;
     if (r == nullptr)
         return;
-    own(r);
     releaseDroppedQueue(r);
     r->boxQueueDropped.reset();
     cssPageMarginsReset(r->pageMargins);
-    if (r->agent->worker != nullptr)
-        prLayoutWorkerForget(r->agent->worker, r->tree);
     r->erasing.reset();
-    r->unmapping.reset();
     r->invalidations.reset();
     r->invalidationIndex.reset();
     r->features.reset();
@@ -8651,13 +10633,24 @@ void prCssPresentationDestroy(PrCssPresentation* PR_NULLABLE presentation) {
     for (uint32_t i = 0; i < r->scrolled.count; ++i)
         domNodeUnhold(r->scrolled.data[i]);
     r->scrolled.reset();
+    r->selected.reset();
     r->anchorMoves.reset();
-    r->pendingScrolls.reset();
-    r->documentScrolls.reset();
+    for (CssPresentationDeferredAnimation& deferred : r->deferredAnimations) {
+        domNodeRelease(const_cast<PrDomElement*>(deferred.element));
+        cssComputedStyleRelease(deferred.oldBase);
+        cssComputedStyleRelease(deferred.old);
+        cssComputedStyleRelease(deferred.base);
+        cssComputedStyleRelease(deferred.parent);
+    }
+    r->deferredAnimations.reset();
+    for (PrDomElement* element : r->deferredContents)
+        domNodeRelease(element);
+    r->deferredContents.reset();
     for (uint32_t i = 0; i < r->entries.count; ++i) {
         cssComputedStyleRelease(r->entries.data[i].style);
         cssComputedStyleRelease(r->entries.data[i].base);
         r->entries.data[i].matched.reset();
+        r->entries.data[i].queryReads.reset();
         cssCascadeMemoReset(&r->entries.data[i].memo);
         for (CssPresentationPseudo* pseudo : r->entries.data[i].pseudos)
             freePseudo(pseudo);
@@ -8692,6 +10685,10 @@ void prCssPresentationDestroy(PrCssPresentation* PR_NULLABLE presentation) {
         freeSvg(r->retiredSvgs.data[i]);
     r->retiredSvgs.reset();
     r->referencing.reset();
+    r->remembering.reset();
+    for (PrDomElement* element : r->dropRemembered)
+        domNodeRelease(element);
+    r->dropRemembered.reset();
     while (r->firsts.count != 0)
         dropFirsts(r, r->firsts.count - 1, false);
     r->firsts.reset();
@@ -8710,7 +10707,7 @@ void prCssPresentationDestroy(PrCssPresentation* PR_NULLABLE presentation) {
         cssFontFaceRelease(r->fontFaces.data[i].face);
     r->fontFaces.reset();
     r->fontFaceKeys.reset();
-    r->fontFaceAddresses.reset();
+    r->fontFaceSources.reset();
     cssRuleSetReset(&r->rules);
     cssRuleSetReset(&r->userAgentRules);
     for (uint32_t i = 0; i < r->threads.count; ++i) {
@@ -8747,6 +10744,8 @@ void prCssPresentationDestroy(PrCssPresentation* PR_NULLABLE presentation) {
     r->backgroundStops.reset();
     r->backgroundSpans.reset();
     r->imageFilters.reset();
+    r->crossFadeItems.reset();
+    r->crossFadeSpans.reset();
     r->imageSources.reset();
     domDocumentRelease(r->document);
     prMemoryFree(r);
@@ -8757,59 +10756,28 @@ bool prCssPresentationUpdate(PrCssPresentation* presentation, PrLayoutVec extent
     return cssPresentationUpdateLayout(presentation, extent);
 }
 
-void prCssPresentationStart(PrCssPresentation* presentation, PrLayoutVec extent) {
-    cssPresentationPrepareJob(presentation, extent);
-    cssPresentationPostJob(presentation, extent, extent);
-}
-
-void prCssPresentationSetJobBudget(PrCssPresentation* presentation, double milliseconds) {
-    presentation->jobBudget = prF64IsFinite(milliseconds) && milliseconds > 0 ? milliseconds : 0;
-    presentation->newLeft = jobShare(presentation);
-}
-
-bool prCssPresentationIsCurrent(const PrCssPresentation* presentation) {
-    // The listeners that make the wheel wait over the whole viewport are found as each job starts, since the window's
-    // are not the document's to report. A texture that arrived for a paint that waits, or the next picture of an image
-    // that plays, makes the paint stale.
-    return !presentation->changed && !presentation->layoutStale && !presentation->sceneStale &&
-        !prLayoutTreeTexturesStale(presentation->tree) && !presentation->paintersStale &&
-        viewportWheelEvents(presentation) == prLayoutTreeViewportWheelEvents(presentation->tree);
-}
-
-void prCssPresentationWait(PrCssPresentation* presentation) {
-    own(presentation);
-}
-
-bool prCssPresentationIsBusy(const PrCssPresentation* presentation) {
-    return workerHolds(presentation);
-}
-
-const PrLayoutScene* PR_NULLABLE prCssPresentationTakeScene(PrCssPresentation* presentation) {
-    own(presentation);
-    PrLayoutWorker* worker = presentation->agent->worker;
-    return worker != nullptr ? prLayoutWorkerTakeScene(worker, presentation->tree) : nullptr;
-}
-
 void prCssPresentationSetTime(PrCssPresentation* presentation, double milliseconds) {
-    // The animations belong to the document's side, which the presentation's thread does not read.
     cssAnimateUpdate(presentation, milliseconds);
 }
 
+void prCssPresentationSettle(PrCssPresentation* presentation) {
+    presentation->settling = true;
+    cssPresentationFlush(presentation);
+    if (cssAnimateSettle(presentation))
+        cssPresentationFlush(presentation);
+    // The compositor moves no container whose offset drives what only the document computes.
+    RawArray<PrLayoutNode> dependent;
+    cssAnimateDependentScrolls(presentation, compositedNode, &dependent);
+    prLayoutTreeSetDependentScrolls(presentation->tree, dependent.data, dependent.count);
+    dependent.reset();
+    presentation->settling = false;
+}
+
 uint32_t prCssPresentationTracks(PrCssPresentation* presentation, PrLayoutTrack* PR_NULLABLE out, uint32_t capacity) {
-    own(presentation);
-    auto layoutNode = [](const PrCssPresentation* d, const PrDomNode* target) {
-        uint32_t at = cssPresentationNodeEntry(d, target);
-        if (at != kHashMissing && d->entries.data[at].sideEffects.layer)
-            return d->entries.data[at].layoutNode;
-        return PrLayoutNode(kPrLayoutNodeNone);
-    };
     auto baseOf = [](const PrCssPresentation* d, const PrDomNode* target) -> const CssComputedStyle* {
-        uint32_t at = cssPresentationNodeEntry(d, target);
-        if (at == kHashMissing)
-            return nullptr;
-        return d->entries.data[at].base != nullptr ? d->entries.data[at].base : d->entries.data[at].style;
+        return cssPresentationBaseStyle(d, target);
     };
-    const RawArray<PrLayoutTrack>& tracks = cssAnimateTracks(presentation, layoutNode, baseOf);
+    const RawArray<PrLayoutTrack>& tracks = cssAnimateTracks(presentation, compositedNode, baseOf);
     for (uint32_t i = 0; i < tracks.count && i < capacity; ++i)
         out[i] = tracks.data[i];
     return tracks.count;
@@ -8825,19 +10793,24 @@ PrCssPresentationStats prCssPresentationStats(const PrCssPresentation* presentat
 
 bool prCssPresentationVerify(PrCssPresentation* presentation, PrRawString* PR_NULLABLE report) {
     PrCssPresentation* r = presentation;
-    own(r);
     Difference found{nullptr, {}};
     PrDomElement* root = domDocumentElement(r->document);
     PrLayoutNode cursor = kPrLayoutNodeNone;
+    // The fresh cascades read container sizes as the incremental ones did, which records nothing of their own.
+    uint32_t reads = r->threads.count != 0 ? readsMark(r) : 0;
     bool same =
         root == nullptr || verifyElement(r, root, nullptr, true, cssStyleFontBases(rootStyleOf(r, root)), &found, cursor);
     if (same)
         same = verifyCounters(r, &found);
     if (same)
+        same = verifyFirsts(r, &found);
+    if (same)
         same = verifySvgs(r, &found);
     // What the matchers learned applies to the tree as it is now, not as the next update will find it.
-    if (r->threads.count != 0)
+    if (r->threads.count != 0) {
         cssCascadeScratchForget(&r->threads.data[0].scratch);
+        discardReads(r, reads);
+    }
     if (same) {
         PrLayoutTreeDifference difference{};
         same = prLayoutTreeVerify(r->tree, &difference);
@@ -8862,25 +10835,18 @@ bool prCssPresentationVerify(PrCssPresentation* presentation, PrRawString* PR_NU
 }
 
 PrLayoutTree* prCssPresentationTree(PrCssPresentation* presentation) {
-    own(presentation);
     return presentation->tree;
 }
 
 PrDomNode* PR_NULLABLE prCssPresentationNode(const PrCssPresentation* presentation, PrLayoutNode node) {
-    // Waiting for the worker changes nothing that a caller observes.
-    PrCssPresentation* r = const_cast<PrCssPresentation*>(presentation);
-    own(r);
-    return seen(presented(r, node));
+    return seen(presented(presentation, node));
 }
 
 PrLayoutNode prCssPresentationLayoutNode(const PrCssPresentation* presentation, const PrDomNode* node) {
-    own(const_cast<PrCssPresentation*>(presentation));
     return layoutNodeOf(presentation, node);
 }
 
 PrLayoutNode prCssPresentationFieldText(const PrCssPresentation* presentation, const PrDomElement* element) {
-    // The tree is read once the layout worker is done with it.
-    own(const_cast<PrCssPresentation*>(presentation));
     uint32_t at = cssPresentationNodeEntry(presentation, element);
     if (at == kHashMissing)
         return kPrLayoutNodeNone;
@@ -8900,19 +10866,29 @@ void prCssPresentationSelectionColors(PrCssPresentation* presentation, const PrD
     *color = PrColor16{};
     *background = PrColor16{};
     uint32_t at = cssPresentationNodeEntry(presentation, element);
-    const CssComputedStyle* parent = at != kHashMissing ? presentation->entries.data[at].style : nullptr;
-    if (parent == nullptr)
-        return;
-    const CssComputedStyle* style = cascadeFirst(presentation, element, CssPseudo_Selection, parent);
-    if (style == nullptr)
+    const CssComputedStyle* own = at != kHashMissing ? presentation->entries.data[at].style : nullptr;
+    if (own == nullptr)
         return;
     CssColorEnvironment environment = colorEnvironmentOf(presentation, 0, nullptr);
-    *color = prColor16FromColor(cssStyleColor(style, environment));
+    // The highlight's currentcolor, which its color inherits from the root's highlight, is the element's color.
+    CssColorContext colors = cssStyleColorContext(own, environment);
+    const CssComputedStyle* style = highlightStyle(presentation, element, CssPseudo_Selection);
     PrColor fill{};
-    CssColorContext colors = cssStyleColorContext(style, environment);
-    if (cssResolveColor(cssComputedValue(style, PrCssProperty_BackgroundColor), 0, colors, &fill))
-        *background = prColor16FromColor(fill);
-    cssComputedStyleRelease(style);
+    if (style == nullptr || !style->highlightColors) {
+        // The paired default highlight colors (css-pseudo-4/#highlight-ua-styles), in the element's color scheme.
+        CssValueNode text = cssKeywordValue(PrCssKeyword_Highlighttext);
+        CssValueNode highlight = cssKeywordValue(PrCssKeyword_Highlight);
+        cssResolveColor(CssValueRun{&text, 1, nullptr}, 0, colors, &colors.current);
+        cssResolveColor(CssValueRun{&highlight, 1, nullptr}, 0, colors, &fill);
+    } else {
+        cssResolveColor(cssComputedValue(style, PrCssProperty_Color), 0, colors, &colors.current);
+        colors.style = style;
+        cssResolveColor(cssComputedValue(style, PrCssProperty_BackgroundColor), 0, colors, &fill);
+    }
+    *color = prColor16FromColor(colors.current);
+    *background = prColor16FromColor(fill);
+    if (style != nullptr)
+        cssComputedStyleRelease(style);
 }
 
 PrColor16 prCssPresentationCaretColor(PrCssPresentation* presentation, const PrDomElement* element) {
@@ -8927,40 +10903,24 @@ PrColor16 prCssPresentationCaretColor(PrCssPresentation* presentation, const PrD
     return prColor16FromColor(color);
 }
 
-void prCssPresentationSetScroll(PrCssPresentation* presentation, PrLayoutNode node, PrLayoutVec offset) {
-    if (prCssPresentationIsBusy(presentation)) {
-        presentation->pendingScrolls.push(PrLayoutSceneScroll{node, offset});
-        return;
-    }
-    own(presentation);
+void prCssPresentationSetScroll(PrCssPresentation* presentation, PrLayoutNode node, PrLayoutScrollVec offset) {
     prLayoutScrollerCancel(presentation->scroller, PrLayoutScrollLink{.node = node});
-    scrollTree(presentation, node, offset, CssPresentationScrollBy_Host);
+    scrollTree(presentation, node, offset);
 }
 
-void prCssPresentationScrollTarget(PrCssPresentation* presentation, PrLayoutNode node, PrLayoutVec* out) {
-    own(presentation);
+void prCssPresentationScrollTarget(PrCssPresentation* presentation, PrLayoutNode node, PrLayoutScrollVec* out) {
     if (prLayoutScrollerScrolls(presentation->scroller, PrLayoutScrollLink{.node = node})) {
         prLayoutScrollerTarget(presentation->scroller, PrLayoutScrollLink{.node = node}, out);
         return;
     }
     PrLayoutScrollInfo info{};
-    *out = prLayoutNodeScrollInfo(presentation->tree, node, &info) ? info.offset : PrLayoutVec{};
+    *out = prLayoutNodeScrollInfo(presentation->tree, node, &info) ? info.offset : PrLayoutScrollVec{};
 }
 
 void prCssPresentationReveal(PrCssPresentation* presentation, PrLayoutNode node, PrLayoutRect rect) {
-    own(presentation);
-    PrLayoutVec offset{};
+    PrLayoutScrollVec offset{};
     while ((node = prLayoutNodeRevealStep(presentation->tree, node, &rect, &offset)) != kPrLayoutNodeNone)
-        scrollTree(presentation, node, offset, CssPresentationScrollBy_Document);
-}
-
-uint32_t prCssPresentationTakeScrolls(PrCssPresentation* presentation, PrLayoutSceneScroll* PR_NULLABLE out,
-        uint32_t capacity) {
-    uint32_t count = presentation->documentScrolls.count < capacity ? presentation->documentScrolls.count : capacity;
-    for (uint32_t i = 0; i < count; ++i)
-        out[i] = presentation->documentScrolls.data[i];
-    presentation->documentScrolls.erase(0, count);
-    return count;
+        scrollTree(presentation, node, offset);
 }
 
 PrDomNode* PR_NULLABLE prCssPresentationHitTest(PrCssPresentation* presentation, PrLayoutVec point) {

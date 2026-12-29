@@ -7,6 +7,8 @@
 
 #include "examples/agent_harness/conversation.h"
 #include "examples/agent_harness/transcript.h"
+#include "tools/harness/harness_clock.h"
+#include "tools/harness/harness_files.h"
 #include "tools/harness/kit_fixture.h"
 
 #include "tools/harness/test.h"
@@ -38,14 +40,15 @@ TEST_CASE("a conversation that a window shows draws its page in the slot that it
     KitFixture fixture;
     fixture.background = PrKitBackground_None;
     String path = format("{}/conversation_session.jsonl", testFolder());
-    REQUIRE(prFileWrite(path, prStringBytes(kSession)));
+    REQUIRE(prFileWrite(systemFiles(), path, prStringBytes(kSession)));
     Transcript transcript;
-    REQUIRE(transcript.load(path));
+    REQUIRE(transcript.load(systemFiles(), path));
     REQUIRE(transcript.conversation.count() == 2);
 
     PrTextFontDesc fontDesc{.set = fixture.fonts, .style = prFontStyleDefault()};
     PrTextFont* font = prTextFontCreate(&fontDesc);
     Conversation conversation;
+    conversation.start(systemClock());
     conversation.openPage(font, fixture.shaper, nullptr, fixture.compositor);
     PrKitTheme theme = prKitThemeStudio(PrKitThemeVariant_Dark, fixture.fonts);
     conversation.setTheme(theme);

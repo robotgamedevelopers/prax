@@ -92,6 +92,12 @@ bool prLayoutNodeMapFromBox(PrLayoutTree* tree, PrLayoutNode node, PrDVec2* PR_N
 // that generates no box, or an erased node, because no single box holds their content.
 PrLayoutVec prLayoutNodeContentExtent(const PrLayoutTree* tree, PrLayoutNode node);
 
+// Returns the block size of the content box of an element's box from the last layout, in the box's writing mode, summed
+// across its fragments (css-break-4/#fragmentation-model): each fragment's border box less the borders and the padding
+// that it keeps, which a break slices away at its sides unless the box clones them (box-decoration-break). Returns a
+// negative size for an inline box, text, an element that generates no box, or an erased node.
+PrLayoutUnit prLayoutNodeContentBlockSize(PrLayoutTree* tree, PrLayoutNode node);
+
 // Returns the inline size of the containing block of an element's box from the last layout, which the percentages of
 // its margins and padding resolved against (css-box-4/#margin-physical, css-box-4/#padding-physical). Returns a
 // negative size for an inline box, text, an element that generates no box, or an erased node.
@@ -121,6 +127,10 @@ bool prLayoutNodeGridIsSubgridded(const PrLayoutTree* tree, PrLayoutNode node, P
 // Returns the text that the tree interned for `name` (prLayoutNameIntern), valid for the tree's life.
 PrStringView prLayoutNameText(const PrLayoutTree* tree, PrLayoutName name);
 
+// Returns the text that the tree interned for `string` (prLayoutStringIntern), valid for the tree's life, or the null
+// view for kPrLayoutStringNone. The empty string is a view of no bytes that is not null.
+PrStringView prLayoutStringText(const PrLayoutTree* tree, PrLayoutString string);
+
 // Returns the used width of the border at `side` of a box styled as `node` is: its style's width snapped as a line
 // width at the tree's target pixel ratio (css-values-4/#snap-as-a-line-width). Returns zero for text or an erased node.
 PrLayoutUnit prLayoutNodeBorderWidth(const PrLayoutTree* tree, PrLayoutNode node, PrRectSide side);
@@ -139,7 +149,7 @@ PrLayoutUnit prLayoutNodeBorderWidth(const PrLayoutTree* tree, PrLayoutNode node
 // Writes the caret before byte `offset` of the text node `text`, clamped to the text's size, from the last layout, in
 // `coordinates`, to `out`. The caret has no extent along its line and spans the content area of the text across it, so
 // it is a vertical segment on a horizontal line. Returns false if the last layout drew none of the node's text.
-bool prLayoutNodeTextCaret(PrLayoutTree* tree, PrLayoutNode text, uint32_t offset, PrLayoutTextAffinity affinity,
+bool prLayoutNodeTextCaret(PrLayoutTree* tree, PrLayoutNode text, uint32_t offset, PrTextAffinity affinity,
     PrLayoutCoordinates coordinates, PrLayoutRect* out);
 
 // Returns the rectangles that the bytes from `start` to `end` of the text node `text` cover in the last layout, in
@@ -149,32 +159,54 @@ bool prLayoutNodeTextCaret(PrLayoutTree* tree, PrLayoutNode text, uint32_t offse
 uint32_t prLayoutNodeTextRangeBoxes(PrLayoutTree* tree, PrLayoutNode text, uint32_t start, uint32_t end,
     PrLayoutCoordinates coordinates, PrLayoutRect* PR_NULLABLE out, uint32_t capacity);
 
-// What prLayoutNodeRenderedText asks of the document, for what depends on the node whose text is read.
-typedef struct PrLayoutRenderedTextDesc {
+// Returns true if, as of the last layout, a line of the block container `element` ends in a visible ellipsis because
+// text-overflow cut off its content (css-overflow-4/#text-overflow). The layout records this as it places the line, so
+// the query does not need to read any text.
+bool prLayoutNodeEndsInEllipsis(PrLayoutTree* tree, PrLayoutNode element);
+
+// What a query of text asks of the document, for what depends on the content that a node presents, which the tree does
+// not know.
+typedef struct PrLayoutNodeFilter {
     void* PR_NULLABLE context;
 
-    // Returns true if `node` is no part of the text. Null keeps every node.
+    // Returns true if `node` is no part of what the query reads. The rendered text steps ask it of every node, and an
+    // element that it skips takes its content with it. The queries of positions and lines ask it of text nodes alone.
+    // Null keeps every node.
     bool (*PR_NULLABLE skips)(void* PR_NULLABLE context, PrLayoutNode node);
-} PrLayoutRenderedTextDesc;
+} PrLayoutNodeFilter;
 
 // Returns the text of the children of `root` as the last layout holds it, with white space processed and text
 // transformed, and with line breaks and tabs between its boxes (html/#rendered-text-collection-steps). A collapsible
 // space is removed at the start and the end of a segment and next to a forced line break, and is kept where a line
 // wraps. The caller releases the string. The first query after a layout indexes every text node, and later queries are
 // linear in the nodes of `root`.
-PrRawString prLayoutNodeRenderedText(PrLayoutTree* tree, PrLayoutNode root, const PrLayoutRenderedTextDesc* PR_NULLABLE desc);
+PrRawString prLayoutNodeRenderedText(PrLayoutTree* tree, PrLayoutNode root, const PrLayoutNodeFilter* PR_NULLABLE filter);
 
-// Writes the position in the text of `root` or its descendants, in the last layout, nearest `point` in viewport
-// coordinates as painted, to `out` (cssom-view-1/#dom-document-caretpositionfrompoint). The nearest line is the one
-// nearest the point across lines, and the nearest position on it the nearest along it. Returns false if the last layout
-// drew none of their text, or if the point does not reach the plane of any line that holds it.
-bool prLayoutTextPositionFromPoint(PrLayoutTree* tree, PrLayoutNode root, PrLayoutVec point, PrLayoutTextPosition* out);
+// Returns the part of the rendered text of the children of `root` (prLayoutNodeRenderedText) from `start` to `end`,
+// positions in text nodes of `root`, with `start` first in content order: the characters of the text nodes between
+// them, those of `start`'s node from its offset and those of `end`'s node before its offset, and what separates the
+// boxes between them. Returns the empty string if either position is not in a text node of `root`.
+PrRawString prLayoutRangeRenderedText(PrLayoutTree* tree, PrLayoutNode root, PrLayoutTextPosition start,
+    PrLayoutTextPosition end, const PrLayoutNodeFilter* PR_NULLABLE filter);
+
+// Writes the position in the text of `root` or its descendants, in the last layout, nearest `point` in `coordinates`,
+// viewport or layout, to `out` (cssom-view-1/#dom-document-caretpositionfrompoint). The position is in the text of the
+// box under the point: the topmost box of `root` that a hit test finds there, or if that holds no text, the nearest box
+// around it that does, up to `root`. A point beside a line, between paragraphs or past the end of a column so finds the
+// text of that column, not that of a box beside it level with the point. In layout coordinates, the box is the one laid
+// out under the point, wherever a transform moves it, and a scroll container is under all of its scrollable overflow,
+// where its content lies at no scroll offset. In that text, the nearest line is the one nearest the point across lines,
+// and the nearest position on it the nearest along it. The text nodes that `filter` skips are left out. Returns false
+// if the last layout drew none of their text, or if the point does not reach the plane of any line that holds it. The
+// search visits the boxes whose text could be nearer the point than the nearest it has found, so its cost follows the
+// text around the point and the depth of the tree there, not the size of `root`.
+bool prLayoutTextPositionFromPoint(PrLayoutTree* tree, PrLayoutNode root, PrLayoutVec point,
+    PrLayoutCoordinates coordinates, const PrLayoutNodeFilter* PR_NULLABLE filter, PrLayoutTextPosition* out);
 
 // Writes the offset nearest `point` in the text node `text`, in viewport coordinates as painted, and the affinity that
 // puts a caret there on the line nearer the point: a position at a soft wrap stands on either line. Returns false as
 // prLayoutTextPositionFromPoint does.
-bool prLayoutTextOffsetNear(PrLayoutTree* tree, PrLayoutNode text, PrLayoutVec point, uint32_t* offset,
-    PrLayoutTextAffinity* affinity);
+bool prLayoutTextOffsetNear(PrLayoutTree* tree, PrLayoutNode text, PrLayoutVec point, uint32_t* offset, PrTextAffinity* affinity);
 
 // Which line a query of lines answers for, relative to the line that holds a position.
 enum {
@@ -188,10 +220,11 @@ typedef uint8_t PrLayoutLineStep;
 // space that collapsed to one space has a place at each end only.
 typedef struct PrLayoutLineStop {
     PrLayoutTextPosition position;
-    PrLayoutTextAffinity affinity;
+    PrTextAffinity affinity;
 
-    // The distance along the line in the line-right direction, in px of layout coordinates, from an origin that all the
-    // lines of a block share. A goal in these units survives transforms and scrolling.
+    // The layout coordinate in px along the line's axis, which grows in the line-right direction: x on a horizontal
+    // line, y on a vertical line, and -y on a line that runs upward. A goal in these units survives transforms and
+    // scrolling.
     float along;
 } PrLayoutLineStop;
 
@@ -204,6 +237,9 @@ typedef struct PrLayoutLineInfo {
     // The stops of a query of lines that come first and last in the order of the text.
     uint32_t startStop;
     uint32_t endStop;
+
+    // The line box of a query of lines, in layout coordinates.
+    PrLayoutRect bounds;
 } PrLayoutLineInfo;
 
 // Writes the direction and the writing mode of the line that would hold `offset` of the text node `text` to `info`,
@@ -214,24 +250,34 @@ void prLayoutNodeLineInfo(const PrLayoutTree* tree, PrLayoutNode text, uint32_t 
 // Writes the stops of a line of the text of `root` or its descendants to `out`, up to `capacity`, in order of `along`,
 // and returns the total count. The line is the one that holds `position` at `affinity`, or a line next to it, by
 // `step`. Where two parts of the text meet, the line has a stop at the same `along` for each part. Lines are in content
-// order, and a line holding nothing but a br has no stops, so it is not among them. Returns zero if there is no such
-// line, or if the text of `position`'s node changed since the last layout. The cost is proportional to the number of
-// text fragments of `root`.
+// order. The text nodes that `filter` skips are left out, and a line that holds none of the rest, as one holding
+// nothing but a br, has no stops, so it is not among them. Returns zero if there is no such line, or if the text of
+// `position`'s node changed since the last layout. The cost is proportional to the text fragments of the lines it
+// reads: the line, and for a line next to it, those that a walk in content order passes between the two.
 uint32_t prLayoutLineStops(PrLayoutTree* tree, PrLayoutNode root, PrLayoutTextPosition position,
-    PrLayoutTextAffinity affinity, PrLayoutLineStep step, PrLayoutLineInfo* PR_NULLABLE info,
-    PrLayoutLineStop* PR_NULLABLE out, uint32_t capacity);
+    PrTextAffinity affinity, PrLayoutLineStep step, const PrLayoutNodeFilter* PR_NULLABLE filter,
+    PrLayoutLineInfo* PR_NULLABLE info, PrLayoutLineStop* PR_NULLABLE out, uint32_t capacity);
 
-// Returns the text node after or before `text` in the content of `root` that the last layout placed, or
-// kPrLayoutNodeNone if there is none. Writes whether no block boundary, br or replaced element separates them to
-// `contiguous`, so that a word or a cluster can span the two.
-PrLayoutNode prLayoutNodeTextNext(const PrLayoutTree* tree, PrLayoutNode root, PrLayoutNode text, bool* contiguous);
-PrLayoutNode prLayoutNodeTextPrevious(const PrLayoutTree* tree, PrLayoutNode root, PrLayoutNode text, bool* contiguous);
+// Returns the text node after or before `text` in the content of `root` that the last layout placed and `filter` does
+// not skip, or kPrLayoutNodeNone if there is none. `text` may be any node of `root`, and the search starts past it in
+// preorder: the next node is the first of its descendants. Writes whether no block boundary, br or replaced element
+// separates them to `contiguous`, so that a word or a cluster can span the two.
+PrLayoutNode prLayoutNodeTextNext(const PrLayoutTree* tree, PrLayoutNode root, PrLayoutNode text,
+    const PrLayoutNodeFilter* PR_NULLABLE filter, bool* contiguous);
+PrLayoutNode prLayoutNodeTextPrevious(const PrLayoutTree* tree, PrLayoutNode root, PrLayoutNode text,
+    const PrLayoutNodeFilter* PR_NULLABLE filter, bool* contiguous);
+
+// Returns a negative number, zero or a positive number as `a` comes before, is, or comes after `b` in preorder, where a
+// node comes before its descendants. Nodes under different roots are in the order of their roots' indices. The cost is
+// the depth of the two, and the number of siblings between their ancestors that are children of the nearest ancestor
+// they share, not the number of nodes between them.
+int32_t prLayoutNodeOrder(const PrLayoutTree* tree, PrLayoutNode a, PrLayoutNode b);
 
 // Finds the nearest scroll container around `from` that must move to bring `rect`, in viewport coordinates as painted,
-// into view, by as little as it can. Writes the offset to scroll it to, and moves `rect` with it, and returns it, or
-// returns kPrLayoutNodeNone if no container must move. A caller scrolls the container and repeats from it. Uses the
-// geometry of the last layout.
-PrLayoutNode prLayoutNodeRevealStep(PrLayoutTree* tree, PrLayoutNode from, PrLayoutRect* rect, PrLayoutVec* offset);
+// into view, by as little as it can: into its scrollport, inset by its scroll padding (PrLayoutScrollStyle). Writes the
+// offset to scroll it to, and moves `rect` with it, and returns it, or returns kPrLayoutNodeNone if no container must
+// move. A caller scrolls the container and repeats from it. Uses the geometry of the last layout.
+PrLayoutNode prLayoutNodeRevealStep(PrLayoutTree* tree, PrLayoutNode from, PrLayoutRect* rect, PrLayoutScrollVec* offset);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Containing blocks
@@ -264,14 +310,6 @@ uint32_t prLayoutNodeHitTest(PrLayoutTree* tree, PrLayoutNode root, PrLayoutVec 
 // ---------------------------------------------------------------------------------------------------------------------
 // Scroll state
 
-// Axes of a scroll container: those along which a user can scroll it, or along which a scroll that it cannot take
-// chains to the containers around it.
-enum {
-    PrLayoutScrollFlag_X = 1 << 0,
-    PrLayoutScrollFlag_Y = 1 << 1,
-};
-typedef uint8_t PrLayoutScrollFlags;
-
 // The scroll state of a block box or the viewport, as of the last layout (css-overflow-3/#scroll-container). An offset
 // is the scrollport's displacement from its unscrolled position, the scroll origin, which is the corner of the padding
 // box that is block-start and inline-start in the box's writing mode. The offset is negative toward an origin at the
@@ -280,8 +318,8 @@ typedef uint8_t PrLayoutScrollFlags;
 // The scrollport is the padding box, or the viewport, less the room that the scrollbars take beside it
 // (prLayoutTreeSetScrollbarKind). It lies at `portOffset` in `extent`, the border box or the viewport's extent.
 typedef struct PrLayoutScrollInfo {
-    PrLayoutVec offset;             // the scroll offset, within the range
-    PrLayoutRect range;             // smallest scroll offsets as left and top, greatest as right and bottom
+    PrLayoutScrollVec offset;       // the scroll offset, within the range
+    PrLayoutScrollRange range;
     PrLayoutVec extent;             // the border box, or the viewport's extent
     PrLayoutVec portOffset;         // the scrollport's top left, from the top left of `extent`
     PrLayoutVec portExtent;         // the scrollport

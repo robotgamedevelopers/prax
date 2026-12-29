@@ -1,7 +1,6 @@
 // The user agent's style sheets for HTML documents
 //
 // html/#rendering - https://html.spec.whatwg.org/multipage/rendering.html
-// css-lists-3 - https://drafts.csswg.org/css-lists-3/
 // css-ui-4 - https://drafts.csswg.org/css-ui-4/
 //
 // The sheets hold every rule of html/#rendering that applies at the user agent's level. The rules that apply as
@@ -54,6 +53,9 @@ constexpr char kHtmlStyle[] = "@namespace \"http://www.w3.org/1999/xhtml\";\n"
     " height: fit-content; margin: auto; border: solid; padding: 1em; background-color: Canvas; color: CanvasText; }\n"
     "dialog:modal { position: fixed; overflow: auto; inset-block: 0; max-width: calc(100% - 6px - 2em);"
     " max-height: calc(100% - 6px - 2em); }\n"
+    // css-ui-4/#inertness asks the HTML sheet to make a modal dialog interactive, as what blocks the rest of its
+    // document, whatever it inherits.
+    "dialog:modal { interactivity: auto; }\n"
     "dialog::backdrop { background: rgba(0, 0, 0, 0.1); }\n"
     "[popover]:not(:popover-open):not(dialog[open]) { display: none; }\n"
     "dialog:popover-open { display: block; }\n"
@@ -176,7 +178,6 @@ constexpr char kHtmlStyle[] = "@namespace \"http://www.w3.org/1999/xhtml\";\n"
     // A placeholder sits in its control's line and flow, whatever a page asks.
     "::placeholder { color: GrayText; line-height: initial !important; writing-mode: inherit !important;"
     " direction: inherit !important; text-orientation: inherit !important; }\n"
-    "::selection { color: HighlightText; background-color: Highlight; }\n"
     "input:disabled, textarea:disabled { color: GrayText; }\n"
     // html/#the-hr-element-2
     "hr { color: gray; border-style: inset; border-width: 1px; margin-block: 0.5em; margin-inline: auto; overflow: hidden; }\n"
@@ -220,11 +221,6 @@ constexpr char kHtmlStyleBase[] = "@namespace \"http://www.w3.org/1999/xhtml\";\
     "input:not([type=file i], [type=range i], [type=checkbox i][switch]), textarea, button {"
     " border: 1px solid currentColor; background-color: light-dark(transparent, rgb(255 255 255 / 4%)); }\n"
     "input { align-content: unsafe center; align-items: unsafe center; }\n";
-
-// The rules for the markers of every element (css-lists-3/#marker-properties).
-constexpr char kHtmlStyleMarkers[] =
-    "::marker, ::before::marker, ::after::marker { unicode-bidi: isolate; font-variant-numeric: tabular-nums;"
-    " white-space: pre; text-transform: none; }\n";
 
 // The rules that apply while the document is in quirks mode (html/#quirks-mode).
 constexpr char kHtmlStyleQuirks[] = "@namespace \"http://www.w3.org/1999/xhtml\";\n"

@@ -24,6 +24,7 @@ struct ProviderArea {
 
 // A provider. `mutex` guards `areas`.
 struct HtmlStorageProvider {
+    PrFileSystem* PR_NULLABLE fs;
     PrRawString directory;     // the null string for areas in memory
     uint64_t quota;
     PrTaskPool* PR_NULLABLE pool;
@@ -61,6 +62,7 @@ PrStorage* PR_NULLABLE openDiskArea(const HtmlStorageProvider* provider, PrStrin
         .limitBytes = provider->quota,
         .eviction = PrStorageEviction_None,
         .pool = provider->pool,
+        .fs = provider->fs,
     };
     PrStorage* store = nullptr;
     prStorageDiskCreate(&desc, &store);
@@ -71,7 +73,7 @@ PrStorage* PR_NULLABLE openDiskArea(const HtmlStorageProvider* provider, PrStrin
 // Returns a new area for `origin`, or null if its directory cannot be made.
 PrStorage* PR_NULLABLE createArea(const HtmlStorageProvider* provider, PrStringView origin) {
     if (prRawStringIsEmpty(&provider->directory))
-        return prStorageMemoryCreate(provider->quota, PrStorageEviction_None);
+        return prStorageMemoryCreate(provider->quota, PrStorageEviction_None, nullptr);
     PrTextBuffer name{};
     appendDirectoryName(origin, &name);
     PrStorage* store = openDiskArea(provider, prTextBufferView(&name));
@@ -111,10 +113,11 @@ struct PrHtmlStorageProvider : HtmlStorageProvider {};
 
 PrHtmlStorageProvider* prHtmlStorageProviderCreate(const PrHtmlStorageProviderDesc* desc) {
     PrHtmlStorageProvider* provider = allocZeroed<PrHtmlStorageProvider>();
+    provider->fs = desc->fs;
     provider->directory = desc->directory.isEmpty() ? prRawStringNull() : prRawStringCopy(desc->directory);
     provider->quota = desc->quotaBytes;
     provider->pool = desc->pool;
-    PR_ASSERT(desc->directory.isEmpty() || desc->pool != nullptr);
+    PR_ASSERT(desc->directory.isEmpty() || (desc->pool != nullptr && desc->fs != nullptr));
     prMutexInit(&provider->mutex);
     return provider;
 }
@@ -143,7 +146,7 @@ void prHtmlStorageProviderClear(PrHtmlStorageProvider* provider) {
         RawArray<PrRawString> closed;
     } gather{provider, {}};
     if (!prRawStringIsEmpty(&provider->directory)) {
-        prFileEachEntry(prRawStringView(&provider->directory), [](void* PR_NULLABLE context, const PrFileEntry* entry) {
+        auto gatherClosed = [](void* PR_NULLABLE context, const PrFileDirectoryEntry* entry) {
             Gather& g = *static_cast<Gather*>(context);
             if (entry->info.kind != PrFileKind_Directory)
                 return;
@@ -158,7 +161,8 @@ void prHtmlStorageProviderClear(PrHtmlStorageProvider* provider) {
             }
             prTextBufferReset(&name);
             g.closed.push(prRawStringCopy(entry->name));
-        }, &gather);
+        };
+        prFileDirectoryEachEntry(provider->fs, prRawStringView(&provider->directory), gatherClosed, &gather);
     }
     for (uint32_t i = 0; i < gather.closed.count; ++i) {
         if (PrStorage* store = openDiskArea(provider, prRawStringView(&gather.closed.data[i]))) {
@@ -169,6 +173,15 @@ void prHtmlStorageProviderClear(PrHtmlStorageProvider* provider) {
     }
     gather.closed.reset();
     prMutexUnlock(&provider->mutex);
+}
+
+PrStatus prHtmlStorageProviderStatus(PrHtmlStorageProvider* provider) {
+    prMutexLock(&provider->mutex);
+    PrStatus status = PrStatus_Ok;
+    for (uint32_t i = 0; i < provider->areas.count && status == PrStatus_Ok; ++i)
+        status = prStorageStatus(provider->areas.data[i].store);
+    prMutexUnlock(&provider->mutex);
+    return status;
 }
 
 PrHtmlStorage* PR_NULLABLE prHtmlWindowStorage(PrHtmlWindow* window, PrHtmlStorageKind kind) {
@@ -204,9 +217,9 @@ PrRawString prHtmlStorageKey(const PrHtmlStorage* storage, uint32_t index) {
 
 PrRawString prHtmlStorageGetItem(const PrHtmlStorage* storage, PrStringView key) {
     PrStorageRecord record{};
-    if (!prStorageRead(storage->area, key, &record))
+    if (prStorageRead(storage->area, key, &record) != PrStatus_Ok)
         return prRawStringNull();
-    PrStringView text =prStringFromBytes(record.bytes);
+    PrStringView text = prStringFromBytes(record.bytes);
     PrRawString value = prRawStringCopy(text);
     prStorageRecordRelease(storage->area, &record);
     return value;
@@ -214,14 +227,14 @@ PrRawString prHtmlStorageGetItem(const PrHtmlStorage* storage, PrStringView key)
 
 PrStatus prHtmlStorageSetItem(PrHtmlStorage* storage, PrStringView key, PrStringView value) {
     PrStorageRecord record{};
-    if (prStorageRead(storage->area, key, &record)) {
+    if (prStorageRead(storage->area, key, &record) == PrStatus_Ok) {
         bool same = prStringFromBytes(record.bytes) == value;
         prStorageRecordRelease(storage->area, &record);
         if (same)
             return PrStatus_Ok;
     }
     PrByteView bytes = prStringBytes(value);
-    return prStorageWrite(storage->area, key, bytes) ? PrStatus_Ok : PrStatus_Limit;
+    return prStorageWrite(storage->area, key, bytes, kPrStorageNeverExpires) ? PrStatus_Ok : PrStatus_Limit;
 }
 
 void prHtmlStorageRemoveItem(PrHtmlStorage* storage, PrStringView key) {

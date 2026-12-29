@@ -5,6 +5,7 @@
 
 #include "pr/app.h"
 #include "pr/base.h"
+#include "pr/clock_backend.h"
 
 PR_ASSUME_NONNULL_BEGIN
 
@@ -51,7 +52,6 @@ struct PrApp {
     void (*stopFn)(PrApp* app);
     void (*wakeFn)(PrApp* app);
     void (*cancelFn)(PrApp* app, void* PR_NULLABLE context);
-    double (*nowFn)(const PrApp* app);
     void (*PR_NULLABLE setPresenceFn)(PrApp* app, PrAppPresence presence);
     PrAppWindowModel (*PR_NULLABLE windowModelFn)(const PrApp* app);
     void (*PR_NULLABLE setHiddenFn)(PrApp* app, bool hidden);
@@ -60,6 +60,7 @@ struct PrApp {
     void (*PR_NULLABLE languagesFn)(const PrApp* app, PrTextBuffer* out);
     void (*PR_NULLABLE timeZoneFn)(const PrApp* app, PrTextBuffer* out);
     void (*PR_NULLABLE quitCancelFn)(PrApp* app);
+    void (*PR_NULLABLE requestQuitFn)(PrApp* app);
     void (*PR_NULLABLE timerSetFn)(PrApp* app, uint64_t tag, double delay, double interval);
     void (*PR_NULLABLE timerCancelFn)(PrApp* app, uint64_t tag);
     PrStatus (*PR_NULLABLE immersiveOpenFn)(PrApp* app);
@@ -83,6 +84,8 @@ struct PrApp {
     PrStatus (*dataWriteFn)(PrApp* app, PrAppDataSource source, const PrAppDataContent* content);
     void (*dataWriteFileFn)(PrApp* app, PrAppDataSource source, uint32_t index, uint64_t offset, PrByteView bytes,
         PrAppDataStatusFn done, void* PR_NULLABLE context);
+    PrStatus (*PR_NULLABLE dataMarkDownloadedFn)(PrApp* app, PrAppDataSource source, uint32_t index,
+        const PrAppDownload* download);
     void (*fileDialogFn)(PrApp* app, const PrAppFileDialogDesc* desc, PrAppFileDialogFn done, void* PR_NULLABLE context);
 
     // Menus
@@ -106,6 +109,9 @@ struct PrApp {
     void (*PR_NULLABLE hapticPlayFn)(PrApp* app, PrAppHaptic haptic);
 
     PrStatus (*windowCreateFn)(PrApp* app, const PrAppWindowDesc* desc, PrAppWindow* PR_NULLABLE* PR_NONNULL out);
+
+    // The application's clock (prAppClock), which the backend owns and sets as it creates the application.
+    PrClock* clock;
 
     // State of the public layer, which a backend allocates zeroed: the status that prAppRun returns, which prAppExit
     // sets, and the observer of the application's windows (prAppSetWindowObserver).

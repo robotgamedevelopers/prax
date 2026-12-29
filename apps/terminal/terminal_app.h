@@ -13,9 +13,11 @@
 #include "pr/app.h"
 #include "pr/app_keymap.h"
 #include "pr/array.h"
+#include "pr/clock.h"
 #include "pr/color.h"
 #include "pr/command.h"
 #include "pr/compress.h"
+#include "pr/file.h"
 #include "pr/font_set.h"
 #include "pr/image.h"
 #include "pr/kit.h"
@@ -60,9 +62,11 @@ struct TerminalApp {
     // The platform's application, through which the terminals post notifications and which app.quit stops. Null in
     // tests, which create windows directly.
     PrApp* PR_NULLABLE app = nullptr;
+    const PrClock* PR_NULLABLE clock = nullptr;  // times the terminals' waits for their screens
     TerminalHost host{};
     PrFontSet* PR_NULLABLE fonts = nullptr;     // provides the terminals' monospaced fonts
     PrTextShaper* PR_NULLABLE shaper = nullptr; // shapes the terminals' text
+    PrFileSystem* PR_NULLABLE fs = nullptr;     // the file system that the terminals' programs share, or null for none
 
     // The codecs of the images that programs show (kitty's graphics protocol), or null for none.
     const PrCompressCodecSet* PR_NULLABLE compress = nullptr;

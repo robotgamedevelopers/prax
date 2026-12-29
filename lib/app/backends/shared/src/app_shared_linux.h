@@ -9,11 +9,12 @@
 #include "pr/app_backend.h"
 #include "pr/assert.h"
 #include "pr/atomic.h"
+#include "pr/clock.h"
+#include "pr/clock_backend.h"
 #include "pr/mem.h"
 #include "pr/mutex.h"
 #include "pr/raw_array.h"
 #include "pr/raw_string.h"
-#include "pr/time.h"
 #include "pr/vec.h"
 
 #include "app/backends/shared/src/app_shared_data.h"
@@ -32,20 +33,20 @@ namespace pr_impl {
 
 struct AppLinuxWindow;
 
-// A timer of the program: its tag, when it fires next, on the clock of appLinuxSecondsNow, and the interval of its
-// repeats, or zero.
+// A timer of the program: its tag, when it fires next, on the clock of appLinuxNow, and the interval of its repeats, or
+// zero.
 struct AppLinuxTimer {
     uint64_t tag;
-    double due;
+    PrClockTime due;
     double interval;
 };
 
 // The pointer buttons that a window reports down, by PrAppPointerEvent::button.
 constexpr uint8_t kLinuxPointerButtons = 5;
 
-// How close in time, in seconds, and in place, in logical pixels, a press must be to the one before to continue a
+// How close in time, in milliseconds, and in place, in logical pixels, a press must be to the one before to continue a
 // multi-click. X11 and Wayland leave both to the client, and these are the values that GTK takes by default.
-constexpr double kLinuxDoubleClickSeconds = 0.4;
+constexpr double kLinuxDoubleClickMilliseconds = 400;
 constexpr float kLinuxDoubleClickDistance = 5.0f;
 
 // The application's state that both backends share, after the function table (pr/app_backend.h). A backend's state
@@ -98,6 +99,8 @@ struct AppLinux : PrApp {
     AppDataStore clipboard;
     AppDataStore selection;
 
+    PrClock eventClock;         // the application's clock (prAppClock): the platform's clock of events
+
     // The backend's frame parameters of a window, which a window that opens on an event opens with.
     AppWindowFrameStateFn frameState;
 };
@@ -116,12 +119,12 @@ struct AppLinuxWindow : PrAppWindow {
     PrUVec2 minExtent;
     PrUVec2 maxExtent;
 
-    // Frames: a frame is requested, a frame ran and when, and the time that the latest output asked a frame for, or
-    // zero.
+    // Frames: a frame is requested, a frame ran and when, and the time that the latest output asked a frame for, or the
+    // absent time.
     bool frameRequested;
     bool framed;
-    double lastFrame;
-    double frameAt;
+    PrClockTime lastFrame;
+    PrClockTime frameAt;
 
     // The latest output: the cursor, the text being edited, the title bar's regions and the drop operation.
     PrAppCursor cursor;
@@ -137,7 +140,7 @@ struct AppLinuxWindow : PrAppWindow {
     bool leavePending;          // the pointer left with a button down, and leaves once the buttons are up
     PrVec2 pointer;
     uint8_t buttons;
-    double clickTime;
+    PrClockTime clickTime;
     PrVec2 clickPoint;
     uint8_t clickButton;
     uint32_t clicks;
@@ -154,8 +157,9 @@ struct AppLinuxWindow : PrAppWindow {
 // ---------------------------------------------------------------------------------------------------------------------
 // The application
 
-// The time on the clock of PrAppFrame::time and PrAppEvent::time, in seconds.
-double appLinuxSecondsNow();
+// Returns the time now on the clock that events and frames report, the application's clock (prAppClock):
+// CLOCK_MONOTONIC, as X11, Wayland and the kernel time input and presentation.
+PrClockTime appLinuxNow();
 
 // Fills the shared part of the function table and of the state, for an application of `options`. The backend sets its
 // own functions after.
@@ -171,13 +175,13 @@ bool appLinuxRunStart(AppLinux* app, PrAppHandler handler);
 void appLinuxRunFinish(AppLinux* app);
 
 // Waits until a descriptor of `fds` is ready, or the wake descriptor is signalled, or `deadline` on the clock of
-// appLinuxSecondsNow passes, or the next timer is due, and then delivers the wakes, the answers and the timers that are
-// due. A negative deadline waits for the descriptors and timers alone. `fds` may be empty.
-void appLinuxPoll(AppLinux* app, struct pollfd* PR_NULLABLE fds, uint32_t count, double deadline);
+// appLinuxNow passes, or the next timer is due, and then delivers the wakes, the answers and the timers that are due.
+// An absent deadline waits for the descriptors and timers alone. `fds` may be empty.
+void appLinuxPoll(AppLinux* app, struct pollfd* PR_NULLABLE fds, uint32_t count, PrClockTime deadline);
 
 // The two halves of appLinuxPoll, for a loop that must read its descriptors before any callback runs: the wait, which
 // returns true if the wake descriptor was signalled, and the delivery of the wakes, the answers and the timers.
-bool appLinuxWait(AppLinux* app, struct pollfd* PR_NULLABLE fds, uint32_t count, double deadline);
+bool appLinuxWait(AppLinux* app, struct pollfd* PR_NULLABLE fds, uint32_t count, PrClockTime deadline);
 void appLinuxService(AppLinux* app, bool woken);
 
 // Signals the wake descriptor, so that the loop's wait returns. Any thread may call it.
@@ -188,6 +192,7 @@ void appLinuxStop(PrApp* base);
 void appLinuxWake(PrApp* base);
 void appLinuxCancel(PrApp* base, void* PR_NULLABLE context);
 void appLinuxQuitCancel(PrApp* base);
+void appLinuxRequestQuit(PrApp* base);
 void appLinuxSetPresence(PrApp* base, PrAppPresence presence);
 PrAppWindowModel appLinuxWindowModel(const PrApp* base);
 PrAppLifecycle appLinuxLifecycle(const PrApp* base);
@@ -272,7 +277,7 @@ void appLinuxWindowStoreTitle(AppLinuxWindow* window, PrStringView title);
 bool appLinuxWindowRunFrame(AppLinuxWindow* window, const PrAppFrame& frame);
 
 // Returns true if the window's latest output asked for a frame at a time that has come.
-bool appLinuxWindowFrameAtDue(const AppLinuxWindow* window, double now);
+bool appLinuxWindowFrameAtDue(const AppLinuxWindow* window, PrClockTime now);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Input
@@ -280,24 +285,24 @@ bool appLinuxWindowFrameAtDue(const AppLinuxWindow* window, double now);
 // Delivers a pointer event of `kind` at `position`, in logical px, with `button` for a press or a release. A press
 // counts its clicks, and a press or a release updates the buttons that are down. The pointer enters first if it was not
 // over the window, and leaves after a release that ends the last press if it left meanwhile.
-void appLinuxPointer(AppLinuxWindow* window, PrAppEventKind kind, PrVec2 position, uint8_t button, double time,
+void appLinuxPointer(AppLinuxWindow* window, PrAppEventKind kind, PrVec2 position, uint8_t button, PrClockTime time,
     PrVec2 movement = PrVec2{0, 0});
 
 // Delivers PointerEnter or PointerLeave. A leave while a button is down waits for the release.
-void appLinuxPointerEnter(AppLinuxWindow* window, PrVec2 position, double time);
-void appLinuxPointerLeave(AppLinuxWindow* window, double time);
+void appLinuxPointerEnter(AppLinuxWindow* window, PrVec2 position, PrClockTime time);
+void appLinuxPointerLeave(AppLinuxWindow* window, PrClockTime time);
 
 // Delivers a Scroll event of `delta` in `unit`, positive to the right and down, at the pointer.
-void appLinuxScroll(AppLinuxWindow* window, PrVec2 delta, PrAppScrollUnit unit, double time);
+void appLinuxScroll(AppLinuxWindow* window, PrVec2 delta, PrAppScrollUnit unit, PrClockTime time);
 
 // Delivers the press or release of the key with evdev code `code`: KeyDown or KeyUp, and the Text that a press types. A
 // lock key reports its state, KeyDown when it turns on and KeyUp when it turns off. The keyboard's state is updated by
 // the caller before.
-void appLinuxKey(AppLinuxWindow* window, uint32_t code, bool pressed, bool repeat, double time);
+void appLinuxKey(AppLinuxWindow* window, uint32_t code, bool pressed, bool repeat, PrClockTime time);
 
 // Releases the keys and the buttons that are down, as the window loses the keyboard or the pointer.
-void appLinuxReleaseKeys(AppLinuxWindow* window, double time);
-void appLinuxReleaseButtons(AppLinuxWindow* window, double time);
+void appLinuxReleaseKeys(AppLinuxWindow* window, PrClockTime time);
+void appLinuxReleaseButtons(AppLinuxWindow* window, PrClockTime time);
 
 // The name of a cursor in a freedesktop.org cursor theme, which is its CSS name, and the name of the X11 core cursor
 // that older themes have in its place, or null.

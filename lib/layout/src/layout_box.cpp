@@ -8,13 +8,14 @@ namespace pr_impl {
 namespace {
 
 // Adds to `bounds` the border boxes of the in-flow content of `fragment`, placed at `at`. Descends through anonymous
-// boxes, rows and lines to the boxes they hold. Boxes out of flow and placeholders are not in flow
-// (css-overflow-3/#scrollable).
+// boxes, rows and lines to the boxes they hold. Floats, boxes out of flow and placeholders are not in flow
+// (CSS2/#positioning-scheme, css-overflow-3/#scrollable).
 void addInFlowBounds(const LayoutFragment* fragment, PrLayoutVec at, PrLayoutRect& bounds, bool& any) {
     for (uint32_t i = 0; i < fragment->childCount; ++i) {
         const LayoutChild& child = fragment->children[i];
         const LayoutFragment* f = child.fragment;
-        if ((f->flags & LayoutFragmentFlag_OutOfFlow) != 0 || !layoutFragmentReachesOverflow(f))
+        if ((f->flags & (LayoutFragmentFlag_OutOfFlow | LayoutFragmentFlag_Float)) != 0 ||
+                !layoutFragmentReachesOverflow(f))
             continue;
         PrLayoutVec offset = at + child.offset;
         bool through = f->kind == LayoutFragmentKind_Line || f->kind == LayoutFragmentKind_Around ||
@@ -59,9 +60,147 @@ PrLayoutRect cutAtOrigin(const LayoutTree* tree, const LayoutFragment* fragment,
     return area;
 }
 
+// Returns true if the element `node` establishes a block formatting context for its content where its placement puts it
+// (layoutEstablishesContext).
+bool establishesContext(const LayoutTree* tree, LayoutNodeIndex node) {
+    LayoutNodeIndex up = layoutCachePlacement(tree->cache, node).parent;
+    LayoutOuterMode outer{layoutOwnMode(tree, node), kLayoutFontGroupNone};
+    if (up != kPrLayoutNodeNone)
+        outer = LayoutOuterMode{
+            layoutOwnMode(tree, up),
+            layoutStyle(tree->styles, layoutTreeNode(tree, up).style).groups[PrLayoutGroup_Font],
+        };
+    return layoutEstablishesContext(tree, node, layoutBoxStyle(tree->styles, layoutTreeNode(tree, node).style), outer);
+}
+
+// Returns true if the box `node`, which establishes a block formatting context, is a line-clamp container whose floats
+// it clips. A multi-column container's content is in its column boxes' contexts.
+bool clampsFloats(const LayoutTree* tree, LayoutNodeIndex node) {
+    PrLayoutStyleIndex style = layoutTreeNode(tree, node).style;
+    return layoutBoxStyle(tree->styles, style).continueMode != PrLayoutContinue_Normal &&
+        !layoutHasColumns(tree->styles, style);
+}
+
+// The block-end side of a line-clamp container's content box, in the space of one of the fragments in its block
+// formatting context: the floats of the context reach no further (css-overflow-4/#line-clamp). Each box in flow in the
+// context is in the container's mode and font, which a box that establishes a context of its own may leave.
+struct FloatsCut {
+    PrRectSide side;
+    PrLayoutUnit edge;
+    LayoutOuterMode outer;
+};
+
+// Returns the cut of the floats of `fragment` if it is a line-clamp container's that holds floats it clips, and
+// otherwise one on no side. A piece of the container that a fragmentation break ends at its block-end side cuts none:
+// its content goes on in the next piece, and only the piece where it ends has a block-end content edge
+// (layoutFloatsClip).
+FloatsCut floatsCutOf(const LayoutTree* tree, const LayoutFragment* fragment) {
+    FloatsCut none{.side = PrRectSide_Count, .edge = kLayoutUnitZero, .outer = {}};
+    if (tree->styles->clampGroups == 0 || !layoutFragmentHoldsFloats(fragment) || fragment->node == kPrLayoutNodeNone ||
+            !layoutKindIsElement(layoutTreeNode(tree, fragment->node).kind) || !clampsFloats(tree, fragment->node))
+        return none;
+    PrLayoutStyleIndex style = layoutTreeNode(tree, fragment->node).style;
+    PrLayoutRect content = layoutContentBox(tree, fragment, layoutBoxStyle(tree->styles, style));
+    LayoutOuterMode outer{
+        layoutOwnMode(tree, fragment->node), layoutStyle(tree->styles, style).groups[PrLayoutGroup_Font],
+    };
+    PrRectSide side = layoutPhysicalSide(outer.mode, LayoutSide_BlockEnd);
+    // A piece that a fragmentation break ends has no block-end edge: the content goes on in the next piece.
+    if ((fragment->broken & (1u << side)) != 0)
+        return none;
+    switch (side) {
+        case PrRectSide_Top: return FloatsCut{side, content.top, outer};
+        case PrRectSide_Right: return FloatsCut{side, content.right, outer};
+        case PrRectSide_Bottom: return FloatsCut{side, content.bottom, outer};
+        default: return FloatsCut{side, content.left, outer};
+    }
+}
+
+// Adds to `area` the part of `rect` on the near side of `cut`, if any of it is.
+void addCut(PrLayoutRect& area, PrLayoutRect rect, FloatsCut cut) {
+    switch (cut.side) {
+        case PrRectSide_Top: rect.top = layoutUnitMax(rect.top, cut.edge); break;
+        case PrRectSide_Right: rect.right = layoutUnitMin(rect.right, cut.edge); break;
+        case PrRectSide_Bottom: rect.bottom = layoutUnitMin(rect.bottom, cut.edge); break;
+        case PrRectSide_Left: rect.left = layoutUnitMax(rect.left, cut.edge); break;
+        default: break;
+    }
+    if (rect.left < rect.right && rect.top < rect.bottom)
+        area = layoutRectUnion(area, rect);
+}
+
+// Returns the area that the box `fragment`, styled by `box`, adds to the overflow of its parent if it clips in an axis
+// of `clips` and its content reaches `overflow`, from its top left (layoutPassedOverflow).
+PrLayoutRect clippedArea(const LayoutTree* tree, const LayoutFragment* fragment, const PrLayoutBoxStyle& box,
+        LayoutClips clips, PrLayoutRect overflow) {
+    // In each axis that clips, the area is the box, plus what the content reaches within the overflow clip edge. A
+    // scroll container's edge lies within its border box, so only its border box counts.
+    PrLayoutRect own = layoutRectAt(kLayoutVecZero, fragment->extent);
+    if (layoutIsScrollContainer(box))
+        return own;
+    PrLayoutRect edge = layoutOverflowClipEdge(tree, fragment, box);
+    PrLayoutRect passed = overflow;
+    if (clips.x) {
+        passed.left = layoutUnitMin(own.left, layoutUnitMax(passed.left, edge.left));
+        passed.right = layoutUnitMax(own.right, layoutUnitMin(passed.right, edge.right));
+    }
+    if (clips.y) {
+        passed.top = layoutUnitMin(own.top, layoutUnitMax(passed.top, edge.top));
+        passed.bottom = layoutUnitMax(own.bottom, layoutUnitMin(passed.bottom, edge.bottom));
+    }
+    return passed;
+}
+
+// Returns `area` extended by what each child of `fragment`, at `at`, adds to its overflow, with the floats of its block
+// formatting context cut at `cut`. Descends through the rows and the boxes in flow in that context that hold its
+// floats, whose overflow is their box and their children's, cut where such a box clips.
+PrLayoutRect cutReach(const LayoutTree* tree, const LayoutFragment* fragment, PrLayoutVec at, FloatsCut cut,
+        PrLayoutRect area) {
+    for (uint32_t i = 0; i < fragment->childCount; ++i) {
+        const LayoutChild& child = fragment->children[i];
+        const LayoutFragment* f = child.fragment;
+        if (!layoutFragmentReachesOverflow(f))
+            continue;
+        PrLayoutVec offset = at + child.offset;
+        if ((f->flags & LayoutFragmentFlag_Float) != 0) {
+            addCut(area, layoutRectMoved(layoutPassedOverflow(tree, f), offset), cut);
+            continue;
+        }
+        if (f->kind == LayoutFragmentKind_Around) {
+            area = cutReach(tree, f, offset, cut, layoutRectUnion(area, layoutRectAt(offset, f->extent)));
+            continue;
+        }
+        if (f->kind == LayoutFragmentKind_Box && layoutFragmentHoldsFloats(f) && f->node == kPrLayoutNodeNone) {
+            area = cutReach(tree, f, offset, cut, layoutRectUnion(area, layoutRectAt(offset, f->extent)));
+            continue;
+        }
+        if (f->kind == LayoutFragmentKind_Box && layoutFragmentHoldsFloats(f) &&
+                layoutKindIsElement(layoutTreeNode(tree, f->node).kind)) {
+            const PrLayoutBoxStyle& box = layoutBoxStyle(tree->styles, layoutTreeNode(tree, f->node).style);
+            if (!layoutEstablishesContext(tree, f->node, box, cut.outer)) {
+                PrLayoutRect reach = cutReach(tree, f, offset, cut, layoutRectAt(offset, f->extent));
+                LayoutClips clips = layoutClips(box);
+                if (clips.x || clips.y)
+                    reach = layoutRectMoved(
+                        clippedArea(tree, f, box, clips, layoutRectMoved(reach, kLayoutVecZero - offset)), offset);
+                area = layoutRectUnion(area, reach);
+                continue;
+            }
+        }
+        area = layoutRectUnion(area, layoutRectMoved(layoutPassedOverflow(tree, f), offset));
+    }
+    return area;
+}
+
 // Returns `area` extended by what each child of `fragment` adds to its overflow, from its top left. The border box of
-// the fragment itself is not included, because the scrollable overflow of a box starts from its padding box.
+// the fragment itself is not included, because the scrollable overflow of a box starts from its padding box. The floats
+// of a line-clamp container's context reach no further than its block-end content edge (css-overflow-4/#line-clamp). A
+// placeholder or an anchor reaches nothing: its box is a child of another fragment, and reaches as far as it does
+// there. White space that hangs reaches nothing either.
 PrLayoutRect childrenReach(const LayoutTree* tree, const LayoutFragment* fragment, PrLayoutRect area) {
+    FloatsCut cut = floatsCutOf(tree, fragment);
+    if (cut.side != PrRectSide_Count)
+        return cutReach(tree, fragment, kLayoutVecZero, cut, area);
     for (uint32_t i = 0; i < fragment->childCount; ++i) {
         const LayoutChild& child = fragment->children[i];
         if (layoutFragmentReachesOverflow(child.fragment))
@@ -72,10 +211,15 @@ PrLayoutRect childrenReach(const LayoutTree* tree, const LayoutFragment* fragmen
 
 // Returns the container of a node that the viewport holds: outside the content of the viewport for a fixed box, and
 // otherwise that content. A paginated tree's fixed box is fixed to its page (pr/layout_page.h), which the viewport
-// scrolls with its content.
+// scrolls with its content. A fixed box of the top layer is outside that content, as a fixed box is, and so is every
+// box that its viewport holds (layoutRootScrolls).
 LayoutNodeIndex topContainer(const LayoutTree* tree, LayoutNodeIndex node) {
-    bool paged = tree->pagination.box != nullptr;
-    if (layoutTreeNode(tree, node).parent != kPrLayoutNodeNone && layoutIsFixed(tree, node) && !paged)
+    if (tree->pagination.box != nullptr)
+        return kLayoutContainerViewport;
+    if (layoutTreeNode(tree, node).parent != kPrLayoutNodeNone && layoutIsFixed(tree, node))
+        return kLayoutContainerOutside;
+    LayoutNodeIndex root = layoutNodeRoot(tree, node);
+    if (layoutTreeNode(tree, root).topLayer && !layoutRootScrolls(tree, root))
         return kLayoutContainerOutside;
     return kLayoutContainerViewport;
 }
@@ -102,6 +246,47 @@ LayoutNodeIndex stickyInlineAround(const LayoutTree* tree, LayoutNodeIndex node)
     return kPrLayoutNodeNone;
 }
 
+// Returns the container of the floats of the line-clamp container whose block formatting context holds `node`, placed
+// in the box `parent`, if `node` is a float (kLayoutContainerFloats), or kPrLayoutNodeNone. The boxes between them are
+// in flow in that context, and the float paints in its container's content. If one of them, or an inline box around the
+// float, paints whole, it paints outside that content, and the float paints in no container of its floats: those boxes
+// and their floats are left unclipped (layout_walk.h). What this reads of styles is an input of the containers' memos
+// (layoutStyleChangesFloatsContainer). The box of `node` floats, as its fragment says.
+PR_NOINLINE LayoutNodeIndex floatsContainerOfFloat(const LayoutTree* tree, LayoutNodeIndex node, LayoutNodeIndex parent) {
+    for (LayoutNodeIndex at = layoutTreeNode(tree, node).parent; at != parent && at != kPrLayoutNodeNone &&
+            layoutIsInlineBox(tree, at); at = layoutTreeNode(tree, at).parent) {
+        if (layoutInlinePaintsWhole(tree->styles, layoutTreeNode(tree, at).style))
+            return kPrLayoutNodeNone;
+    }
+    LayoutNodeIndex clips = kPrLayoutNodeNone;
+    for (LayoutNodeIndex at = parent; at != kPrLayoutNodeNone; at = layoutCachePlacement(tree->cache, at).parent) {
+        const LayoutTreeNode& n = layoutTreeNode(tree, at);
+        if (!layoutKindIsElement(n.kind))
+            return kPrLayoutNodeNone;
+        if (establishesContext(tree, at)) {
+            if (!clampsFloats(tree, at))
+                return kPrLayoutNodeNone;
+            return (clips != kPrLayoutNodeNone ? clips : at) | kLayoutContainerFloats;
+        }
+        if (layoutPaintsWholeAs(tree, at, n.style))
+            return kPrLayoutNodeNone;
+        if (clips == kPrLayoutNodeNone && layoutNodeClips(tree, at))
+            clips = at;
+    }
+    return kPrLayoutNodeNone;
+}
+
+// Returns the container of the floats of the line-clamp container that `node`, placed in the box `parent` with the
+// fragment `fragment`, paints in (floatsContainerOfFloat), or kPrLayoutNodeNone. Most trees have no line-clamp
+// container, and most boxes do not float, which is told inline from what the caller has at hand.
+inline LayoutNodeIndex floatsContainer(const LayoutTree* tree, LayoutNodeIndex node, LayoutNodeIndex parent,
+        const LayoutFragment* PR_NULLABLE fragment) {
+    if (tree->styles->clampGroups == 0 || fragment == nullptr || (fragment->flags & LayoutFragmentFlag_Float) == 0 ||
+            parent == kPrLayoutNodeNone)
+        return kPrLayoutNodeNone;
+    return floatsContainerOfFloat(tree, node, parent);
+}
+
 // Returns the container that `node`, placed in the box `parent`, paints in if it does not stick itself, given the
 // container `up` that `parent` paints in.
 LayoutNodeIndex containerAround(const LayoutTree* tree, LayoutNodeIndex node, LayoutNodeIndex parent, LayoutNodeIndex up) {
@@ -110,16 +295,69 @@ LayoutNodeIndex containerAround(const LayoutTree* tree, LayoutNodeIndex node, La
         return inlineBox | kLayoutContainerSticky;
     if (parent == kPrLayoutNodeNone)
         return topContainer(tree, node);
+    LayoutNodeIndex floats = floatsContainer(tree, node, parent, layoutCachePlaced(tree->cache, node));
+    if (floats != kPrLayoutNodeNone)
+        return floats;
     return layoutNodeClips(tree, parent) ? parent : up;
 }
 
-// Returns the container of the box `node`, as its memo holds it, found again from its placements without the memos.
-LayoutNodeIndex freshContainer(const LayoutTree* tree, LayoutNodeIndex node) {
+// Returns the container, with its piece, of a box that `placement` places and that does not stick itself, given the
+// container `up` that the content of the piece of the box's parent that holds it paints in. Returns the piece of the
+// box of `floats`, the container of the floats of a line-clamp container (kLayoutContainerFloats), that holds the first
+// piece of the float `node`.
+uint32_t floatsPiece(const LayoutTree* tree, LayoutNodeIndex node, LayoutNodeIndex floats) {
+    return layoutCachePieceWithin(tree->cache, LayoutPieceRef{node, 0}, layoutContainerBox(floats));
+}
+
+LayoutContainerAt containerAt(const LayoutTree* tree, LayoutNodeIndex node, LayoutPlacement placement, LayoutContainerAt up) {
+    LayoutNodeIndex container = containerAround(tree, node, placement.parent, up.container);
+    if (layoutContainerIsFloats(container))
+        return LayoutContainerAt{container, floatsPiece(tree, node, container)};
+    if (placement.parent != kPrLayoutNodeNone && container == placement.parent)
+        return LayoutContainerAt{container, placement.piece};
+    return LayoutContainerAt{container, container == up.container ? up.piece : 0};
+}
+
+LayoutContainerAt freshAt(const LayoutTree* tree, LayoutNodeIndex node);
+
+// Returns the container that the content of the piece `piece` of the box `box` paints in, with its piece: the piece
+// itself if the box clips, its sticky container if it sticks, and otherwise where the piece itself paints, along the
+// boxes that hold its pieces. A box's first piece paints where its memo says, which `fresh` finds again from the
+// placements without the memos.
+LayoutContainerAt contentAt(const LayoutTree* tree, LayoutNodeIndex box, uint32_t piece, bool fresh) {
+    const LayoutCache& cache = tree->cache;
+    for (;;) {
+        if (box == kPrLayoutNodeNone)
+            return LayoutContainerAt{kLayoutContainerViewport, 0};
+        if (layoutNodeClips(tree, box))
+            return LayoutContainerAt{box, piece};
+        if (layoutNodeSticks(tree, box))
+            return LayoutContainerAt{box | kLayoutContainerSticky, piece};
+        if (piece == 0) {
+            // A memo that is not current is found again rather than read, which would reuse the storage of a read that
+            // is filling the memos.
+            bool current = box < cache.positioned.count && cache.positioned.data[box].version == cache.placed;
+            if (fresh || !current)
+                return freshAt(tree, box);
+            const LayoutPositioned& memo = cache.positioned.data[box];
+            return LayoutContainerAt{memo.container, memo.containerPiece};
+        }
+        LayoutPieceRef holder = layoutCacheHolder(cache, box, piece);
+        box = holder.box;
+        piece = holder.piece;
+    }
+}
+
+// Returns the container of the box `node`, and its piece, as its memo holds them, found again from its placements
+// without the memos.
+LayoutContainerAt freshAt(const LayoutTree* tree, LayoutNodeIndex node) {
     if (layoutNodeSticks(tree, node))
-        return node | kLayoutContainerSticky;
-    LayoutNodeIndex parent = layoutCachePlacement(tree->cache, node).parent;
-    LayoutNodeIndex up = parent != kPrLayoutNodeNone ? freshContainer(tree, parent) : kLayoutContainerViewport;
-    return containerAround(tree, node, parent, up);
+        return LayoutContainerAt{node | kLayoutContainerSticky, 0};
+    LayoutPlacement placement = layoutCachePlacement(tree->cache, node);
+    LayoutContainerAt up{kLayoutContainerViewport, 0};
+    if (placement.parent != kPrLayoutNodeNone)
+        up = contentAt(tree, placement.parent, placement.piece, true);
+    return containerAt(tree, node, placement, up);
 }
 
 // Returns the memo of the position and container of the box `node`. Recomputes the memos of the box and of its
@@ -149,20 +387,32 @@ const LayoutPositioned& positioned(const LayoutTree* tree, LayoutNodeIndex node)
         LayoutNodeIndex at = path.data[i];
         LayoutPlacement placement = layoutCachePlacement(cache, at);
         LayoutPositioned memo{.position = placement.offset, .version = cache.placed};
-        LayoutNodeIndex up = kLayoutContainerViewport;
+        LayoutContainerAt up{kLayoutContainerViewport, 0};
         if (placement.parent != kPrLayoutNodeNone) {
             const LayoutPositioned& above = cache.positioned.data[placement.parent];
             memo.position = above.position + placement.offset;
-            up = above.container;
+            // The content of the parent's first piece paints where the parent does, unless the parent clips.
+            if (placement.piece == 0)
+                up = LayoutContainerAt{above.container, above.containerPiece};
+            else
+                up = contentAt(tree, placement.parent, placement.piece, false);
         }
+        LayoutNodeIndex floats = floatsContainer(tree, at, placement.parent, placement.fragment);
+        LayoutContainerAt container;
         if (!sticks && placement.parent == kPrLayoutNodeNone)
-            memo.container = topContainer(tree, at);
+            container = LayoutContainerAt{topContainer(tree, at), 0};
+        else if (!sticks && floats != kPrLayoutNodeNone)
+            container = LayoutContainerAt{floats, floatsPiece(tree, at, floats)};
+        else if (!sticks && layoutNodeClips(tree, placement.parent))
+            container = LayoutContainerAt{placement.parent, placement.piece};
         else if (!sticks)
-            memo.container = layoutNodeClips(tree, placement.parent) ? placement.parent : up;
+            container = up;
         else if (layoutNodeSticks(tree, at))
-            memo.container = at | kLayoutContainerSticky;
+            container = LayoutContainerAt{at | kLayoutContainerSticky, 0};
         else
-            memo.container = containerAround(tree, at, placement.parent, up);
+            container = containerAt(tree, at, placement, up);
+        memo.container = container.container;
+        memo.containerPiece = container.piece;
         cache.positioned.data[at] = memo;
     }
     return cache.positioned.data[node];
@@ -173,22 +423,14 @@ const LayoutPositioned& positioned(const LayoutTree* tree, LayoutNodeIndex node)
 // parent asks of each of its children.
 PR_NOINLINE PrLayoutRect clippedPassedOverflow(const LayoutTree* tree, const LayoutFragment* fragment,
         const PrLayoutBoxStyle& box, LayoutClips clips) {
-    // In each axis that clips, the area is the box, plus what the content reaches within the overflow clip edge. A
-    // scroll container's edge lies within its border box, so only its border box counts.
-    PrLayoutRect own = layoutRectAt(kLayoutVecZero, fragment->extent);
-    if (layoutIsScrollContainer(box))
-        return own;
-    PrLayoutRect edge = layoutOverflowClipEdge(tree, fragment, box);
-    PrLayoutRect passed = fragment->overflow;
-    if (clips.x) {
-        passed.left = layoutUnitMin(own.left, layoutUnitMax(passed.left, edge.left));
-        passed.right = layoutUnitMax(own.right, layoutUnitMin(passed.right, edge.right));
-    }
-    if (clips.y) {
-        passed.top = layoutUnitMin(own.top, layoutUnitMax(passed.top, edge.top));
-        passed.bottom = layoutUnitMax(own.bottom, layoutUnitMin(passed.bottom, edge.bottom));
-    }
-    return passed;
+    return clippedArea(tree, fragment, box, clips, fragment->overflow);
+}
+
+// Returns the sides of the box fragment `fragment` that a break slices (layoutFragmentSliced).
+LayoutSideFlags slicedSides(const LayoutTree* tree, const LayoutFragment* fragment) {
+    if (fragment->kind != LayoutFragmentKind_Box || fragment->broken == 0)
+        return 0;
+    return layoutFragmentSliced(tree->styles, layoutTreeNode(tree, fragment->node).style, fragment);
 }
 
 } // namespace
@@ -210,16 +452,7 @@ PrLayoutRect layoutPassedOverflow(const LayoutTree* tree, const LayoutFragment* 
 }
 
 void layoutFragmentSetOverflow(const LayoutTree* tree, LayoutFragment* fragment) {
-    PrLayoutRect overflow = layoutRectAt(kLayoutVecZero, fragment->extent);
-    for (uint32_t i = 0; i < fragment->childCount; ++i) {
-        const LayoutChild& child = fragment->children[i];
-        // A placeholder or an anchor reaches nothing. Its box is a child of another fragment, and reaches as far as it
-        // does there. White space that hangs reaches nothing either.
-        if (!layoutFragmentReachesOverflow(child.fragment))
-            continue;
-        overflow = layoutRectUnion(overflow, layoutRectMoved(layoutPassedOverflow(tree, child.fragment), child.offset));
-    }
-    fragment->overflow = overflow;
+    fragment->overflow = childrenReach(tree, fragment, layoutRectAt(kLayoutVecZero, fragment->extent));
 }
 
 void layoutScrollerSetOverflow(const LayoutTree* tree, LayoutFragment* fragment, const PrLayoutBoxStyle& box,
@@ -333,10 +566,12 @@ PrLayoutRect layoutViewportPort(const LayoutTree* tree, const LayoutFragment* vi
 }
 
 PrLayoutRect layoutPaddingBox(const LayoutTree* tree, const LayoutFragment* fragment, const PrLayoutBoxStyle& box) {
+    LayoutSideFlags sliced = slicedSides(tree, fragment);
+    auto border = [&](PrRectSide side) { return (sliced & (1u << side)) != 0 ? kLayoutUnitZero : box.border[side]; };
     PrLayoutRect rect{
-        box.border[PrRectSide_Left], box.border[PrRectSide_Top],
-        layoutUnitMax(box.border[PrRectSide_Left], fragment->extent.x - box.border[PrRectSide_Right]),
-        layoutUnitMax(box.border[PrRectSide_Top], fragment->extent.y - box.border[PrRectSide_Bottom]),
+        border(PrRectSide_Left), border(PrRectSide_Top),
+        layoutUnitMax(border(PrRectSide_Left), fragment->extent.x - border(PrRectSide_Right)),
+        layoutUnitMax(border(PrRectSide_Top), fragment->extent.y - border(PrRectSide_Bottom)),
     };
     LayoutSideFlags gutters = layoutFragmentGutters(fragment);
     return gutters != 0 ? layoutGuttersInset(rect, gutters, layoutScrollbarRoom(tree, box)) : rect;
@@ -350,7 +585,10 @@ PrLayoutRect layoutContentBox(const LayoutTree* tree, const LayoutFragment* frag
     PrLayoutUnit base = kLayoutUnitZero;
     if (fragment->kind == LayoutFragmentKind_Box)
         base = layoutUnitMax(kLayoutUnitZero, fragment->box.containingInline);
+    LayoutSideFlags sliced = slicedSides(tree, fragment);
     auto in = [&](PrRectSide side) {
+        if ((sliced & (1u << side)) != 0)
+            return kLayoutUnitZero;
         return layoutUnitMax(kLayoutUnitZero, layoutResolve(tree->styles, box.padding[side], base));
     };
     content.left += in(PrRectSide_Left);
@@ -450,7 +688,35 @@ bool layoutIsInColumn(const LayoutTree* tree, LayoutNodeIndex node) {
         layoutBoxStyle(tree->styles, n.style).display != PrLayoutDisplay_TableColumn);
 }
 
+PrLayoutUnit layoutExplicitInnerSize(const LayoutStyles* styles, const PrLayoutBoxStyle& box, bool horizontal) {
+    PrLayoutLength size = horizontal ? box.containIntrinsicWidth : box.containIntrinsicHeight;
+    if (layoutLengthIsFixed(size) && !layoutLengthReadsBase(size))
+        return layoutUnitMax(kLayoutUnitZero, layoutResolve(styles, size, kLayoutUnitZero));
+    return layoutUnit(-1);
+}
+
+PrLayoutUnit layoutContainedSize(const LayoutStyles* styles, const PrLayoutBoxStyle& box, bool horizontal) {
+    return layoutUnitMax(kLayoutUnitZero, layoutExplicitInnerSize(styles, box, horizontal));
+}
+
+PrLayoutNaturalSize layoutNaturalSize(const LayoutTree* tree, LayoutNodeIndex node) {
+    const PrLayoutBoxStyle& box = layoutBoxStyle(tree->styles, layoutTreeNode(tree, node).style);
+    PrLayoutNaturalSize natural = layoutReplaced(tree, node).natural;
+    if (!box.containInline && !box.containBlock)
+        return natural;
+    bool horizontal = layoutIsHorizontal(layoutOwnMode(tree, node));
+    if (horizontal ? box.containInline : box.containBlock)
+        natural.width = layoutContainedSize(tree->styles, box, true);
+    if (horizontal ? box.containBlock : box.containInline)
+        natural.height = layoutContainedSize(tree->styles, box, false);
+    natural.ratio = 0;
+    return natural;
+}
+
 double layoutNaturalRatio(const LayoutTree* tree, LayoutNodeIndex node) {
+    const PrLayoutBoxStyle& box = layoutBoxStyle(tree->styles, layoutTreeNode(tree, node).style);
+    if (box.containInline || box.containBlock)
+        return 0;
     const PrLayoutNaturalSize& natural = layoutReplaced(tree, node).natural;
     if (natural.width.raw > 0 && natural.height.raw > 0)
         return double(natural.width.raw) / double(natural.height.raw);
@@ -462,13 +728,13 @@ bool layoutIsInlineLevel(const LayoutTree* tree, LayoutNodeIndex node) {
     if (n.kind == PrLayoutNodeKind_Text || n.kind == PrLayoutNodeKind_LineBreak)
         return true;
     return prLayoutDisplayIsInlineLevel(layoutBoxStyle(tree->styles, n.style).display) && !layoutIsFloat(tree, node) &&
-        !(n.positioned && n.parent != kPrLayoutNodeNone) && !layoutInItemContainer(tree, node);
+        !layoutIsOutOfFlow(tree, node) && !layoutInItemContainer(tree, node);
 }
 
 bool layoutIsAtomicInline(const LayoutTree* tree, LayoutNodeIndex node) {
     const LayoutTreeNode& n = layoutTreeNode(tree, node);
     if (n.kind == PrLayoutNodeKind_Text || n.kind == PrLayoutNodeKind_LineBreak || layoutIsFloat(tree, node) ||
-            (n.positioned && n.parent != kPrLayoutNodeNone))
+            layoutIsOutOfFlow(tree, node))
         return false;
     // The check for a flex or grid container parent comes last, and runs only for the few boxes that would otherwise be
     // atomic.
@@ -772,9 +1038,9 @@ bool layoutHoldsAll(const LayoutTree* tree, LayoutNodeIndex node) {
     if (n.kind == PrLayoutNodeKind_Text || n.kind == PrLayoutNodeKind_LineBreak)
         return false;
     const PrLayoutBoxStyle& box = layoutBoxStyle(tree->styles, n.style);
-    // A transform and containment do not apply to an inline box, and a filter does. A filtered root holds nothing: its
-    // fixed boxes stay the viewport's (filter-effects-1/#FilterProperty).
-    if (box.filtered && n.parent != kPrLayoutNodeNone)
+    // A transform and containment do not apply to an inline box, and a filter does. A filtered document root holds
+    // nothing: its fixed boxes stay the viewport's (filter-effects-1/#FilterProperty).
+    if (box.filtered && !layoutIsDocumentRoot(tree, node))
         return true;
     // Containment applies to a box other than an inline box as its display decides (layoutContainmentAppliesAs).
     if (!box.transformed && !layoutMayHaveContainmentEffects(box))
@@ -801,9 +1067,58 @@ LayoutNodeIndex layoutNodeHolder(const LayoutTree* tree, LayoutNodeIndex node, L
     return kPrLayoutNodeNone;
 }
 
+bool layoutFragmentStitched(const LayoutTree* tree, const LayoutFragment* fragment, PrLayoutRect border, PrLayoutRect* whole) {
+    LayoutNodeIndex node = fragment->node;
+    if (fragment->broken == 0 || fragment->kind != LayoutFragmentKind_Box || node == kPrLayoutNodeNone)
+        return false;
+    PrLayoutStyleIndex style = layoutTreeNode(tree, node).style;
+    if (layoutFragmentSliced(tree->styles, style, fragment) == 0 || layoutIsTable(layoutBoxStyle(tree->styles, style)))
+        return false;
+    const LayoutFragment* first = layoutCachePlaced(tree->cache, node);
+    uint32_t piece = layoutCacheSplitOf(tree->cache, node, fragment);
+    if (first == nullptr || (piece == 0 && fragment != first))
+        return false;
+    LayoutMode mode = layoutOwnMode(tree, node);
+    bool horizontal = layoutIsHorizontal(mode);
+    auto extentOf = [&](const LayoutFragment* f) { return horizontal ? f->extent.y : f->extent.x; };
+    if (extentOf(fragment) == kLayoutUnitZero)
+        return false;
+    PrLayoutUnit before = kLayoutUnitZero;
+    PrLayoutUnit total = extentOf(first);
+    if (piece > 0)
+        before = total;
+    Span<const LayoutSplit> splits = layoutCacheSplits(tree->cache, node);
+    for (uint32_t i = 0; i < splits.count(); ++i) {
+        PrLayoutUnit extent = extentOf(splits[i].fragment);
+        if (i + 1 < piece)
+            before = before + extent;
+        total = total + extent;
+    }
+    *whole = border;
+    switch (layoutPhysicalSide(mode, LayoutSide_BlockStart)) {
+        case PrRectSide_Top:
+            whole->top = border.top - before;
+            whole->bottom = whole->top + total;
+            break;
+        case PrRectSide_Bottom:
+            whole->bottom = border.bottom + before;
+            whole->top = whole->bottom - total;
+            break;
+        case PrRectSide_Left:
+            whole->left = border.left - before;
+            whole->right = whole->left + total;
+            break;
+        default:
+            whole->right = border.right + before;
+            whole->left = whole->right - total;
+            break;
+    }
+    return true;
+}
+
 bool layoutNodeClips(const LayoutTree* tree, LayoutNodeIndex node) {
     const LayoutTreeNode& n = layoutTreeNode(tree, node);
-    if (!layoutKindIsElement(n.kind) || n.parent == kPrLayoutNodeNone)
+    if (!layoutKindIsElement(n.kind) || layoutIsDocumentRoot(tree, node))
         return false;
     const PrLayoutBoxStyle& box = layoutBoxStyle(tree->styles, n.style);
     LayoutClips clips = layoutClips(box);
@@ -819,10 +1134,20 @@ bool layoutNodeSticks(const LayoutTree* tree, LayoutNodeIndex node) {
     return layoutBoxStyle(tree->styles, n.style).position == PrLayoutPosition_Sticky;
 }
 
-LayoutNodeIndex layoutStickyOuterContainer(const LayoutTree* tree, LayoutNodeIndex box) {
-    LayoutNodeIndex parent = layoutCachePlacement(tree->cache, box).parent;
-    LayoutNodeIndex up = parent != kPrLayoutNodeNone ? positioned(tree, parent).container : kLayoutContainerViewport;
-    return containerAround(tree, box, parent, up);
+LayoutContainerAt layoutStickyOuterContainer(const LayoutTree* tree, LayoutNodeIndex box, uint32_t piece) {
+    if (piece != 0) {
+        LayoutPieceRef holder = layoutCacheHolder(tree->cache, box, piece);
+        if (holder.box != kPrLayoutNodeNone)
+            positioned(tree, holder.box);
+        return contentAt(tree, holder.box, holder.piece, false);
+    }
+    LayoutPlacement placement = layoutCachePlacement(tree->cache, box);
+    LayoutContainerAt up{kLayoutContainerViewport, 0};
+    if (placement.parent != kPrLayoutNodeNone) {
+        positioned(tree, placement.parent);
+        up = contentAt(tree, placement.parent, placement.piece, false);
+    }
+    return containerAt(tree, box, placement, up);
 }
 
 LayoutNodeIndex layoutStickyInlineAround(const LayoutTree* tree, LayoutNodeIndex node) {
@@ -837,13 +1162,67 @@ PrLayoutVec layoutNodePosition(const LayoutTree* tree, LayoutNodeIndex node) {
     return parent != kPrLayoutNodeNone ? positioned(tree, parent).position : kLayoutVecZero;
 }
 
+LayoutNodeIndex layoutFloatsClamp(const LayoutTree* tree, LayoutNodeIndex container) {
+    LayoutNodeIndex clamp = layoutContainerBox(container);
+    while (!establishesContext(tree, clamp))
+        clamp = layoutCachePlacement(tree->cache, clamp).parent;
+    return clamp;
+}
+
+PrLayoutRect layoutFloatsClip(const LayoutTree* tree, LayoutContainerAt at, PrLayoutVec offset) {
+    const LayoutCache& cache = tree->cache;
+    LayoutNodeIndex named = layoutContainerBox(at.container);
+    LayoutNodeIndex clamp = layoutFloatsClamp(tree, at.container);
+    uint32_t last = uint32_t(layoutCacheSplits(cache, clamp).count());
+    if (layoutCachePieceWithin(cache, LayoutPieceRef{named, at.piece}, clamp) != last)
+        return kLayoutClipNone;
+    PrLayoutVec namedOffset = kLayoutVecZero;
+    layoutCacheSplit(cache, named, at.piece, &namedOffset);
+    PrLayoutVec clampOffset = kLayoutVecZero;
+    const LayoutFragment* fragment = layoutCacheSplit(cache, clamp, last, &clampOffset);
+    if (fragment == nullptr)
+        return kLayoutClipNone;
+    const PrLayoutBoxStyle& box = layoutBoxStyle(tree->styles, layoutTreeNode(tree, clamp).style);
+    PrLayoutVec moved = offset + layoutNodePosition(tree, clamp) + clampOffset -
+        (layoutNodePosition(tree, named) + namedOffset);
+    PrLayoutRect content = layoutRectMoved(layoutContentBox(tree, fragment, box), moved);
+    PrLayoutRect clip = kLayoutClipNone;
+    switch (layoutPhysicalSide(layoutOwnMode(tree, clamp), LayoutSide_BlockEnd)) {
+        case PrRectSide_Top: clip.top = content.top; break;
+        case PrRectSide_Right: clip.right = content.right; break;
+        case PrRectSide_Bottom: clip.bottom = content.bottom; break;
+        case PrRectSide_Left: clip.left = content.left; break;
+        default: break;
+    }
+    return clip;
+}
+
+bool layoutStyleChangesFloatsContainer(const LayoutTree* tree, LayoutNodeIndex node, PrLayoutStyleIndex was,
+        PrLayoutStyleIndex style) {
+    if (tree->styles->clampGroups == 0 || !layoutKindIsElement(layoutTreeNode(tree, node).kind))
+        return false;
+    const PrLayoutBoxStyle& before = layoutBoxStyle(tree->styles, was);
+    const PrLayoutBoxStyle& after = layoutBoxStyle(tree->styles, style);
+    if (before.continueMode != after.continueMode || before.floating != after.floating ||
+            before.display != after.display || before.containLayout != after.containLayout ||
+            before.containPaint != after.containPaint)
+        return true;
+    if (layoutStyleTraits(tree->styles, was).establishesContext !=
+            layoutStyleTraits(tree->styles, style).establishesContext ||
+            layoutFontStyle(tree->styles, was).writingMode != layoutFontStyle(tree->styles, style).writingMode)
+        return true;
+    if (layoutIsInlineBox(tree, node))
+        return layoutInlinePaintsWhole(tree->styles, was) != layoutInlinePaintsWhole(tree->styles, style);
+    return layoutPaintsWholeAs(tree, node, was) != layoutPaintsWholeAs(tree, node, style);
+}
+
 LayoutNodeIndex layoutNodeContainer(const LayoutTree* tree, LayoutNodeIndex node) {
     const LayoutTreeNode& n = layoutTreeNode(tree, node);
     if (n.kind != PrLayoutNodeKind_Text && !layoutIsInlineBox(tree, node))
         return positioned(tree, node).container;
     if (layoutNodeSticks(tree, node))
         return node | kLayoutContainerSticky;
-    return layoutStickyOuterContainer(tree, node);
+    return layoutStickyOuterContainer(tree, node).container;
 }
 
 LayoutPositioned layoutNodePositioned(const LayoutTree* tree, LayoutNodeIndex node) {
@@ -854,15 +1233,39 @@ LayoutPositioned layoutNodePositioned(const LayoutTree* tree, LayoutNodeIndex no
     LayoutPositioned at{.position = kLayoutVecZero, .container = kLayoutContainerViewport};
     if (parent != kPrLayoutNodeNone)
         at = positioned(tree, parent);
-    if (layoutNodeSticks(tree, node))
-        at.container = node | kLayoutContainerSticky;
-    else
-        at.container = containerAround(tree, node, parent, at.container);
+    // An inline box or a text has a placement only in the first piece of its parent.
+    LayoutNodeIndex container = node | kLayoutContainerSticky;
+    if (!layoutNodeSticks(tree, node))
+        container = containerAround(tree, node, parent, at.container);
+    at.containerPiece = container == at.container ? at.containerPiece : 0;
+    at.container = container;
     return at;
 }
 
 LayoutPositioned layoutBoxPositioned(const LayoutTree* tree, LayoutNodeIndex box) {
     return positioned(tree, box);
+}
+
+LayoutContainerAt layoutBoxContainerAt(const LayoutTree* tree, LayoutNodeIndex box, uint32_t piece) {
+    const LayoutPositioned& memo = positioned(tree, box);
+    if (piece == 0)
+        return LayoutContainerAt{memo.container, memo.containerPiece};
+    // Each piece of a sticky box paints in its own piece of the box's sticky container.
+    if (memo.container == (box | kLayoutContainerSticky))
+        return LayoutContainerAt{memo.container, piece};
+    // Each piece of a float of a line-clamp container's context paints in the piece of the container of its floats that
+    // holds it.
+    if (layoutContainerIsFloats(memo.container))
+        return LayoutContainerAt{
+            memo.container,
+            layoutCachePieceWithin(tree->cache, LayoutPieceRef{box, piece}, layoutContainerBox(memo.container)),
+        };
+    // A later piece paints where the content of the piece that holds it does, which may be in a box around the first
+    // piece's container if a parallel flow carries the piece past it.
+    LayoutPieceRef holder = layoutCacheHolder(tree->cache, box, piece);
+    if (holder.box != kPrLayoutNodeNone)
+        positioned(tree, holder.box);
+    return contentAt(tree, holder.box, holder.piece, false);
 }
 
 LayoutNodeIndex layoutPositionsVerify(const LayoutTree* tree) {
@@ -874,7 +1277,8 @@ LayoutNodeIndex layoutPositionsVerify(const LayoutTree* tree) {
         PrLayoutVec position = kLayoutVecZero;
         for (LayoutNodeIndex at = node; at != kPrLayoutNodeNone; at = layoutCachePlacement(cache, at).parent)
             position = position + layoutCachePlacement(cache, at).offset;
-        if (position != memo.position || freshContainer(tree, node) != memo.container)
+        if (position != memo.position ||
+                !(freshAt(tree, node) == LayoutContainerAt{memo.container, memo.containerPiece}))
             return node;
     }
     return kPrLayoutNodeNone;

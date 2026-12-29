@@ -10,7 +10,9 @@
 
 #include "pr/base.h"
 #include "pr/byte_view.h"
+#include "pr/clock.h"
 #include "pr/compress.h"
+#include "pr/file.h"
 #include "pr/http.h"
 #include "pr/mime.h"
 #include "pr/net.h"
@@ -41,14 +43,17 @@ typedef struct PrFetchHeader {
 
 // What a fetched resource is for (fetch/#concept-request-destination).
 enum {
-    PrFetchDestination_Empty,   // a script's fetch() or XMLHttpRequest
-    PrFetchDestination_Document,
+    PrFetchDestination_Empty,       // a script's fetch() or XMLHttpRequest
+    PrFetchDestination_Document,    // a document: a top-level navigable's, or one that a link preloads
+    PrFetchDestination_Frame,       // the document of a frame element
+    PrFetchDestination_Iframe,      // the document of an iframe element
     PrFetchDestination_Script,
     PrFetchDestination_Style,
     PrFetchDestination_Image,
     PrFetchDestination_Font,
     PrFetchDestination_Media,   // audio or video
-    PrFetchDestination_Object,
+    PrFetchDestination_Object,  // the resource of an object element, or a document that its navigable navigates to
+    PrFetchDestination_Embed,   // the resource of an embed element, or a document that its navigable navigates to
     PrFetchDestination_Json,    // a JSON module script
 };
 typedef uint8_t PrFetchDestination;
@@ -123,16 +128,16 @@ enum {
 typedef uint8_t PrFetchCacheState;
 
 // A fetch's measurements (fetch/#fetch-timing-info, fetch/#response-body-info). Each moment is on the clock of the
-// fetcher that made the fetch (prFetchNetworkNow), and is 0 if it has not happened or the fetcher does not measure it.
-// The moments of a connection are not measured.
+// fetcher that made the fetch (prFetchNetworkClock), and is absent if it has not happened or the fetcher does not
+// measure it. The moments of a connection are not measured.
 typedef struct PrFetchTiming {
-    double startTime;
-    double redirectStart;
-    double redirectEnd;
-    double postRedirectStart;
-    double requestStart;
-    double responseStart;
-    double endTime;
+    PrClockTime startTime;
+    PrClockTime redirectStart;
+    PrClockTime redirectEnd;
+    PrClockTime postRedirectStart;
+    PrClockTime requestStart;
+    PrClockTime responseStart;
+    PrClockTime endTime;
 
     // The ALPN ID of the connection, valid for the life of the program, or the null view for none.
     PrStringView nextHopProtocol;
@@ -309,25 +314,21 @@ typedef struct PrFetchRequestDesc {
 // none.
 PR_CONSTANT char kPrFetchDefaultUserAgent[] = "Mozilla/5.0 (compatible; Prax)";
 
-// The clock that a fetcher measures its fetches' moments on (PrFetchTiming), in milliseconds, which never goes back.
-// Its times are greater than 0, which a moment that has not happened is. `now` may be called on any thread. A host that
-// runs its pages on a clock of its own gives it, so that the moments agree with the pages' time. A null `now` is the
-// system's monotonic clock (prTimeMonotonicMilliseconds).
-typedef struct PrFetchClock {
-    double (*PR_NULLABLE now)(void* PR_NULLABLE context);
-    void* PR_NULLABLE context;
-} PrFetchClock;
-
-// Returns the time on `clock`.
-double prFetchClockNow(PrFetchClock clock);
-
 // What a fetcher fetches with.
 typedef struct PrFetchNetworkDesc {
     PrNet* net;                 // the network whose loop runs the fetches
-    PrFetchClock clock;         // the clock that the fetches' moments are measured on
+
+    // The clock that the fetches' moments are measured on, and that the cache's dates are read from. A host gives its
+    // pages' clock, whose times the pages relate the moments to. It must outlive the source. If null, it is the
+    // network's (prNetClock).
+    const PrClock* PR_NULLABLE clock;
 
     // The source of HTTP exchanges, on the same network. Without it, an http: or https: URL is a network error.
     PrHttp* PR_NULLABLE http;
+
+    // The file system that file: URLs name files of, which must outlive the source. Without it, a file: URL is a
+    // network error.
+    PrFileSystem* PR_NULLABLE fs;
 
     // The codec that decodes content codings. Without it, a request asks for none, and a body arrives as it was sent.
     const PrCompressCodecSet* PR_NULLABLE compress;
@@ -353,9 +354,15 @@ PrStringView prFetchNetworkUserAgent(const PrFetchNetwork* fetcher);
 // Returns the network whose loop runs the source's fetches.
 PrNet* prFetchNetworkNet(const PrFetchNetwork* fetcher);
 
-// Returns the time on the source's clock (PrFetchClock), which its fetches' moments are measured on. Any thread may
-// call it.
-double prFetchNetworkNow(const PrFetchNetwork* fetcher);
+// Returns the source's clock (PrFetchNetworkDesc::clock), which its fetches' moments are measured on.
+const PrClock* prFetchNetworkClock(const PrFetchNetwork* fetcher);
+
+// Returns how many fetches of the source exist: made by prFetchCreate and not yet destroyed. A fetch's owner destroys
+// it once it ends, so a host that waits for its network waits until none exists, whatever the documents that started
+// the fetches became, as a keepalive request outlives its document. A source that passes requests on to another counts
+// those it passed as fetches of its own. Any thread may call it, and a thread other than the loop's reads the count as
+// it stood at some moment of the call.
+uint32_t prFetchNetworkFetchCount(const PrFetchNetwork* fetcher);
 
 // Starts fetching what `desc` requests, and writes the fetch to `*out`. The fetch delivers its events to `event`:
 // Redirect for each redirect that it follows, then Response and the body, or Fail. Its first event comes after this
@@ -551,6 +558,10 @@ bool prFetchExtractMimeType(PrStringView values, PrMimeType* PR_NULLABLE* PR_NON
 
 // Returns true if `scheme` is a local scheme (fetch/#local-scheme): about, blob or data.
 bool prFetchSchemeIsLocal(PrStringView scheme);
+
+// Returns true if `scheme` is a fetch scheme (fetch/#fetch-scheme): a local scheme, file, http or https. A fetch of a
+// URL of any other scheme is a network error (fetch/#scheme-fetch).
+bool prFetchSchemeIsFetch(PrStringView scheme);
 
 // Returns true if the response opts out of sniffing (fetch/#determine-nosniff), which it does if the first value is
 // nosniff. `value` holds the values of the X-Content-Type-Options headers combined, or is the null view if there are

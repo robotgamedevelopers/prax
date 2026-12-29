@@ -1,8 +1,13 @@
+#include "pr/atomic.h"
+#include "pr/net_null.h"
 #include "pr/net_sockets.h"
 #include "pr/raw_array.h"
 #include "pr/string.h"
 #include "pr/string_ops.h"
+#include "pr/thread.h"
+#include "pr/time.h"
 
+#include "tools/harness/harness_clock.h"
 #include "tools/harness/net_peer.h"
 
 #include "tools/harness/test.h"
@@ -39,7 +44,7 @@ bool open(Fixture* fixture) {
         FAIL("the tests of lib/net need tools/harness/net_peer.py's servers: ./dev.sh test net");
         return false;
     }
-    fixture->net = prNetSocketsCreate();
+    fixture->net = prNetSocketsCreate(manualClock());
     return true;
 }
 
@@ -110,6 +115,43 @@ void dropAccepted(void* PR_NULLABLE, PrNetListener*, PrNetStream* stream) {
     prNetStreamDestroy(stream);
 }
 
+// Returns `text` parsed and formatted again, "<public>" or "<local>" after it by prNetAddressIsPublic, or "<none>" if
+// it does not parse.
+String reformatted(PrStringView text) {
+    PrNetAddress address;
+    if (!prNetAddressParse(text, &address))
+        return "<none>";
+    PrTextBuffer out{};
+    prNetAddressFormat(&address, &out);
+    String result = format("{} {}", prTextBufferView(&out), prNetAddressIsPublic(&address) ? "<public>" : "<local>");
+    prTextBufferReset(&out);
+    return result;
+}
+
+// The result of one resolution, which the loop writes before it opens `done`.
+struct Resolved {
+    PrNet* net;
+    String host;
+    PrNetResolution* PR_NULLABLE resolution;
+    PrNetError error;
+    String addresses;               // each as prNetAddressFormat writes it, after a space
+    Atomic<uint32_t> done;
+};
+
+void resolvedEvent(void* PR_NULLABLE context, PrNetError error, const PrNetAddress* PR_NULLABLE addresses, uint32_t count) {
+    Resolved& r = *static_cast<Resolved*>(context);
+    r.error = error;
+    for (uint32_t i = 0; i < count; ++i) {
+        PrTextBuffer out{};
+        prNetAddressFormat(&addresses[i], &out);
+        r.addresses.append(format(" {}", prTextBufferView(&out)));
+        prTextBufferReset(&out);
+    }
+    prNetResolutionDestroy(r.resolution);
+    r.resolution = nullptr;
+    r.done.store(1);
+}
+
 } // namespace
 
 } // namespace pr_impl
@@ -118,6 +160,47 @@ using namespace pr_impl;
 
 TEST_CASE("net: the public headers compile as C") {
     CHECK(prTestNetCApi() == 0);
+}
+
+TEST_CASE("net: a timer fires on the loop once its time has passed") {
+    struct Fired {
+        PrNet* net;
+        const PrClock* clock;
+        PrNetTimer* timer = nullptr;
+        PrClockTime at{};
+        uint32_t count = 0;
+    };
+    TestClock clock;
+    PrNet* net = prNetSocketsCreate(clock.get());
+    Fired fired{.net = net, .clock = clock.get()};
+    prNetPostBlocking(net, [](void* PR_NULLABLE context) {
+        Fired& f = *static_cast<Fired*>(context);
+        f.timer = prNetTimerCreate(f.net, [](void* PR_NULLABLE context) {
+            Fired& f = *static_cast<Fired*>(context);
+            f.at = prClockNow(f.clock);
+            ++f.count;
+        }, &f);
+        prNetTimerSet(f.timer, 50);
+    }, &fired);
+    // The loop runs the timers that are due after each turn's tasks, so a second task follows any timer that the first
+    // made due.
+    auto advance = [&](double milliseconds) {
+        prClockManualAdvance(clock.get(), milliseconds);
+        prNetClockMoved(net);
+        prNetPostBlocking(net, [](void* PR_NULLABLE) {}, nullptr);
+        prNetPostBlocking(net, [](void* PR_NULLABLE) {}, nullptr);
+    };
+    advance(49);
+    CHECK(fired.count == 0);
+    advance(1);
+    CHECK(fired.count == 1);
+    CHECK(fired.at == clock.at(kTestMilliseconds + 50));
+    advance(1000);
+    CHECK(fired.count == 1);
+    prNetPostBlocking(net, [](void* PR_NULLABLE context) {
+        prNetTimerDestroy(static_cast<Fired*>(context)->timer);
+    }, &fired);
+    prNetDestroy(net);
 }
 
 TEST_CASE("net: a stream sends, finishes, and reads to the peer's end") {
@@ -211,6 +294,79 @@ TEST_CASE("net: a name that does not resolve fails") {
     reset(&fixture);
 }
 
+TEST_CASE("net: addresses parse and format as RFC 4291 and RFC 5952 write them") {
+    CHECK(reformatted("192.0.2.1") == "192.0.2.1 <local>");
+    CHECK(reformatted("2001:DB8:0:0:0:0:0:1") == "2001:db8::1 <local>");
+    CHECK(reformatted("2001:db8:0:1:1:1:1:1") == "2001:db8:0:1:1:1:1:1 <local>");
+    CHECK(reformatted("2001:db8:0:0:1:0:0:1") == "2001:db8::1:0:0:1 <local>");
+    CHECK(reformatted("::") == ":: <local>");
+    CHECK(reformatted("::ffff:8.8.8.8") == "::ffff:808:808 <public>");
+    const char* const kInvalid[] = {
+        "", "1.2.3", "1.2.3.4.5", "256.1.1.1", "01.2.3.4", "1::2::3", ":1::2",
+        "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7", "12345::", "[::1]", "example.com",
+    };
+    for (const char* text : kInvalid)
+        CHECK_MESSAGE(reformatted(text) == "<none>", text);
+}
+
+TEST_CASE("net: an address is public unless a special-purpose block holds it") {
+    const char* const kPublic[] = {
+        "8.8.8.8", "1.1.1.1", "2607:f8b0::1", "2001:4860::8888", "::ffff:1.1.1.1",
+        "64:ff9b::1.1.1.1", "2002:808:808::1",
+    };
+    for (const char* text : kPublic)
+        CHECK_MESSAGE(prStringEndsWith(reformatted(text), "<public>"), text);
+    const char* const kLocal[] = {
+        "0.0.0.0", "10.1.2.3", "100.64.0.1", "127.0.0.1", "169.254.169.254", "172.16.0.1",
+        "172.31.255.255", "192.168.1.1", "198.18.0.1", "224.0.0.1", "255.255.255.255", "::", "::1", "fc00::1", "fd12::1",
+        "fe80::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::10.0.0.1", "2002:a00:1::1", "2001::1",
+        "2001:db8::1",
+    };
+    for (const char* text : kLocal)
+        CHECK_MESSAGE(prStringEndsWith(reformatted(text), "<local>"), text);
+}
+
+TEST_CASE("net: a name resolves to its addresses, and one that does not resolve to none") {
+    PrNet* net = prNetSocketsCreate(manualClock());
+    const char* const kHosts[] = {"127.0.0.1", "localhost", "pr-net-test.invalid"};
+    for (const char* host : kHosts) {
+        Resolved r{.net = net, .host = host};
+        prNetPostBlocking(net, [](void* PR_NULLABLE context) {
+            Resolved& r = *static_cast<Resolved*>(context);
+            REQUIRE(prNetResolve(r.net, r.host, resolvedEvent, &r, &r.resolution) == PrStatus_Ok);
+        }, &r);
+        for (uint32_t i = 0; i < 1000 && r.done.load() == 0; ++i)
+            prThreadSleep(10);
+        REQUIRE(r.done.load() == 1);
+        if (r.host == "pr-net-test.invalid") {
+            CHECK(r.error == PrNetError_NameNotResolved);
+            CHECK(r.addresses.isEmpty());
+        } else {
+            CHECK(r.error == PrNetError_None);
+            CHECK(prStringContains(r.addresses, "127.0.0.1"));
+        }
+    }
+    prNetDestroy(net);
+    // The null network resolves an address to itself, and a name to nothing.
+    PrNet* null = prNetNullCreate(manualClock());
+    Resolved address{.net = null};
+    REQUIRE(prNetResolve(null, "::1", resolvedEvent, &address, &address.resolution) == PrStatus_Ok);
+    CHECK(address.done.load() == 0);
+    prNetNullRun(null);
+    CHECK(address.addresses == " ::1");
+    Resolved name{.net = null};
+    REQUIRE(prNetResolve(null, "example.com", resolvedEvent, &name, &name.resolution) == PrStatus_Ok);
+    prNetNullRun(null);
+    CHECK(name.error == PrNetError_NameNotResolved);
+    // A resolution destroyed before its result arrives hears nothing.
+    Resolved abandoned{.net = null};
+    REQUIRE(prNetResolve(null, "::1", resolvedEvent, &abandoned, &abandoned.resolution) == PrStatus_Ok);
+    prNetResolutionDestroy(abandoned.resolution);
+    prNetNullRun(null);
+    CHECK(abandoned.done.load() == 0);
+    prNetDestroy(null);
+}
+
 TEST_CASE("net: a host that is neither a name nor an address is rejected") {
     Fixture fixture{};
     if (!open(&fixture))
@@ -225,7 +381,7 @@ TEST_CASE("net: a host that is neither a name nor an address is rejected") {
 }
 
 TEST_CASE("net: a listener accepts connections on a port that the system chooses, and they carry bytes both ways") {
-    PrNet* net = prNetSocketsCreate();
+    PrNet* net = prNetSocketsCreate(manualClock());
     EchoServer server{.net = net};
     echoListen(&server, 0);
     REQUIRE(server.status == PrStatus_Ok);
@@ -251,7 +407,7 @@ TEST_CASE("net: a listener accepts connections on a port that the system chooses
 }
 
 TEST_CASE("net: a listener refuses a host that is no numeric address, and a port that another listener holds") {
-    PrNet* net = prNetSocketsCreate();
+    PrNet* net = prNetSocketsCreate(manualClock());
     EchoServer first{.net = net};
     echoListen(&first, 0);
     REQUIRE(first.status == PrStatus_Ok);

@@ -20,6 +20,7 @@
 
 #include "tools/harness/harness_gpu.h"
 #include "tools/harness/harness_textures.h"
+#include "tools/harness/test_files.h"
 #include "tools/harness/test_gpu.h"
 
 #include "tools/harness/test.h"
@@ -974,6 +975,26 @@ TEST_CASE("the fragment header compiles as C") {
 // The tests that draw on the platform's GPU, which a run without one skips (harness::gpuTests).
 TEST_SUITE_BEGIN("gpu" * doctest::skip(!gpuTests()));
 
+TEST_CASE("a renderer on the GPU does not render in memory, and renders over no caller's pixels") {
+    onEachTier([&](PrGpuDevice* gpuDevice) {
+        PrDrawRenderer* gpu = createRenderer(gpuDevice);
+        PrDrawRenderer* cpu = prDrawCpuCreate(harnessMemoryDevice(), nullptr);
+        CHECK_FALSE(prDrawRendererRendersInMemory(gpu));
+        CHECK(prDrawRendererRendersInMemory(cpu));
+        PrDrawList* list = prDrawListCreate();
+        prDrawListRect(list, PrRect{0, 0, 2, 2}, {.color = PrColor{1, 0, 0, 1}});
+        uint8_t texels[2 * 2 * 4] = {};
+        PrPixels pixels{texels, 2 * 4, {2, 2}};
+        CHECK(prDrawRendererRenderPixels(gpu, list, pixels, PrPixelFormat_Rgba8) == PrStatus_NotSupported);
+        CHECK(texels[0] == 0);
+        CHECK(prDrawRendererRenderPixels(cpu, list, pixels, PrPixelFormat_Rgba8) == PrStatus_Ok);
+        CHECK(texels[0] == 255);
+        prDrawListRelease(list);
+        prDrawRendererDestroy(cpu);
+        prDrawRendererDestroy(gpu);
+    });
+}
+
 TEST_CASE("the fragment renderer evaluates superellipse corners as the cpu backend does, in fills and clips") {
     onEachTier([&](PrGpuDevice* gpuDevice) {
         Device device(gpuDevice, 96, 64);
@@ -1031,12 +1052,13 @@ TEST_CASE("the fragment renderer draws the host's texture as the cpu backend dra
                 prDrawListRect(list, PrRect{4, 4, 60, 28}, {.brush = &brush});
                 return list;
             };
-            PrDrawList* fromTexture = draw(prDrawSourceTexture(PrTexture{.texture = texture, .alpha = alpha},
-                prGpuTextureExtent(device.gpuDevice, texture), PrRect{0, 0, 8, 8}));
+            PrTexture* drawn = harnessTexture(device.gpuDevice, texture, alpha);
+            PrDrawList* fromTexture = draw(prDrawSourceTexture(drawn, PrRect{0, 0, 8, 8}, 0));
+            prTextureRelease(drawn);
             PrDrawList* fromImage = draw(harnessMemoryImage(image, PrRect{0, 0, 8, 8}));
-            Array<uint8_t> drawn = device.render(fromTexture);
+            Array<uint8_t> rendered = device.render(fromTexture);
             Array<uint8_t> expected = cpuRender(fromImage, 64, 32);
-            CHECK(fractionDiffering(drawn, expected, 2) == 0);
+            CHECK(fractionDiffering(rendered, expected, 2) == 0);
             prDrawListRelease(fromTexture);
             prDrawListRelease(fromImage);
             prTextureSourceRelease(image);
@@ -1044,6 +1066,98 @@ TEST_CASE("the fragment renderer draws the host's texture as the cpu backend dra
         prDrawFrameDestroy(device.frame);
         device.frame = nullptr;
         prGpuTextureRelease(device.gpuDevice, texture);
+    });
+}
+
+TEST_CASE("the fragment renderer draws a texture of Y'CbCr as it draws the picture's RGB") {
+    onEachTier([&](PrGpuDevice* gpuDevice) {
+        const PrGpuTextureUsageFlags sampled = PrGpuTextureUsageFlag_Sampled;
+        if (!prGpuDeviceSupportsFormat(gpuDevice, PrGpuFormat_Gbr8Biplanar420, sampled))
+            return;
+        Device device(gpuDevice, 64, 32);
+        // 8 by 8 luma that steps along x and y, and chroma alike everywhere, so that its filtering changes nothing.
+        uint8_t luma[8][8];
+        for (uint32_t y = 0; y < 8; ++y) {
+            for (uint32_t x = 0; x < 8; ++x)
+                luma[y][x] = uint8_t(16 + 25 * x + 2 * y);
+        }
+        uint8_t chroma[4][8];
+        for (uint32_t y = 0; y < 4; ++y) {
+            for (uint32_t x = 0; x < 4; ++x) {
+                chroma[y][2 * x] = 90;
+                chroma[y][2 * x + 1] = 170;
+            }
+        }
+        PrTextureView picture{.format = PrGpuFormat_Gbr8Biplanar420, .alpha = PrTextureAlpha_None};
+        picture.ycbcr = PrColorYcbcr{
+            .bitDepth = 8,
+            .siting = PrColorChromaSiting_Left,
+            .subsamplingX = 1,
+            .subsamplingY = 1,
+        };
+        REQUIRE(prColorYcbcrFromCicp(1, 1, false, &picture.ycbcr));
+        PrGpuTextureDesc pictureDesc = prGpuTextureDesc2d(PrGpuFormat_Gbr8Biplanar420, {8, 8}, sampled);
+        REQUIRE(prGpuTextureCreate(device.gpuDevice, &pictureDesc, &picture.texture) == PrStatus_Ok);
+        PrGpuTextureRegion lumaRegion = prGpuTextureRegion2d({0, 0}, {8, 8});
+        prGpuTextureUpload(device.gpuDevice, picture.texture, &lumaRegion, luma, 8, 0);
+        PrGpuTextureRegion chromaRegion = prGpuTextureRegion2d({0, 0}, {4, 4});
+        chromaRegion.plane = 1;
+        prGpuTextureUpload(device.gpuDevice, picture.texture, &chromaRegion, chroma, 8, 0);
+
+        // The same picture converted on the CPU, as opaque RGB texels.
+        float matrix[12];
+        prColorYcbcrMatrix(&picture.ycbcr, 8, matrix);
+        Array<uint8_t> texels(8 * 8 * 4);
+        for (uint32_t y = 0; y < 8; ++y) {
+            for (uint32_t x = 0; x < 8; ++x) {
+                const float sample[3] = {float(luma[y][x]) / 255, 90.0f / 255, 170.0f / 255};
+                for (uint32_t c = 0; c < 3; ++c) {
+                    const float* row = matrix + c * 4;
+                    float v = row[0] * sample[0] + row[1] * sample[1] + row[2] * sample[2] + row[3];
+                    texels[(y * 8 + x) * 4 + c] = uint8_t(prF32Clamp(v, 0, 1) * 255 + 0.5f);
+                }
+                texels[(y * 8 + x) * 4 + 3] = 255;
+            }
+        }
+        PrGpuTextureDesc rgbDesc = prGpuTextureDesc2d(PrGpuFormat_Rgba8, {8, 8}, sampled);
+        PrGpuTexture rgb{};
+        REQUIRE(prGpuTextureCreate(device.gpuDevice, &rgbDesc, &rgb) == PrStatus_Ok);
+        prGpuTextureWrite(device.gpuDevice, rgb, PrIVec2{0, 0}, PrPixelView{texels.data(), 32, {8, 8}});
+
+        auto draw = [&](PrDrawSource source) {
+            PrDrawList* list = prDrawListCreate();
+            PrDrawBrush brush = prDrawBrushImage(source, PrRect{4, 4, 60, 28}, PrDrawSampling_Nearest);
+            prDrawListRect(list, PrRect{4, 4, 60, 28}, {.brush = &brush});
+            return list;
+        };
+        // The lists hold the textures.
+        PrTextureView planesView = prTextureViewWhole(device.gpuDevice, picture.texture, PrTextureAlpha_None);
+        planesView.ycbcr = picture.ycbcr;
+        PrTexture* planes = prTextureCreate(device.gpuDevice, &planesView, 0);
+        PrTexture* opaque = harnessTexture(device.gpuDevice, rgb, PrTextureAlpha_None);
+        PrDrawList* fromPlanes = draw(prDrawSourceTexture(planes, PrRect{0, 0, 8, 8}, 0));
+        PrDrawList* fromRgb = draw(prDrawSourceTexture(opaque, PrRect{0, 0, 8, 8}, 0));
+        prTextureRelease(planes);
+        prTextureRelease(opaque);
+        Array<uint8_t> drawn = device.render(fromPlanes);
+        Array<uint8_t> expected = device.render(fromRgb);
+        CHECK(fractionDiffering(drawn, expected, 2) == 0);
+        // The picture resolved into a texture of its own draws the same, where a device with bindless samples the
+        // planes in the paint.
+        {
+            Device resolving(gpuDevice, 64, 32, PrDrawFragmentPaths_Tessellate,
+                PrDrawFragmentReferenceFlag_ResolvePictures);
+            CHECK(fractionDiffering(resolving.render(fromPlanes), drawn, 2) == 0);
+        }
+        // The picture's color shows: luma alone would leave the pixels gray.
+        const uint8_t* middle = drawn.data() + (16 * 64 + 32) * 4;
+        CHECK(middle[0] != middle[2]);
+        prDrawListRelease(fromPlanes);
+        prDrawListRelease(fromRgb);
+        prDrawFrameDestroy(device.frame);
+        device.frame = nullptr;
+        prGpuTextureRelease(device.gpuDevice, rgb);
+        prGpuTextureRelease(device.gpuDevice, picture.texture);
     });
 }
 
@@ -3383,12 +3497,6 @@ TEST_CASE("the fragment renderer draws a list source that is not settled, or tha
             PrGpuTextureUsageFlag_Sampled | PrGpuTextureUsageFlag_RenderTarget);
         PrGpuTexture texture{};
         REQUIRE(prGpuTextureCreate(gpuDevice, &desc, &texture) == PrStatus_Ok);
-        // An icon that draws the host's texture.
-        PrDrawList* hosted = prDrawListCreate();
-        PrDrawSource host = prDrawSourceTexture(PrTexture{.texture = texture, .alpha = PrTextureAlpha_Premultiplied},
-            PrUVec2{4, 4}, PrRect{0, 0, 4, 4});
-        PrDrawBrush hostBrush = prDrawBrushImage(host, PrRect{0, 0, 32, 32}, PrDrawSampling_Nearest);
-        prDrawListRect(hosted, PrRect{0, 0, 32, 32}, {.brush = &hostBrush});
         // An icon that awaits its image: a cache without a device answers every ask with Pending.
         const uint8_t texel[4] = {255, 255, 255, 255};
         const PrTextureSource* image =
@@ -3396,9 +3504,10 @@ TEST_CASE("the fragment renderer draws a list source that is not settled, or tha
         PrTextureCacheDesc cacheDesc = prTextureCacheDescDefault(nullptr);
         PrTextureCache* cache = prTextureCacheCreate(&cacheDesc);
         PrDrawList* awaiting = prDrawListCreate();
-        PrTextureRegion region{};
-        REQUIRE(prDrawListRealize(awaiting, cache, image, prTextureCacheAskEncoded(0), &region) ==
+        const PrTexture* pending = nullptr;
+        REQUIRE(prDrawListRealize(awaiting, cache, image, prTextureCacheAskEncoded(0), &pending) ==
             PrTextureCacheState_Pending);
+        prTextureRelease(pending);
         prDrawListEllipse(awaiting, PrVec2{16, 16}, PrVec2{12, 10}, 0, {.color = PrColor{0.5f, 0.5f, 0.5f, 1}});
         // An icon whose group draws into the host's texture.
         uint64_t revision = 0;
@@ -3430,12 +3539,7 @@ TEST_CASE("the fragment renderer draws a list source that is not settled, or tha
             const char* name;
             PrDrawList* icon;
         };
-        const Case cases[] = {
-            {"the host's texture", hosted},
-            {"an awaited ask", awaiting},
-            {"the host's layer", layered},
-            {"a backdrop", backdropped},
-        };
+        const Case cases[] = {{"an awaited ask", awaiting}, {"the host's layer", layered}, {"a backdrop", backdropped}};
         for (const Case& c : cases) {
             CAPTURE(c.name);
             PrDrawList* page = iconPage(c.icon, PrVec2{10, 12});
@@ -3449,13 +3553,79 @@ TEST_CASE("the fragment renderer draws a list source that is not settled, or tha
             }
             prDrawListRelease(page);
         }
-        PrDrawList* icons[] = {hosted, awaiting, layered, backdropped};
+        PrDrawList* icons[] = {awaiting, layered, backdropped};
         for (PrDrawList* l : icons)
             prDrawListRelease(l);
         prDrawFilterRelease(backdrop);
         prTextureCacheDestroy(cache);
         prTextureSourceRelease(image);
         prGpuTextureRelease(gpuDevice, texture);
+    });
+}
+
+TEST_CASE("the fragment renderer keeps a list source that samples a still texture, and not one that animates") {
+    onEachTier([&](PrGpuDevice* gpuDevice) {
+        Device device(gpuDevice, 64, 64);
+        PrGpuTextureDesc desc = prGpuTextureDesc2d(prGpuFormatFromPixelFormat(PrPixelFormat_Rgba8), PrUVec2{4, 4},
+            PrGpuTextureUsageFlag_Sampled);
+        PrGpuTexture texels{};
+        REQUIRE(prGpuTextureCreate(gpuDevice, &desc, &texels) == PrStatus_Ok);
+        uint8_t red[4 * 4 * 4];
+        for (uint32_t i = 0; i < 16; ++i) {
+            red[i * 4] = 255;
+            red[i * 4 + 1] = 0;
+            red[i * 4 + 2] = 0;
+            red[i * 4 + 3] = 255;
+        }
+        prGpuTextureWrite(gpuDevice, texels, PrIVec2{0, 0}, PrPixelView{red, 16, {4, 4}});
+        // An icon that draws the host's texture, which is still: the renderer keeps its layer.
+        auto icon = [&](const PrTexture* texture) {
+            PrDrawList* list = prDrawListCreate();
+            PrDrawBrush brush = prDrawBrushImage(prDrawSourceTexture(texture, PrRect{0, 0, 4, 4}, 0),
+                PrRect{0, 0, 32, 32}, PrDrawSampling_Nearest);
+            prDrawListRect(list, PrRect{0, 0, 32, 32}, {.brush = &brush});
+            return list;
+        };
+        PrTexture* still = harnessTexture(gpuDevice, texels, PrTextureAlpha_Premultiplied);
+        PrDrawList* stillIcon = icon(still);
+        PrDrawList* stillPage = iconPage(stillIcon, PrVec2{10, 12});
+        Array<uint8_t> before = device.render(stillPage);
+        CHECK(device.stats().keptLayersDrawn == 1);
+        device.render(stillPage);
+        CHECK(device.stats().keptLayersDrawn == 0);
+        CHECK(device.stats().keptLayers == 1);
+
+        // The same texels in a texture that animates: the host renders into it, and each frame draws what it holds.
+        PrTexture* animated = harnessTexture(gpuDevice, texels, PrTextureAlpha_Premultiplied, PrTextureFlag_Animates);
+        PrDrawList* animatedIcon = icon(animated);
+        PrDrawList* animatedPage = iconPage(animatedIcon, PrVec2{10, 12});
+        device.render(animatedPage);
+        CHECK(device.stats().keptLayersDrawn == 0);
+        CHECK(device.stats().keptLayers == 0);
+        uint8_t blue[4 * 4 * 4];
+        for (uint32_t i = 0; i < 16; ++i) {
+            blue[i * 4] = 0;
+            blue[i * 4 + 1] = 0;
+            blue[i * 4 + 2] = 255;
+            blue[i * 4 + 3] = 255;
+        }
+        prGpuTextureWrite(gpuDevice, texels, PrIVec2{0, 0}, PrPixelView{blue, 16, {4, 4}});
+        Array<uint8_t> after = device.render(animatedPage);
+        CHECK(device.stats().keptLayersDrawn == 0);
+        const uint8_t* was = before.data() + (28 * 64 + 26) * 4;
+        const uint8_t* now = after.data() + (28 * 64 + 26) * 4;
+        CHECK(was[0] > 200);
+        CHECK(now[2] > 200);
+        CHECK(now[0] < 50);
+        prDrawListRelease(animatedPage);
+        prDrawListRelease(animatedIcon);
+        prDrawListRelease(stillPage);
+        prDrawListRelease(stillIcon);
+        prDrawFrameDestroy(device.frame);
+        device.frame = nullptr;
+        prTextureRelease(animated);
+        prTextureRelease(still);
+        prGpuTextureRelease(gpuDevice, texels);
     });
 }
 
@@ -4404,6 +4574,112 @@ TEST_CASE("the fragment renderer renders colors past white into a half-float tar
     });
 }
 
+TEST_CASE("the fragment renderer adds with lighter by blending, clipped by an 8-bit target and kept by a half-float one, "
+        "and plus-lighter by blending only into 8 bits") {
+    // In 8 bits: two halves overlap over an opaque square and over transparency, and an ellipse adds with its edges.
+    PrDrawList* list = prDrawListCreate();
+    prDrawListRect(list, PrRect{0, 0, 32, 32}, {.color = PrColor{0.25f, 0.5f, 0.75f, 1}});
+    PrColor half{1, 0.75f, 0.25f, 0.5f};
+    prDrawListRect(list, PrRect{8, 4, 40, 28}, {.color = half, .composite = PrDrawComposite_Lighter});
+    prDrawListRect(list, PrRect{24, 4, 56, 28}, {.color = half, .composite = PrDrawComposite_Lighter});
+    prDrawListEllipse(list, PrVec2{50, 22}, PrVec2{9, 5}, 0.3f,
+        {.color = PrColor{0, 0.25f, 0.5f, 0.5f}, .composite = PrDrawComposite_Lighter});
+    // Two plus-lighter halves overlap along the bottom, in both lists.
+    auto addPlusLighter = [](PrDrawList* into, PrColor color) {
+        prDrawListRect(into, PrRect{0, 28, 16, 32}, {.color = color, .composite = PrDrawComposite_PlusLighter});
+        prDrawListRect(into, PrRect{8, 28, 24, 32}, {.color = color, .composite = PrDrawComposite_PlusLighter});
+    };
+    addPlusLighter(list, half);
+    // In half floats: two halves of a color past white overlap over transparency, and the ellipse adds to one half, so
+    // that each sum's alpha stays within one, where the cpu backend, which caps alpha at one, is the reference.
+    PrDrawList* wideList = prDrawListCreate();
+    PrColor bright{2, 1, 0.5f, 0.5f};
+    prDrawListRect(wideList, PrRect{8, 4, 40, 28}, {.color = bright, .composite = PrDrawComposite_Lighter});
+    prDrawListRect(wideList, PrRect{24, 4, 56, 28}, {.color = bright, .composite = PrDrawComposite_Lighter});
+    prDrawListEllipse(wideList, PrVec2{50, 22}, PrVec2{9, 5}, 0.3f,
+        {.color = PrColor{0, 0.25f, 0.5f, 0.5f}, .composite = PrDrawComposite_Lighter});
+    addPlusLighter(wideList, bright);
+    onEachTier([&](PrGpuDevice* gpuDevice) {
+        // Each sum clips at one, and no instance reads the destination.
+        Device device(gpuDevice, 64, 32);
+        Array<uint8_t> drawn = device.render(list);
+        // The backends differ at the ellipse's edges by their coverage.
+        CHECK(maxChannelDifference(drawn, cpuRender(list, 64, 32)) <= 8);
+        auto at = [&](uint32_t x, uint32_t y, uint32_t k) { return drawn[(y * 64 + x) * 4 + k]; };
+        // Over the square in the overlap: 0.25 + 1, 0.5 + 0.75 and 0.75 + 0.25 clip at one.
+        CHECK(at(28, 16, 0) == 255);
+        CHECK(at(28, 16, 1) == 255);
+        CHECK(at(28, 16, 2) == 255);
+        // Over the square, one half: 0.25 + 0.5, 0.5 + 0.375, 0.75 + 0.125, each term rounded to 8 bits.
+        CHECK(at(12, 16, 0) == doctest::Approx(191).epsilon(0.01));
+        CHECK(at(12, 16, 1) == doctest::Approx(223).epsilon(0.01));
+        CHECK(at(12, 16, 2) == doctest::Approx(223).epsilon(0.01));
+        // Over transparency, the halves sum to the opaque color.
+        CHECK(at(36, 8, 0) == 255);
+        CHECK(at(36, 8, 1) == doctest::Approx(191).epsilon(0.01));
+        CHECK(at(36, 8, 3) == 255);
+        PrDrawStats stats = device.stats();
+        CHECK(pipelineStats(stats, "add").primitives == 3 + 2);
+        CHECK(pipelineStats(stats, "read").primitives == 0);
+        CHECK(pipelineStats(stats, "snapshot").primitives == 0);
+        CHECK(stats.layers == 0);
+
+        constexpr uint32_t kWidth = 64;
+        constexpr uint32_t kHeight = 32;
+        PrDrawRenderer* renderer = createRenderer(gpuDevice);
+        PrGpuTextureDesc textureDesc = prGpuTextureDesc2d(prGpuFormatFromPixelFormat(PrPixelFormat_RgbaF16),
+            PrUVec2{kWidth, kHeight}, PrGpuTextureUsageFlag_Sampled | PrGpuTextureUsageFlag_RenderTarget);
+        PrGpuTexture texture{};
+        REQUIRE(prGpuTextureCreate(gpuDevice, &textureDesc, &texture) == PrStatus_Ok);
+        PrDrawFrame* frame = prDrawFrameCreate(renderer);
+        PrGpuCommands* commands = nullptr;
+        REQUIRE(prGpuCommandsBegin(gpuDevice, nullptr, &commands));
+        PrDrawTarget target{.extent = {kWidth, kHeight}, .format = PrPixelFormat_RgbaF16, .commands = commands};
+        REQUIRE(prDrawFramePrepare(frame, wideList, &target) == PrStatus_Ok);
+        PrGpuPassDesc pass = prGpuPassDescColor(texture, PrGpuLoad_Clear, PrColor{0, 0, 0, 0});
+        PrGpuPass* encoder = beginPass(commands, &pass);
+        prDrawFrameRender(frame, encoder, PrIVec2{0, 0});
+        endPass(encoder, &pass);
+        gpuSubmitAndWait(commands);
+        Array<PrFloat16> wide(size_t(kWidth) * kHeight * 4);
+        gpuTextureRead(gpuDevice, texture, PrGpuAccessFlag_ShaderRead, PrIVec2{0, 0},
+            PrPixels{reinterpret_cast<uint8_t*>(wide.data()), size_t(kWidth) * 8, {kWidth, kHeight}});
+        Array<PrFloat16> expected(wide.count());
+        PrDrawRenderer* cpu = prDrawCpuCreate(harnessMemoryDevice(), nullptr);
+        PrPixels into{reinterpret_cast<uint8_t*>(expected.data()), size_t(kWidth) * 8, {kWidth, kHeight}};
+        REQUIRE(prDrawRendererRenderPixels(cpu, wideList, into, PrPixelFormat_RgbaF16) == PrStatus_Ok);
+        prDrawRendererDestroy(cpu);
+        auto value = [&](uint32_t x, uint32_t y, uint32_t k) {
+            return prFloat16ToFloat(wide[(y * kWidth + x) * 4 + k]);
+        };
+        // Plus-lighter reads the destination in half floats, and clips its sums at one.
+        CHECK(pipelineStats(prDrawFrameStats(frame), "add").primitives == 3);
+        CHECK(pipelineStats(prDrawFrameStats(frame), "read").primitives +
+            pipelineStats(prDrawFrameStats(frame), "snapshot").primitives == 2);
+        CHECK(value(12, 30, 0) == doctest::Approx(1.0f));
+        CHECK(value(12, 30, 1) == doctest::Approx(1.0f));
+        CHECK(value(12, 30, 3) == doctest::Approx(1.0f));
+        CHECK(value(4, 30, 0) == doctest::Approx(1.0f));
+        // The halves sum to (2, 1, 0.5) at alpha one, past white.
+        CHECK(value(36, 8, 0) == doctest::Approx(2.0f).epsilon(0.01));
+        CHECK(value(36, 8, 1) == doctest::Approx(1.0f).epsilon(0.01));
+        CHECK(value(36, 8, 2) == doctest::Approx(0.5f).epsilon(0.01));
+        CHECK(value(36, 8, 3) == doctest::Approx(1.0f).epsilon(0.01));
+        // The backends differ only at the ellipse's edges, by their coverage.
+        uint32_t differing = 0;
+        for (uint32_t i = 0; i < uint32_t(wide.count()); ++i) {
+            float b = prFloat16ToFloat(expected[i]);
+            differing += prF32Abs(prFloat16ToFloat(wide[i]) - b) > 32.0f / 255 * max(1.0f, prF32Abs(b)) ? 1 : 0;
+        }
+        CHECK(double(differing) / double(kWidth * kHeight) <= 0.01);
+        prDrawFrameDestroy(frame);
+        prDrawRendererDestroy(renderer);
+        prGpuTextureRelease(gpuDevice, texture);
+    });
+    prDrawListRelease(wideList);
+    prDrawListRelease(list);
+}
+
 TEST_CASE("the fragment renderer draws a group into the host's texture, which keeps each revision's contents once") {
     onEachTier([&](PrGpuDevice* gpuDevice) {
         Device device(gpuDevice, 8, 8);
@@ -5350,15 +5626,17 @@ TEST_CASE("an image in a block format that the device samples is drawn from its 
     };
     const PrTextureSource* image = prTextureSourceCreate(&desc);
     PrTextureCache* textures = harnessTextureCacheCreate(gpuDevice);
-    PrTextureRegion region{};
-    PrTextureCacheState state = prTextureCacheRealize(textures, image, prTextureCacheAskEncoded(0), &region);
+    const PrTexture* texture = nullptr;
+    PrTextureCacheState state = prTextureCacheRealize(textures, image, prTextureCacheAskEncoded(0), &texture);
     if (prGpuDeviceSupportsFormat(gpuDevice, PrGpuFormat_Bc1, PrGpuTextureUsageFlag_Sampled)) {
         REQUIRE(state == PrTextureCacheState_Ready);
-        CHECK(prGpuTextureDesc(gpuDevice, region.texture.texture).format == PrGpuFormat_Bc1);
-        CHECK(region.texture.alpha == PrTextureAlpha_Straight);
+        PrTextureView view{};
+        prTextureView(texture, &view);
+        CHECK(prGpuTextureDesc(gpuDevice, view.texture).format == PrGpuFormat_Bc1);
+        CHECK(view.alpha == PrTextureAlpha_Straight);
         Device device(gpuDevice, 16, 16);
         PrDrawList* list = prDrawListCreate();
-        PrDrawBrush brush = prDrawBrushImage(prDrawSourceRegion(&region, PrRect{0, 0, 8, 8}, 0), PrRect{0, 0, 16, 16},
+        PrDrawBrush brush = prDrawBrushImage(prDrawSourceTexture(texture, PrRect{0, 0, 8, 8}, 0), PrRect{0, 0, 16, 16},
             PrDrawSampling_Linear);
         prDrawListRect(list, PrRect{0, 0, 16, 16}, {.brush = &brush});
         // Zeroed BC1 blocks decode to opaque black.
@@ -5370,6 +5648,7 @@ TEST_CASE("an image in a block format that the device samples is drawn from its 
         // If the device does not sample the blocks and nothing decodes them, the image does not realize.
         CHECK(state == PrTextureCacheState_Failed);
     }
+    prTextureRelease(texture);
     prTextureCacheDestroy(textures);
     prTextureSourceRelease(image);
 }

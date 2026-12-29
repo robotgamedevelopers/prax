@@ -41,7 +41,7 @@ uint32_t tableHash(const T& value) {
 }
 
 // The groups' sizes, which determine the cost of hashing and comparing a style.
-PR_SIZE_AUDIT(PrLayoutFontStyle, 56);
+PR_SIZE_AUDIT(PrLayoutFontStyle, 72);
 PR_SIZE_AUDIT(PrLayoutBoxStyle, 136);
 PR_SIZE_AUDIT(PrLayoutEffectStyle, 132);
 PR_SIZE_AUDIT(PrLayoutColorStyle, 12);
@@ -83,7 +83,7 @@ uint32_t tableAdd(LayoutTable<T>& table, const T& value, uint32_t hash, bool int
     } else {
         at = table.references.count;
         if (at % kLayoutTableBlock == 0)
-            table.blocks.push(static_cast<T*>(prMemoryAlloc(sizeof(T) * kLayoutTableBlock)));
+            table.blocks.push(allocArray<T>(kLayoutTableBlock));
         table.references.push(0);
         table.hashes.push(0);
         table.indexed.push(false);
@@ -249,6 +249,8 @@ void countCompounds(LayoutStyles* c, const PrLayoutLength& length, uint32_t delt
 void countCompounds(LayoutStyles* c, const PrLayoutBoxStyle& box, uint32_t delta) {
     if (box.position == PrLayoutPosition_Sticky)
         c->stickyGroups += delta;
+    if (box.continueMode != PrLayoutContinue_Normal)
+        c->clampGroups += delta;
     if (box.display == PrLayoutDisplay_PageMargin)
         c->pageMarginGroups += delta;
     const PrLayoutLength* sizes[] = {
@@ -311,7 +313,8 @@ void countCompounds(LayoutStyles* c, const PrLayoutCompositingStyle& compositing
 void countCompounds(LayoutStyles* c, const PrLayoutFlexStyle& flex, uint32_t delta) {
     // A basis may be content, and a gap may be normal; no other length may be either.
     PR_ASSERT(flex.basis.bits == prLayoutLengthContent().bits || layoutLengthIsAuto(flex.basis) ||
-        layoutLengthIsContentBased(flex.basis) || prLayoutWordKind(flex.basis.bits) < PrLayoutWordKind_Number ||
+        layoutLengthIsStretch(flex.basis) || layoutLengthIsContentBased(flex.basis) ||
+        prLayoutWordKind(flex.basis.bits) < PrLayoutWordKind_Number ||
         prLayoutWordKind(flex.basis.bits) == PrLayoutWordKind_Compound);
     layoutCompoundsCount(&c->compounds, flex.basis.bits, delta);
     const PrLayoutLength gaps[] = {flex.rowGap, flex.columnGap};
@@ -407,8 +410,7 @@ bool covered(const LayoutTable<T>& table) {
 // `index` as layout reads it (LayoutStyles::usedBox), making room for it.
 void writeUsedBox(LayoutStyles* styles, uint32_t index) {
     while (styles->usedBox.count * kLayoutTableBlock <= index)
-        styles->usedBox.push(
-            static_cast<PrLayoutBoxStyle*>(prMemoryAlloc(sizeof(PrLayoutBoxStyle) * kLayoutTableBlock)));
+        styles->usedBox.push(allocArray<PrLayoutBoxStyle>(kLayoutTableBlock));
     PrLayoutBoxStyle& used = styles->usedBox.data[index / kLayoutTableBlock][index % kLayoutTableBlock];
     used = layoutTableAt(styles->box, index);
     // Without a ratio there is nothing to snap to. Setting the ratio writes every used box again.
@@ -759,6 +761,7 @@ void layoutStylesDestroy(LayoutStyles* PR_NULLABLE styles) {
     layoutBackgroundsReset(&c->backgrounds);
     layoutEffectListsReset(&c->effectLists);
     layoutGridTemplatesReset(&c->grids);
+    atomTableReset(&c->strings);
     layoutCompoundsReset(&c->compounds);
     c->fontSets.reset();
     prMemoryFree(c);
@@ -903,8 +906,14 @@ PrLayoutName prLayoutNameIntern(PrLayoutTree* tree, PrStringView name) {
     return layoutGridTemplatesInternName(&tree->styles->grids, name);
 }
 
+PrLayoutString prLayoutStringIntern(PrLayoutTree* tree, PrStringView text) {
+    return atomTableAdd(&tree->styles->strings, text) + 1;
+}
+
 PrLayoutFontStyle prLayoutFontStyleDefault(void) {
     PrLayoutFontStyle font{};
+    font.hyphenateLimitLines = 255;
+    font.hyphenateLimitZone = prLayoutLengthPx(0);
     font.lineHeight = prLayoutLineHeightNormal();
     font.textIndent = prLayoutLengthPx(0);
     font.textAlignLast = PrLayoutTextAlign_Auto;
@@ -1073,22 +1082,6 @@ void prLayoutPainterRetain(PrLayoutPainter painter) {
 void prLayoutPainterRelease(PrLayoutPainter painter) {
     if (painter.release != nullptr)
         painter.release(painter.context);
-}
-
-PrLayoutPainter prLayoutPainterHostTexture(PrDrawHostTexture* texture) {
-    return PrLayoutPainter{
-        .context = texture,
-        .paint = [](void* PR_NULLABLE context, PrVec2 extent, PrDrawList* list) {
-            PrRect box{0, 0, extent.x, extent.y};
-            PrDrawSource source = prDrawSourceHostTexture(list, static_cast<PrDrawHostTexture*>(context));
-            PrDrawBrush brush = prDrawBrushImage(source, box, PrDrawSampling_Linear);
-            prDrawListRect(list, box, {.brush = &brush});
-        },
-        .retain = [](void* PR_NULLABLE context) { prDrawHostTextureRetain(static_cast<PrDrawHostTexture*>(context)); },
-        .release = [](void* PR_NULLABLE context) {
-            prDrawHostTextureRelease(static_cast<PrDrawHostTexture*>(context));
-        },
-    };
 }
 
 PrLayoutGradient prLayoutGradientDefault(void) {
@@ -1394,7 +1387,13 @@ PrLayoutScrollStyle prLayoutScrollStyleRecord(const PrLayoutTree* tree, uint32_t
 }
 
 PrLayoutLength prLayoutLengthIntern(PrLayoutTree* tree, const PrLayoutCalcNode* nodes, uint32_t count) {
-    return layoutCompoundsIntern(&tree->styles->compounds, nodes, count);
+    return layoutCompoundsIntern(&tree->styles->compounds, PrLayoutSizeBasis_None, nodes, count);
+}
+
+PrLayoutLength prLayoutLengthInternSize(PrLayoutTree* tree, PrLayoutSizeBasis basis, const PrLayoutCalcNode* nodes,
+        uint32_t count) {
+    PR_ASSERT(basis != PrLayoutSizeBasis_None && basis < PrLayoutSizeBasis_Count);
+    return layoutCompoundsIntern(&tree->styles->compounds, basis, nodes, count);
 }
 
 PrLayoutUnit prLayoutLengthResolve(const PrLayoutTree* tree, PrLayoutLength length, PrLayoutUnit base) {

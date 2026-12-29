@@ -234,6 +234,11 @@ enum {
     // production matched. The value of a property holds no such node.
     PrCssValueKind_Production,
 
+    // The computed value of a property whose names are tree-scoped references (css-shadow-1/#shadow-names), declared in
+    // a shadow tree. Its children are the value, whose names find what that tree defines, and then what the trees of
+    // its host define. A value declared in the document's tree, and a declared value, hold no such node.
+    PrCssValueKind_TreeScoped,
+
     PrCssValueKind_Count,
 };
 typedef uint8_t PrCssValueKind;
@@ -1536,6 +1541,12 @@ void prCssFontFaceSetClear(PrCssFontFaceSet* set);
 // Returns whether the set is loading or loaded.
 PrCssFontFaceSetLoadStatus prCssFontFaceSetStatus(const PrCssFontFaceSet* set);
 
+// Lays out the document's text that its presentation has yet to lay out since the text or its fonts changed, which
+// starts loading the faces that the text needs, and so switches the set to loading. A reader of the set's ready promise
+// calls it while the promise is fulfilled, so that the promise it reads waits for the fonts of the changes made before
+// it.
+void prCssFontFaceSetRequestFonts(PrCssFontFaceSet* set);
+
 // Writes true to `out` if every face that `font` matches has loaded (css-font-loading-3/#dom-fontfaceset-check).
 // Returns Syntax if `font` is not a value of the font property.
 PrStatus prCssFontFaceSetCheck(const PrCssFontFaceSet* set, PrStringView font, bool* out);
@@ -1947,8 +1958,7 @@ PrCssFontFaceSetLoadEvent* PR_NULLABLE prCssFontFaceSetLoadEventQuery(PrDomEvent
 
 // Creates a FontFaceSetLoadEvent of `type`, with one reference that the caller holds (prDomEventRelease). The event
 // holds its faces.
-PrCssFontFaceSetLoadEvent* prCssFontFaceSetLoadEventCreate(PrStringView type,
-    const PrCssFontFaceSetLoadEventInit* PR_NULLABLE init);
+PrCssFontFaceSetLoadEvent* prCssFontFaceSetLoadEventCreate(PrStringView type, const PrCssFontFaceSetLoadEventInit* init);
 
 // Writes the faces that the event names. Writes up to `capacity` of them to `items`, and returns the total count.
 uint32_t prCssFontFaceSetLoadEventFontFaces(PrCssFontFaceSetLoadEvent* event,
@@ -1988,8 +1998,8 @@ PrCssAnimationEvent* PR_NULLABLE prCssAnimationEventQuery(PrDomEvent* PR_NULLABL
 
 // Create a TransitionEvent or an AnimationEvent of `type`, with one reference that the caller holds
 // (prDomEventRelease).
-PrCssTransitionEvent* prCssTransitionEventCreate(PrStringView type, const PrCssAnimationEventInit* PR_NULLABLE init);
-PrCssAnimationEvent* prCssAnimationEventCreate(PrStringView type, const PrCssAnimationEventInit* PR_NULLABLE init);
+PrCssTransitionEvent* prCssTransitionEventCreate(PrStringView type, const PrCssAnimationEventInit* init);
+PrCssAnimationEvent* prCssAnimationEventCreate(PrStringView type, const PrCssAnimationEventInit* init);
 
 // Return the property that the transition animates, or the animation's name
 // (css-transitions-1/#interface-transitionevent-attributes, css-animations-1/#interface-animationevent-attributes).

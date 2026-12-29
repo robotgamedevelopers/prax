@@ -7,14 +7,19 @@
 #include "apps/browser/tab.h"
 
 #include "pr/array.h"
+#include "pr/assert.h"
 #include "pr/css_presentation.h"
 #include "pr/dom.h"
 #include "pr/draw_select.h"
 #include "pr/html.h"
+#include "pr/html_pdf.h"
+#include "pr/html_print.h"
+#include "pr/layout_page.h"
 #include "pr/locale_id.h"
 #include "pr/min_max.h"
 #include "pr/print.h"
 #include "pr/string.h"
+#include "pr/texture_cache.h"
 #include "pr/time.h"
 
 #include "apps/browser/address.h"
@@ -26,9 +31,6 @@ namespace {
 // How long the page's thread runs the pages' due tasks at a time, in milliseconds, so that a long load renders as it
 // goes.
 constexpr double kTaskBudget = 8;
-
-// The approximate duration of each job of the layout thread, in milliseconds.
-constexpr double kJobBudget = 10;
 
 // The most closed tabs that can reopen.
 constexpr size_t kMaxClosed = 20;
@@ -64,7 +66,7 @@ void closeWindow(void* context, PrHtmlPage*);
 // Returns the host of a tab's page, before the script engine takes it. The tab's iframes share its session history.
 PrHtmlHost pageHost(Tab& tab) {
     Browser& b = *tab.browser;
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(nullptr);
     host.context = &tab;
     host.fetcher = b.fetcher;
     host.frame = frameHost;
@@ -86,54 +88,38 @@ PrHtmlHost pageHost(Tab& tab) {
     return host;
 }
 
+PrHtmlHost printHost(Tab& tab);
+
+// Gives the page of an iframe of a tab's print the host that the print's page has.
+void printFrameHost(void* context, PrHtmlPage*, PrHtmlHost* child) {
+    *child = printHost(*static_cast<Tab*>(context));
+}
+
+// Returns the host of a tab's print, before the script engine takes it: as the tab's page has, but presented by the
+// prints' renderer in memory, with its images in that renderer's cache. The print is a page that nobody sees or hears,
+// with a session history of its own, which opens no windows and plays no sound.
+PrHtmlHost printHost(Tab& tab) {
+    Browser& b = *tab.browser;
+    PrHtmlHost host = pageHost(tab);
+    host.frame = printFrameHost;
+    host.openWindow = nullptr;
+    host.closeWindow = nullptr;
+    host.mixer = nullptr;
+    host.renderer = b.printRenderer;
+    host.textures = b.printTextures;
+    host.sessionHistory = nullptr;
+    return host;
+}
+
 PrHtmlVisibility visibilityOf(bool shown) {
     return shown ? PrHtmlVisibility_Visible : PrHtmlVisibility_Hidden;
 }
 
 void navigate(Tab& tab, const String& url) {
     tab.pending = url;
-    tab.loadStarted = prTimePerfNow();
+    tab.loadStarted = prClockNow(tab.browser->clock);
     if (prHtmlPageNavigate(tab.page, url) != PrStatus_Ok)
         printError("browser: cannot navigate to {}\n", url);
-}
-
-// Prints, under --trace, what a tab's view did with its jobs, and how long a viewport's changes took to settle.
-void traceUpdate(void* PR_NULLABLE context, const PrHtmlViewUpdate* update) {
-    Tab& tab = *static_cast<Tab*>(context);
-    double now = prTimeMonotonicMilliseconds();
-    if (update->extent.x != tab.traceExtent.x || update->extent.y != tab.traceExtent.y) {
-        printError("[{:.3f}] page sees viewport {:.0f}x{:.0f}\n", now / 1000, update->extent.x, update->extent.y);
-        tab.traceExtent = update->extent;
-        if (tab.traceResized == 0)
-            tab.traceResized = now;
-    }
-    if (update->committed) {
-        bool stale = update->committedExtent.x != update->extent.x || update->committedExtent.y != update->extent.y;
-        printError("[{:.3f}] job done at {:.0f}x{:.0f}{} in {:.1f} ms: {} blocks laid out, {} reused, {} lines broken; "
-            "frames {} blocks\n", now / 1000, update->committedExtent.x, update->committedExtent.y,
-            stale ? " (stale)" : "", update->committedMillis, update->layout.blocksLaidOut, update->layout.blocksReused,
-            update->layout.linesBroken, update->framesBlocks);
-        if (tab.traceResized != 0 && stale)
-            ++tab.traceStale;
-    }
-    if (update->started) {
-        PrStringView view = update->startedForView ? " view" : "";
-        PrStringView page = update->startedForPage ? " page" : "";
-        PrStringView frames = update->startedForFrames != 0 ? " frames" : "";
-        printError("[{:.3f}] job start at {:.0f}x{:.0f} for{}{}{} ({}), prepared in {:.1f} ms: {} elements styled, {} "
-            "animated; frames {} styled, {} animated\n", now / 1000, update->extent.x, update->extent.y, view, page,
-            frames, update->startedForFrames, update->startMillis, update->style.elementsStyled,
-            update->style.elementsAnimated, update->framesStyled, update->framesAnimated);
-        if (tab.traceResized != 0)
-            ++tab.traceJobs;
-    }
-    if (update->current && tab.traceResized != 0) {
-        printError("[{:.3f}] viewport settled {:.1f} ms after it changed: {} jobs, {} stale\n", now / 1000,
-            now - tab.traceResized, tab.traceJobs, tab.traceStale);
-        tab.traceResized = 0;
-        tab.traceJobs = 0;
-        tab.traceStale = 0;
-    }
 }
 
 // Returns a new tab, which shows `url` once its page opens, or the start page if `url` is empty.
@@ -160,14 +146,7 @@ void openPage(Browser& b, Tab& tab, const PrAppFrame& window, bool shown, const 
     prHtmlPageSetUserPreferences(tab.page, &window.preferences);
     prHtmlPageSetLanguages(tab.page, b.languages);
     prHtmlPageSetVisibility(tab.page, visibilityOf(shown));
-    PrHtmlViewDesc view{
-        .page = tab.page,
-        .compositor = b.compositor,
-        .embed = tabId(tab),
-        .jobBudget = kJobBudget,
-        .updated = b.trace ? traceUpdate : nullptr,
-        .updatedContext = &tab,
-    };
+    PrHtmlViewDesc view{.page = tab.page, .compositor = b.compositor, .embed = tabId(tab)};
     PrHtmlView* made = prHtmlViewCreate(&view);
     prHtmlViewSetWindow(made, b.window);
     tab.view.store(made);
@@ -186,7 +165,7 @@ PrHtmlPage* PR_NULLABLE openWindow(void* context, PrHtmlPage*, const PrHtmlWindo
         return nullptr;
     Tab* tab = newTab(b, prHtmlWindowOpeningUrl(opening));
     tab->pending = tab->info.url;
-    tab->loadStarted = prTimePerfNow();
+    tab->loadStarted = prClockNow(b.clock);
     PrAppFrame window = b.pageFrame;
     window.extent = prHtmlPageLayoutExtent(opener.page);
     openPage(b, *tab, window, false, opening);
@@ -206,8 +185,15 @@ void closeWindow(void* context, PrHtmlPage*) {
     browserWantFrame(*tab.browser, frameCauseBit(FrameCause_Tab));
 }
 
-// Frees a tab's view, page and session history. The engine's realm for the page goes with the page.
+// Cancels the tab's print if it is not ready yet.
+void cancelPrint(Tab& tab) {
+    prHtmlPrintJobDestroy(tab.printJob);
+    tab.printJob = nullptr;
+}
+
+// Frees a tab's print, view, page and session history. The engine's realm for each page goes with the page.
 void closePage(Tab& tab) {
+    cancelPrint(tab);
     prHtmlViewDestroy(tab.view.exchange(nullptr));
     prHtmlPageDestroy(tab.page);
     prHtmlSessionHistoryDestroy(tab.history);
@@ -236,6 +222,8 @@ enum {
     TaskKind_Visit,
     TaskKind_Forget,
     TaskKind_Print,
+    TaskKind_GoToPage,
+    TaskKind_GoTo,
     TaskKind_Languages,
     TaskKind_TimeZone,
     TaskKind_Shutdown,
@@ -254,40 +242,89 @@ struct TabTask {
     bool shown = false;                   // Open, Show: true if the tab is the active one
     PrTimeZone zone = kPrTimeZoneMissing; // TimeZone: the local zone
 
-    // Print: the file to write the document to.
+    // Print: the file to write the document to, and whether the document is written for archiving.
     PrAppDataSource file = kPrAppDataSourceNone;
+    bool archival = false;
+
+    // GoToPage, GoTo: the PDF that the window's thread saw the tab's viewer show, which the move is for, and the index
+    // of the page or the destination to move to.
+    PdfRef pdf;
+    uint32_t page = 0;
+    PrPdfDestination destination{};
 };
 
-// Prints the tab's document for tabPrint, on the page's thread, and publishes it for the window's thread to save.
-void printPage(Browser& b, Tab& tab, PrAppDataSource file) {
-    PrHtmlView* view = tab.view.load();
-    if (view == nullptr)
-        return;
-    PrLayoutPageBox paper = prLayoutPageBoxDefault();
-    prHtmlViewSetPaged(view, &paper, 0);
-    prHtmlViewPageCount(view);
-    PrDrawWriterOptions options = prDrawWriterOptionsDefault();
-    options.compress = b.compress;
-    options.images = b.images;
-    // The writer rasterizes what its format cannot express with the renderer that presents the pages, and reads the
-    // pages' textures from that renderer's device.
-    options.rasterizer = b.renderer;
-    options.tasks = b.workers;
-    PrDrawWriter* writer = nullptr;
-    Array<uint8_t> bytes;
-    bool ok = prDrawWriterCreate(PrDrawWriterBackend_Pdf, &options, &writer) == PrStatus_Ok &&
-        prHtmlViewWriteDocument(view, writer, [](void* PR_NULLABLE context, uint32_t, PrByteView data) {
-            static_cast<Array<uint8_t>*>(context)->append(data);
-        }, &bytes, nullptr);
-    prDrawWriterDestroy(writer);
-    prHtmlViewSetPaged(view, nullptr, 0);
+// Returns a copy of `string`, and releases it.
+String taken(PrRawString string) {
+    String copy = prRawStringView(&string);
+    prRawStringReset(&string);
+    return copy;
+}
+
+// Publishes how the tab's print ended, with the document's bytes, for the window's thread to save to `file`.
+void publishPrint(Browser& b, Tab& tab, PrAppDataSource file, PrStatus status, Array<uint8_t> bytes) {
     prMutexLock(&tab.mutex);
     tab.printBytes = move(bytes);
     tab.printFile = file;
-    tab.printOk = ok;
+    tab.printStatus = status;
     tab.printed = true;
     prMutexUnlock(&tab.mutex);
     browserWantFrame(b, frameCauseBit(FrameCause_Tab));
+}
+
+// Appends what a writer writes to the bytes that `context` points to (PrDrawWriterWriteFn).
+void appendBytes(void* PR_NULLABLE context, uint32_t, PrByteView data) {
+    static_cast<Array<uint8_t>*>(context)->append(data);
+}
+
+// Writes the tab's print as a PDF once it is ready, and publishes it (PrHtmlPrintJobReadyFn). The print is done with,
+// so the images that only it drew may leave the cache.
+void printReady(void* PR_NULLABLE context, PrHtmlPrintJob* job, PrStatus status) {
+    Tab& tab = *static_cast<Tab*>(context);
+    Browser& b = *tab.browser;
+    Array<uint8_t> bytes;
+    if (status == PrStatus_Ok) {
+        PrDrawWriterOptions options = prDrawWriterOptionsDefault();
+        options.compress = b.compress;
+        options.images = b.images;
+        // The writer rasterizes what PDF cannot express with the renderer that presents the print, which renders in
+        // memory, and reads the print's textures in place on its device.
+        options.rasterizer = b.printRenderer;
+        options.tasks = b.workers;
+        options.archival = tab.printArchival;
+        PrDrawWriter* writer = nullptr;
+        status = prDrawWriterCreate(PrDrawWriterBackend_Pdf, &options, &writer);
+        if (status == PrStatus_Ok && !prHtmlPrintJobWrite(job, writer, appendBytes, &bytes))
+            status = PrStatus_InvalidState;
+        prDrawWriterDestroy(writer);
+    }
+    PR_ASSERT(tab.printJob == job);
+    cancelPrint(tab);
+    prTextureCacheTrim(b.printTextures);
+    publishPrint(b, tab, tab.printing, status, move(bytes));
+}
+
+// Starts the print for tabPrint, on the page's thread: a fresh load of the URL of the tab's document, which a new print
+// replaces if it is not ready yet. The print publishes the document once it is ready (printReady).
+void startPrint(Browser& b, Tab& tab, PrAppDataSource file, bool archival) {
+    cancelPrint(tab);
+    tab.printing = file;
+    tab.printArchival = archival;
+    PrDomDocument* document = prHtmlWindowDocument(prHtmlPageWindow(tab.page));
+    String url = taken(prDomDocumentUrl(document));
+    PrHtmlHost host = printHost(tab);
+    PrHtmlHost scripted = prHtmlJsEngineHost(b.engine, &host, true);
+    PrHtmlPrintJobDesc desc{
+        .host = &scripted,
+        .url = url,
+        .paper = prLayoutPageBoxDefault(),
+        .preferences = &b.pageFrame.preferences,
+        .languages = b.languages,
+        .ready = printReady,
+        .readyContext = &tab,
+    };
+    PrStatus status = prHtmlPrintJobCreate(&desc, &tab.printJob);
+    if (status != PrStatus_Ok)
+        publishPrint(b, tab, file, status, Array<uint8_t>());
 }
 
 void runTask(void* PR_NULLABLE context) {
@@ -316,8 +353,20 @@ void runTask(void* PR_NULLABLE context) {
                 linksChanged(b);
             break;
         case TaskKind_Print:
-            printPage(b, *task->tab, task->file);
+            startPrint(b, *task->tab, task->file, task->archival);
             break;
+        case TaskKind_GoToPage:
+        case TaskKind_GoTo: {
+            // A move is for the PDF that the chrome showed, and is dropped if the tab's document has moved on since.
+            PrHtmlPdfViewer* viewer = prHtmlWindowPdfViewer(prHtmlPageWindow(task->tab->page));
+            if (viewer == nullptr || prHtmlPdfViewerPdf(viewer) != task->pdf.get())
+                break;
+            if (task->kind == TaskKind_GoToPage)
+                prHtmlPdfViewerGoToPage(viewer, task->page);
+            else
+                prHtmlPdfViewerGoTo(viewer, &task->destination);
+            break;
+        }
         case TaskKind_Forget:
             if (task->url.isEmpty())
                 b.visitedUrls.clear();
@@ -335,9 +384,12 @@ void runTask(void* PR_NULLABLE context) {
             prHtmlJsEngineSetTimeZone(b.engine, task->zone);
             break;
         case TaskKind_Shutdown:
-            // The engine goes before the pages, since its objects' finalizers reach the pages' windows.
-            for (Tab* tab : b.open)
+            // The engine goes before the pages, since its objects' finalizers reach the pages' windows. The prints that
+            // are not ready go first, with their pages.
+            for (Tab* tab : b.open) {
+                cancelPrint(*tab);
                 prHtmlViewDestroy(tab->view.exchange(nullptr));
+            }
             prHtmlJsEngineDestroy(b.engine);
             b.engine = nullptr;
             for (Tab* tab : b.open) {
@@ -353,13 +405,6 @@ void runTask(void* PR_NULLABLE context) {
 
 void post(Browser& b, TabTask* task) {
     prDomAgentPost(b.agent, runTask, task);
-}
-
-// Returns a copy of `string`, and releases it.
-String taken(PrRawString string) {
-    String copy = prRawStringView(&string);
-    prRawStringReset(&string);
-    return copy;
 }
 
 // Returns what the chrome shows of a tab's page now. While the navigation that the window asked for waits for its
@@ -381,21 +426,26 @@ TabInfo infoOf(Tab& tab) {
     info.canGoForward = index + 1 < length;
     if (const PrHtmlView* view = tab.view.load())
         info.output = prHtmlViewOutput(view);
+    if (const PrHtmlPdfViewer* viewer = prHtmlWindowPdfViewer(prHtmlPageWindow(tab.page))) {
+        info.pdf = PdfRef(prHtmlPdfViewerPdf(viewer));
+        info.pdfPage = prHtmlPdfViewerCurrentPage(viewer);
+    }
     return info;
 }
 
-// Prints how long a navigation took to settle, once its document is complete and the last scene shows all of it. Until
-// then, background work takes turns with input on the page's thread and the layout thread.
+// Prints how long a navigation took to settle, once its document is complete and the last frame shows all of it. Until
+// then, the load's tasks take turns with input and rendering updates on the page's thread.
 void reportLoad(Tab& tab, const TabInfo& info) {
-    if (tab.loadStarted.ticks == 0 || info.loading)
+    if (prClockTimeIsNone(tab.loadStarted) || info.loading)
         return;
     PrDomDocument* document = prHtmlWindowDocument(prHtmlPageWindow(tab.page));
     const PrCssPresentation* presentation = prHtmlPagePresentation(tab.page);
     if (prHtmlDocumentReadyState(document) != PrHtmlDocumentReadyState_Complete || presentation == nullptr ||
-            prCssPresentationIsBusy(presentation) || !prCssPresentationIsCurrent(presentation))
+            prHtmlPageRendersNext(tab.page))
         return;
-    printError("browser: {} settled in {:.2f} s\n", info.url, prTimePerfSeconds(tab.loadStarted, prTimePerfNow()));
-    tab.loadStarted = PrTimePerf{};
+    double seconds = prClockElapsed(tab.browser->clock, tab.loadStarted) / 1000;
+    printError("browser: {} settled in {:.2f} s\n", info.url, seconds);
+    tab.loadStarted = prClockTimeNone();
 }
 
 // Publishes what changed of each open tab since the last run, and asks the window for a frame to show it.
@@ -427,7 +477,7 @@ void publish(Browser& b) {
 
 // Writes the history to its file, if the platform names a data directory to keep it in.
 void saveHistory(const Browser& b) {
-    if (!b.historyPath.isEmpty() && !historySave(b.historyPath, b.history))
+    if (!b.historyPath.isEmpty() && !historySave(b.files, b.historyPath, b.history))
         printError("browser: cannot save the history to {}\n", b.historyPath);
 }
 
@@ -440,7 +490,7 @@ void record(Browser& b, Tab& tab) {
         return;
     if (info.url != tab.recorded) {
         tab.recorded = info.url;
-        historyRecord(&b.history, info.url, info.title, prTimeSystemNow());
+        historyRecord(&b.history, info.url, info.title, prClockSystemNow(b.clock));
         post(b, new TabTask{.browser = &b, .tab = nullptr, .kind = TaskKind_Visit, .url = info.url});
     } else if (!historySetTitle(&b.history, info.url, info.title)) {
         return;
@@ -467,9 +517,13 @@ void adoptOpened(Browser& b, Tab& tab) {
 }
 
 // Saves what a tab's print made to the file that its Save dialog answered, or says why it cannot.
-void savePrint(Browser& b, Array<uint8_t> bytes, PrAppDataSource file, bool ok) {
-    if (!ok) {
-        printError("browser: the page has no rendering to print\n");
+void savePrint(Browser& b, Array<uint8_t> bytes, PrAppDataSource file, PrStatus status) {
+    if (status == PrStatus_Io) {
+        printError("browser: the page did not load to print\n");
+        return;
+    }
+    if (status != PrStatus_Ok) {
+        printError("browser: the page cannot be printed: {}\n", prStatusName(status));
         return;
     }
     Saving* saving = new Saving{move(bytes)};
@@ -574,8 +628,28 @@ void tabTraverse(Tab& tab, int32_t delta) {
         prHtmlViewPostTraverse(view, delta);
 }
 
-void tabPrint(Browser& b, Tab& tab, PrAppDataSource file) {
-    post(b, new TabTask{.browser = &b, .tab = &tab, .kind = TaskKind_Print, .file = file});
+void tabGoToPage(Browser& b, Tab& tab, uint32_t index) {
+    if (!tab.info.pdf || index >= prPdfDocumentPageCount(tab.info.pdf.document()))
+        return;
+    tab.info.pdfPage = index;
+    post(b, new TabTask{.browser = &b, .tab = &tab, .kind = TaskKind_GoToPage, .pdf = tab.info.pdf, .page = index});
+}
+
+void tabGoTo(Browser& b, Tab& tab, const PrPdfDestination& destination) {
+    if (!tab.info.pdf || destination.page >= prPdfDocumentPageCount(tab.info.pdf.document()))
+        return;
+    tab.info.pdfPage = destination.page;
+    post(b, new TabTask{
+        .browser = &b,
+        .tab = &tab,
+        .kind = TaskKind_GoTo,
+        .pdf = tab.info.pdf,
+        .destination = destination,
+    });
+}
+
+void tabPrint(Browser& b, Tab& tab, PrAppDataSource file, bool archival) {
+    post(b, new TabTask{.browser = &b, .tab = &tab, .kind = TaskKind_Print, .file = file, .archival = archival});
 }
 
 bool tabsRefresh(Browser& b) {
@@ -596,11 +670,11 @@ bool tabsRefresh(Browser& b) {
         bool printed = tab->printed;
         Array<uint8_t> printBytes = move(tab->printBytes);
         PrAppDataSource printFile = tab->printFile;
-        bool printOk = tab->printOk;
+        PrStatus printStatus = tab->printStatus;
         tab->printed = false;
         prMutexUnlock(&tab->mutex);
         if (printed)
-            savePrint(b, move(printBytes), printFile, printOk);
+            savePrint(b, move(printBytes), printFile, printStatus);
         if (taken)
             record(b, *tab);
         changed = changed || taken;

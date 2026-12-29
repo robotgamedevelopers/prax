@@ -14,7 +14,7 @@ target_link_libraries(pr_lottie PUBLIC prax::texture prax::draw prax::text prax:
                                 PRIVATE prax::core_cpp prax::zip prax::path prax::geom prax::unicode prax::json prax::color
                                         prax::locale)
 target_sources(pr_lottie PRIVATE src/lottie_expression.cpp)
-target_link_libraries(pr_lottie PRIVATE prax::js)
+target_link_libraries(pr_lottie PRIVATE prax::clock prax::js)
 
 if (PR_DEVELOP)
     pr_module_tests(lottie
@@ -24,8 +24,9 @@ if (PR_DEVELOP)
     )
     target_link_libraries(lottie_tests PRIVATE prax::compress_select prax::image_select prax::draw
                                                prax::font prax::path)
-    target_link_libraries(lottie_tests PRIVATE prax::text_kb)
+    target_link_libraries(lottie_tests PRIVATE prax::text_builtin)
     target_link_libraries(lottie_tests PRIVATE harness_textures)
+    target_link_libraries(lottie_tests PRIVATE test_files)
     target_compile_definitions(lottie_tests PRIVATE PR_FONTS_DIR="${PR_TEST_FONTS_DIR}")
     target_sources(lottie_tests PRIVATE tests/test_lottie_expression.cpp)
 endif()

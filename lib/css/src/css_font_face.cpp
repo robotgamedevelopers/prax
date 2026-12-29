@@ -55,7 +55,7 @@ CssDeclaredName reflected(uint32_t descriptor) {
 // Returns the font of the first face of the file in `blob`, which the font retains, or null if the bytes are not a font
 // that the engine reads. `compress` decompresses a WOFF file, whose font holds the decoded file instead. If `compress`
 // is null, a WOFF file is not read.
-const PrFont* PR_NULLABLE fontOf(PrBlob* blob, const PrCompressCodecSet* PR_NULLABLE compress) {
+const PrFont* PR_NULLABLE fontOf(const PrBlob* blob, const PrCompressCodecSet* PR_NULLABLE compress) {
     PrByteView bytes = prBlobBytes(blob);
     bool woff = bytes.size >= 4 && bytes.data[0] == 'w' && bytes.data[1] == 'O' && bytes.data[2] == 'F';
     const PrFont* font = nullptr;
@@ -111,14 +111,7 @@ CssDeclarationBlock* writableBlockOf(PrCssFontFace* face) {
 
 // Returns the family that the face names, unquoted, or the null string if it names none.
 PrRawString faceFamily(const PrCssFontFace* face) {
-    PrTextBuffer text = {};
-    cssSerializePropertyValue(&text, blockOf(face), cssDescriptorDeclaredName(PrCssDescriptor_FontFaceFontFamily));
-    RawArray<PrRawString> names;
-    familyNames(prTextBufferView(&text), &names);
-    prTextBufferReset(&text);
-    PrRawString family = names.count == 1 ? prRawStringClone(&names.data[0]) : prRawStringNull();
-    resetNames(&names);
-    return family;
+    return cssFontFaceBlockFamily(blockOf(face));
 }
 
 // Returns the URL that the face's relative url()s resolve against (css-values-4/#relative-urls). This is the URL of the
@@ -169,8 +162,8 @@ void sourceRequests(PrCssFontFace* face, PrDomDocument* document, RawArray<PrRaw
     prTextBufferReset(&text);
 }
 
-// Appends the CSS-connected faces of the rules of `list`, and of the lists nested in them, in order. A face in a
-// conditional group rule is left out, because the cascade decides whether its condition holds.
+// Appends the CSS-connected faces of the rules of `list`, and of the lists nested in them, in order. A face in an
+// @media or @supports rule is left out, because the cascade decides whether its condition holds.
 void connectedRules(PrCssRuleList* list, RawArray<PrCssFontFace* PR_NONNULL>* out);
 
 void connectedFaces(PrCssStyleSheet* sheet, RawArray<PrCssFontFace* PR_NONNULL>* out) {
@@ -188,7 +181,8 @@ void connectedRules(PrCssRuleList* list, RawArray<PrCssFontFace* PR_NONNULL>* ou
             out->push(cssFontFaceOfRule(cssRuleListItem(list, i)));
         } else if (data->atRule == CssAtRule_Import && data->imported != nullptr) {
             connectedFaces(cssImportRuleSheet(cssRuleListItem(list, i)), out);
-        } else if (data->atRule == CssAtRule_Layer && data->block) {
+        } else if ((data->atRule == CssAtRule_Layer && data->block) || data->atRule == CssAtRule_Container) {
+            // A container query does not constrain the global rules in it (css-conditional-5/#container-rule).
             connectedRules(&cssRuleListItem(list, i)->cssRules, out);
         }
     }
@@ -204,8 +198,10 @@ void tellSetStatus(PrCssFontFaceSet* set) {
 
 // Fires the font load event `type` at the set (css-font-loading-3/#fire-a-font-load-event), naming `faces`.
 void fireLoadEvent(PrCssFontFaceSet* set, PrStringView type, const RawArray<PrCssFontFace* PR_NONNULL>* PR_NULLABLE faces) {
+    PrDomEventInit init = prDomEventInitDefault();
+    init.timeStamp = domDocumentNow(set->document);
     PrCssFontFaceSetLoadEvent* event =
-        domEventCreate<PrCssFontFaceSetLoadEvent>(type, prDomEventInitDefault(), PrDomEventKind_FontFaceSetLoad);
+        domEventCreate<PrCssFontFaceSetLoadEvent>(type, init, PrDomEventKind_FontFaceSetLoad);
     event->trusted = true;
     if (faces != nullptr)
         cssFontFaceSetLoadEventSetFaces(event, faces->data, faces->count);
@@ -223,6 +219,16 @@ void fireLoading(void* data) {
     domNodeRelease(document);
 }
 
+// Queues the task that fires `loading` at the set, if its document has a host to run it.
+void fireLoadingSoon(PrCssFontFaceSet* set) {
+    if (const DomDocumentHost* host = set->document->host) {
+        domNodeRetain(set->document);
+        host->queueTask(host->context, fireLoading, set, [](void* data) {
+            domNodeRelease(static_cast<PrCssFontFaceSet*>(data)->document);
+        });
+    }
+}
+
 // Called when a face of the set starts loading. The set switches to loading if it was loaded
 // (css-font-loading-3/#fontfaceset-pending-on-the-environment).
 void faceLoading(PrCssFontFaceSet* set, PrCssFontFace* face) {
@@ -231,12 +237,7 @@ void faceLoading(PrCssFontFaceSet* set, PrCssFontFace* face) {
             set->status = PrCssFontFaceSetLoadStatus_Loading;
             tellSetStatus(set);
         }
-        if (const DomDocumentHost* host = set->document->host) {
-            domNodeRetain(set->document);
-            host->queueTask(host->context, fireLoading, set, [](void* data) {
-                domNodeRelease(static_cast<PrCssFontFaceSet*>(data)->document);
-            });
-        }
+        fireLoadingSoon(set);
     }
     set->loading.push(face);
 }
@@ -247,7 +248,8 @@ bool pendingOnEnvironment(const PrCssFontFaceSet* set) {
     if (set->document->readiness != DomReadiness_Complete)
         return true;
     const CssRoot* style = cssDocumentRoot(set->document);
-    return style->presentationHooks != nullptr && style->presentationHooks->awaitsFontRequests(style->presentation);
+    return style->presentationHooks != nullptr && (style->presentationHooks->awaitsFontRequests(style->presentation) ||
+        style->presentationHooks->loadsFonts(style->presentation));
 }
 
 // Switches the set to loaded (css-font-loading-3/#switch-the-fontfaceset-to-loaded) once no face is loading and the
@@ -298,8 +300,7 @@ void forget(PrCssFontFaceSet* set, PrCssFontFace* face) {
 void setsOf(PrCssFontFace* face, PrDomDocument* document, RawArray<PrCssFontFaceSet* PR_NONNULL>* out) {
     out->append(face->sets.span());
     PrCssFontFaceSet* fonts = document->style != nullptr ? document->style->fonts : nullptr;
-    if (face->rule != nullptr && fonts != nullptr && fonts->faces.find(face) == kArrayMissing &&
-            cssFontFaceSetHas(fonts, face))
+    if (face->rule != nullptr && fonts != nullptr && !fonts->faces.contains(face) && cssFontFaceSetHas(fonts, face))
         out->push(fonts);
 }
 
@@ -520,7 +521,7 @@ bool dropLeft(PrCssFontFaceSet* set, const RawArray<PrCssFontFace* PR_NONNULL>& 
     RawArray<PrCssFontFace* PR_NONNULL>* lists[] = {&set->loading, &set->loaded, &set->failed};
     for (RawArray<PrCssFontFace* PR_NONNULL>* list : lists) {
         for (uint32_t i = 0; i < list->count;) {
-            if (faces.find(list->data[i]) != kArrayMissing) {
+            if (faces.contains(list->data[i])) {
                 ++i;
             } else {
                 wasLoading = wasLoading || list == &set->loading;
@@ -585,7 +586,7 @@ PrCssFontFace* cssFontFaceCreate(PrStringView family, PrStringView source, PrByt
     face->fromData = data.data != nullptr;
     if (face->fromData) {
         // The script's buffer is its own, so the font holds a copy.
-        PrBlob* copy = prBlobCopy(data);
+        const PrBlob* copy = prBlobCopy(data);
         face->font = fontOf(copy, compress);
         prBlobRelease(copy);
         // css-font-loading-3/#font-face-constructor: data that is not a font fails as a syntax error.
@@ -809,7 +810,7 @@ void cssFontFaceSetFaces(const PrCssFontFaceSet* set, RawArray<PrCssFontFace* PR
 bool cssFontFaceSetHas(const PrCssFontFaceSet* set, const PrCssFontFace* face) {
     RawArray<PrCssFontFace* PR_NONNULL> faces;
     cssFontFaceSetFaces(set, &faces);
-    bool found = faces.find(const_cast<PrCssFontFace*>(face)) != kArrayMissing;
+    bool found = faces.contains(face);
     faces.reset();
     return found;
 }
@@ -817,7 +818,7 @@ bool cssFontFaceSetHas(const PrCssFontFaceSet* set, const PrCssFontFace* face) {
 PrStatus cssFontFaceSetAdd(PrCssFontFaceSet* set, PrCssFontFace* face) {
     if (face->rule != nullptr)
         return PrStatus_NotAllowed;
-    if (set->faces.find(face) != kArrayMissing)
+    if (set->faces.contains(face))
         return PrStatus_Ok;
     cssFontFaceRetain(face);
     set->faces.push(face);
@@ -862,8 +863,9 @@ PrStatus cssFontFaceSetMatch(const PrCssFontFaceSet* set, PrStringView font, Raw
     if (cssIsCssWideKeyword(cssKeywordFromText(trimmed)))
         return PrStatus_Syntax;
     CssDeclarationBlock block = {};
+    // The font belongs to no element for its value to read.
     bool parsed = trimmed.size != 0 && cssDeclarationBlockSet(&block, cssPropertyDeclaredName(PrCssProperty_Font),
-        font, false, nullptr) != CssEditResult_Rejected;
+        font, false, nullptr) != CssEditResult_Rejected && !cssDeclarationBlockReadsElement(&block);
     PrTextBuffer families = {};
     if (parsed)
         cssSerializePropertyValue(&families, &block, cssPropertyDeclaredName(PrCssProperty_FontFamily));
@@ -899,12 +901,27 @@ void cssDocumentFontFaces(const PrDomDocument* document, RawArray<PrCssFontFace*
     const CssRoot* style = document->style;
     if (style == nullptr)
         return;
+    cssTreeFontFaces(style, out);
+    if (style->fonts != nullptr)
+        out->append(style->fonts->faces.span());
+}
+
+void cssTreeFontFaces(const CssRoot* style, RawArray<PrCssFontFace* PR_NONNULL>* out) {
     for (uint32_t i = 0; i < style->sheets.sheets.count; ++i)
         connectedFaces(style->sheets.sheets.data[i], out);
     for (uint32_t i = 0; i < style->adopted.count; ++i)
         connectedFaces(style->adopted.data[i], out);
-    if (style->fonts != nullptr)
-        out->append(style->fonts->faces.span());
+}
+
+PrRawString cssFontFaceBlockFamily(const CssDeclarationBlock* block) {
+    PrTextBuffer text = {};
+    cssSerializePropertyValue(&text, block, cssDescriptorDeclaredName(PrCssDescriptor_FontFaceFontFamily));
+    RawArray<PrRawString> names;
+    familyNames(prTextBufferView(&text), &names);
+    prTextBufferReset(&text);
+    PrRawString family = names.count == 1 ? prRawStringClone(&names.data[0]) : prRawStringNull();
+    resetNames(&names);
+    return family;
 }
 
 const PrFont* PR_NULLABLE cssFontFaceCachedFont(const PrCssFontFace* face, PrDomDocument* document) {
@@ -962,6 +979,15 @@ void cssFontsSourceSynced(PrDomDocument* document, const RawArray<PrCssFontFace*
     PrCssFontFaceSet* set = document->style != nullptr ? document->style->fonts : nullptr;
     if (set != nullptr)
         dropLeft(set, faces);
+}
+
+void cssFontsEnvironmentLoading(PrDomDocument* document) {
+    PrCssFontFaceSet* set = document->style != nullptr ? document->style->fonts : nullptr;
+    if (set == nullptr || set->status == PrCssFontFaceSetLoadStatus_Loading)
+        return;
+    set->status = PrCssFontFaceSetLoadStatus_Loading;
+    tellSetStatus(set);
+    fireLoadingSoon(set);
 }
 
 void cssFontsReadinessChanged(PrDomDocument* document) {

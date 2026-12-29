@@ -10,7 +10,9 @@
 #pragma once
 
 #include "pr/base.h"
+#include "pr/clock.h"
 #include "pr/string_view.h"
+#include "pr/text_geometry.h"
 #include "pr/undo.h"
 
 PR_ASSUME_NONNULL_BEGIN
@@ -205,14 +207,6 @@ bool prTextEditAnchorIsLive(const PrTextEditBuffer* buffer, PrTextEditAnchor anc
 // One user's selections in a buffer. Views of one buffer edit the same text and keep their own selections.
 typedef struct PrTextEditView PrTextEditView;
 
-// Which side of a position a caret stands on, if one offset has two places in what is shown, as at a soft wrap. A
-// downstream caret stands with the text after it, and an upstream caret with the text before it.
-enum {
-    PrTextEditAffinity_Downstream,
-    PrTextEditAffinity_Upstream,
-};
-typedef uint8_t PrTextEditAffinity;
-
 // The bytes between the anchor, where the selection started, and the caret, where it ends. The caret is at the anchor
 // if nothing is selected. Comparing the two gives the direction of the selection.
 typedef struct PrTextEditSelection {
@@ -224,7 +218,7 @@ typedef struct PrTextEditSelection {
     float goal;
     bool hasGoal;
 
-    PrTextEditAffinity affinity;
+    PrTextAffinity affinity;
 } PrTextEditSelection;
 
 // How a local transaction joins the history's last step. The caller says which run of edits a gesture belongs to, and
@@ -319,12 +313,12 @@ void prTextEditBufferSetHistory(PrTextEditBuffer* buffer, PrUndoHistory* PR_NULL
 // The part of its blink that a caret stands in.
 typedef struct PrTextEditCaretBlink {
     bool on;                        // true if the caret shows
-    double next;                    // when the caret next turns on or off, on the clock of the call's times
+    PrClockTime next;               // when the caret next turns on or off, on the clock of the call's times
 } PrTextEditCaretBlink;
 
-// The blink of a caret at `time`, in seconds, whose last move was at `activity`. It shows from the move, and through
-// any time before the move.
-PrTextEditCaretBlink prTextEditCaretBlinkAt(double activity, double time);
+// The blink of a caret at `time` whose last move was at `activity`, on one clock. It shows from the move, and through
+// any time before the move. A caret that never moved (an absent `activity`) blinks as one that moved at `time`.
+PrTextEditCaretBlink prTextEditCaretBlinkAt(PrClockTime activity, PrClockTime time);
 
 #if defined(__cplusplus)
 }

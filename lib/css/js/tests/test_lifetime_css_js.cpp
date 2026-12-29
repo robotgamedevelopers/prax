@@ -13,7 +13,11 @@
 #include "pr/string.h"
 #include "pr/webidl_js.h"
 
+#include "tools/harness/harness_clock.h"
+
 #include "tools/harness/test.h"
+
+using namespace harness;
 
 namespace pr_impl {
 
@@ -37,19 +41,17 @@ struct Page {
     PrDomJs* dom;
     PrCssJs* css;
 
-    explicit Page(PrStringView markup) : heap(prJsHeapCreate()), realm(prJsRealmCreate(heap, nullptr)), page(nullptr),
-            dom(nullptr), css(nullptr) {
-        PrHtmlHost host = prHtmlHostDefault();
-        host.context = realm;
-        host.microtask = [](void* PR_NULLABLE context, PrHtmlPage*, void (*run)(void* data), void (*drop)(void* data),
-                void* data) {
-            prJsRealmEnqueueJob(static_cast<PrJsRealm*>(context), run, drop, data);
-            return true;
-        };
+    explicit Page(PrStringView markup) : heap(prJsHeapCreate(manualClock())), realm(prJsRealmCreate(heap, nullptr)),
+            page(nullptr), dom(nullptr), css(nullptr) {
+        PrHtmlHost host = prHtmlHostDefault(manualClock());
         page = prHtmlPageCreate(&host);
         REQUIRE(prHtmlPageLoad(page, markup, "about:blank", nullptr) == PrStatus_Ok);
         prWebIdlJsBind(realm);
-        dom = prDomJsCreate(realm, prHtmlWindowDocument(prHtmlPageWindow(page)));
+        PrHtmlWindow* window = prHtmlPageWindow(page);
+        auto timeFromClock = [](void* context, PrClockTime time) {
+            return prHtmlPerformanceTimeFromClock(prHtmlWindowPerformance(static_cast<PrHtmlWindow*>(context)), time);
+        };
+        dom = prDomJsCreate(realm, prHtmlWindowDocument(window), timeFromClock, window);
         css = prCssJsCreate(dom);
         // No binding defines HTMLElement here, so Element takes the style that HTMLElement would.
         prCssJsDefineInlineStyle(css, "Element");
@@ -86,12 +88,18 @@ struct Page {
     }
 
     void settle() {
+        PrDomAgent* agent = prHtmlPageAgent(page);
         do {
-            while (prJsHeapRunJob(heap, nullptr)) {
-                if (prJsExceptionPending(heap))
-                    prJsExceptionTake(heap);
+            // The agent's microtasks and the heap's jobs each queue the other's.
+            prDomAgentPerformMicrotaskCheckpoint(agent);
+            while (prJsHeapJobsQueued(heap)) {
+                while (prJsHeapRunJob(heap, nullptr)) {
+                    if (prJsExceptionPending(heap))
+                        prJsExceptionTake(heap);
+                }
+                prDomAgentPerformMicrotaskCheckpoint(agent);
             }
-        } while (prDomAgentRunTask(prHtmlPageAgent(page)));
+        } while (prDomAgentRunTask(agent));
     }
 
     size_t liveAfter(PrStringView source) {

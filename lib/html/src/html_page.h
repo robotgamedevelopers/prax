@@ -36,6 +36,7 @@ struct PreparedScript;
 struct SvgPresentation;
 struct HtmlSvgImage;
 struct HtmlSvgImageVariants;
+struct HtmlView;
 
 // A header of a request or a response that a fetch keeps.
 struct HtmlFetchHeader {
@@ -67,7 +68,7 @@ struct HtmlFetch {
     bool answered;              // true once the response arrived, and a task of the window waits to use it
     bool cancelled;             // true once the script's fetch was cancelled, whose callback is then never called
     PrFetchInitiator initiator;
-    HtmlFetchAnchor anchor;
+    PrClockTime requested;      // the time on the window's clock at which the page asked for the fetch
 
     // The request, which the agent's thread writes before it posts the fetch to the loop.
     PrDomAgent* agent;
@@ -165,10 +166,17 @@ struct HtmlDocumentLoadPiece {
 // `lock` guards `dropped`. The loop posts a piece only while the load is not dropped, and holds the lock while it
 // posts. So once the page drops a load, the pieces already posted find no page, and none follows. A dropped load whose
 // fetch still runs is cancelled by a task on the loop. The page, the loop, and each piece in flight hold a reference,
-// and the last one frees the load.
+// and the last one frees the load. A POST resource (html/#post-resource): the body that the request for a navigation's
+// document sends with POST, and its Content-Type. A navigation without one requests its document with GET.
+struct HtmlPostResource {
+    PrRawString body;
+    PrRawString contentType;
+};
+
+// The fetch of the document that a navigation loads into a page, which the agent's thread and the fetcher's loop share.
 struct HtmlDocumentLoad {
     // The measurements of the fetch that the agent's thread has received, and what the navigation's entry reports.
-    HtmlFetchAnchor anchor;
+    PrClockTime requested;      // the time on the window's clock at which the page asked for the fetch
     PrFetchTiming timing;
     uint16_t responseStatus;
     PrRawString contentType;
@@ -180,9 +188,12 @@ struct HtmlDocumentLoad {
     PrFetchReferrerPolicy referrerPolicy;
     PrRawString sentReferrer;
 
+    HtmlPostResource* PR_NULLABLE post;     // what the request sends with POST, or null for GET
+
     PrHtmlPage* PR_NULLABLE page;           // the agent's side: null once the page no longer waits for the load
     PrDomAgent* agent;
     PrFetchNetwork* fetcher;
+    PrFetchDestination destination;            // Document, or that of the frame element whose page this is
     PrRawString url;                           // as the navigation asked for it, with its fragment
 
     // The serialized origin of the document that started the navigation, which the fetch is from, or the null string
@@ -220,7 +231,7 @@ struct HtmlAvailableImage {
     PrRawString url;
     DomCorsSettings cors;           // the CORS mode of the request
     bool crossOrigin;               // the response is CORS-cross-origin (html/#cors-cross-origin)
-    PrBlob* bytes;                  // the response's body, which the list retains
+    const PrBlob* bytes;            // the response's body, which the list retains
 };
 
 // A module of a window's module map (html/#module-map), by its index in the browsing context's modules.
@@ -284,6 +295,7 @@ struct HtmlPage {
     const HtmlFetch* PR_NULLABLE completingFetch; // the fetch whose callback is running
     PrRawString nextReferrer;                     // what the next startNavigation sends, or the null string for none
     PrFetchReferrerPolicy nextReferrerPolicy;
+    HtmlPostResource* PR_NULLABLE nextPost;       // what the next startNavigation sends with POST, or null for GET
 
     // The embedder policy of the document that started the navigation that the page commits next, which a document at a
     // URL of a local scheme inherits (html/#determining-navigation-params-policy-container).
@@ -328,9 +340,23 @@ struct HtmlPage {
     bool contentLoaded;         // true once the end has fired DOMContentLoaded
     bool loadEnded;             // true once the end of its document's load has run, whether or not it fired load
 
+    // Decides whether a navigation that a document of the page starts, to another document at the URL, goes ahead: a
+    // hyperlink that the user follows, a form that it submits, or a script that sets the location. Returning false
+    // leaves the page's document where it is. A navigation to a fragment of the same document, a traversal of the
+    // session history, and a javascript: URL do not ask. A page that the library makes for a purpose of its own sets
+    // it, as a mail page does (pr/html_mail.h), and the pages of its frames take it; null lets every navigation go
+    // ahead.
+    bool (*PR_NULLABLE intercept)(void* PR_NULLABLE context, PrStringView url);
+    void* PR_NULLABLE interceptContext;
+
     // True for a frame's initial about:blank (html/#is-initial-about:blank). Its load fires no event at the iframe,
     // which fires load when the iframe is inserted, or when the document that replaces it loads.
     bool initialBlank;
+
+    // Whether the page's browsing context has shown a document other than its initial about:blank, so that a document
+    // that commits replaces it (PrHtmlHost::documentCommitted). For a frame, that counts the documents of the pages
+    // that its container held before.
+    bool showedDocument;
 
     // The context's ongoing navigation (html/#ongoing-navigation): the source of its iframe, which its container's
     // document fetches while this initial about:blank stands, or a navigation that a task waits to run. The task runs
@@ -338,7 +364,7 @@ struct HtmlPage {
     bool awaitingSource;
     uint32_t pendingNavigation;   // the id of the navigation that waits for its task, or zero
     uint32_t insertionNavigation; // the javascript: navigation that the iframe's insertion began, or zero
-    uint32_t navigations;         // the ids that navigations have taken
+    uint32_t navigations;         // the ids that navigations and the navigations that forms plan have taken
 
     // The target name (html/#nav-target). An iframe's page takes it from the iframe's name attribute.
     PrRawString targetName;
@@ -374,6 +400,7 @@ struct HtmlPage {
     bool streamQueued;             // true if a task to parse more is queued
     bool streamSniffed;            // true once the charset of the input is known
     bool streamFlushed;            // true once the decoder has read the end of the input
+    bool streamPdf;                // true if the input is a PDF, which the PDF viewer reads once it has all arrived
 
     // The decoding of the bytes of a load (html/#the-input-byte-stream), and how certain the parse is of their charset.
     // The document's charset is the decoder's.
@@ -414,8 +441,13 @@ struct HtmlPage {
     PrCssPresentation* PR_NULLABLE presentation;    // the window document's presentation, if the host gives fonts
     SvgPresentation* PR_NULLABLE svg;               // what lib/svg keeps for the presentation
 
+    // The view that shows a top-level context's documents on a screen, which takes part in its window's rendering
+    // updates (html_view.h), or null if none does. A context has one view at most.
+    HtmlView* PR_NULLABLE view;
+
     // The display that the window is shown on and the user's preferences, which its media features describe and its
-    // frames take. A frame's preferred color scheme is its iframe element's instead (htmlPageFollowFrameScheme).
+    // frames take. A frame's preferred color scheme is the scheme that its iframe element uses instead, which the frame
+    // follows as its parent's layout gives it (css-color-adjust-1/#color-scheme-page).
     PrAppDisplay display;
     PrAppUserPreferences preferences;
 
@@ -436,6 +468,11 @@ struct HtmlPage {
     RawArray<HtmlPointer> pointers;
 
     RawArray<HtmlElementEvent> elementEvents;     // events for its document's embedded content, in the order queued
+
+    // The embed elements of its document that are potentially active but for not being rendered, each held, whose setup
+    // steps run once a rendering update finds them rendered (htmlPageRenderEmbeds).
+    RawArray<PrDomElement*> unrenderedEmbeds;
+
     RawArray<HtmlAvailableImage> availableImages; // the images of its document that an img shows at once
 
     // The image requests that wait for their microtask to fetch or to wait lazily (ImageRequest), each of which delays
@@ -459,9 +496,13 @@ PrStatus htmlDocumentOpen(PrDomDocument* document);
 PrStatus htmlDocumentWrite(PrDomDocument* document, PrStringView text);
 PrStatus htmlDocumentClose(PrDomDocument* document);
 
-// Appends to `out` the browsing contexts of the iframes of the context's window that show their content, in the order
-// in which the window holds them.
+// Appends to `out` the browsing contexts of the iframes of the context's window that show their content, in the
+// shadow-including tree order of their iframes.
 void htmlPageFrames(PrHtmlPage* page, RawArray<PrHtmlPage*>* out);
+
+// Runs the setup steps of each embed element of the page's document that waited to be rendered and now is, in a
+// rendering update (html/#concept-embed-active).
+void htmlPageRenderEmbeds(PrHtmlPage* page);
 
 // Returns the browsing context whose current document is `document`, or null for any other document.
 PrHtmlPage* PR_NULLABLE htmlDocumentPage(const PrDomDocument* document);
@@ -491,16 +532,21 @@ uint64_t htmlPageEmbed(const PrHtmlPage* page);
 // gone has.
 bool htmlWindowIsCompletelyLoaded(const PrHtmlWindow* window);
 
+// Returns a copy of `post`, or null for null. The caller frees it with htmlPostResourceDestroy, which frees a copy and
+// does nothing for null.
+HtmlPostResource* PR_NULLABLE htmlPostResourceCopy(const HtmlPostResource* PR_NULLABLE post);
+void htmlPostResourceDestroy(HtmlPostResource* PR_NULLABLE post);
+
 // Navigates the browsing context whose current window is `window` to the document at `url` (html/#navigate), through
 // its host, from a task. `source` is the window that starts the navigation, whose origin fetches the document, or null
 // for a traversal of the session history. A javascript: URL runs only if `source` has the origin of `window`. Any call
 // but a traversal replaces the ongoing navigation of the browsing context. The request for the document has the
-// referrer policy `referrerPolicy`, or the source document's if it is Default (fetch/#concept-request-referrer-policy).
-// Returns false, and does nothing, if the window is not its browsing context's current window or the host does not
-// navigate.
+// referrer policy `referrerPolicy`, or the source document's if it is Default (fetch/#concept-request-referrer-policy),
+// and sends `post` with POST if it is not null. Returns false, and does nothing, if the window is not its browsing
+// context's current window or the host does not navigate.
 bool htmlPageNavigate(PrHtmlWindow* window, const PrHtmlWindow* PR_NULLABLE source, PrStringView url,
     HtmlHistoryCommit commit = HtmlHistoryCommit_Push, uint32_t step = 0,
-    PrFetchReferrerPolicy referrerPolicy = PrFetchReferrerPolicy_Default);
+    PrFetchReferrerPolicy referrerPolicy = PrFetchReferrerPolicy_Default, const HtmlPostResource* PR_NULLABLE post = nullptr);
 
 // How the rules for choosing a navigable came to their choice (html/#the-rules-for-choosing-a-navigable).
 enum {
@@ -540,19 +586,13 @@ PrStatus htmlPageOpen(PrHtmlWindow* opener, PrHtmlWindow* source, PrStringView u
 // describes.
 void htmlPageClose(PrHtmlWindow* window, PrHtmlWindow* incumbent);
 
-// Sets the preferred color scheme of the browsing context of an iframe of `parent` to the scheme that the iframe uses
-// in the presentation of `parent`'s document, as of its last update (css-color-adjust-1/#color-scheme-page). Changes
-// nothing if the preference is already that scheme.
-void htmlPageFollowFrameScheme(PrHtmlPage* parent, PrHtmlPage* page);
-
-// The first half of prHtmlPresentationStart: brings the presentation's styles and boxes up to date, as
-// cssPresentationPrepareJob does, and then what the browsing context draws in the boxes. cssPresentationPostJob is the
-// second half.
-void htmlPresentationPrepareJob(PrCssPresentation* presentation, PrLayoutVec extent);
-
 // Brings a presentation up to date, as prHtmlPresentationUpdate does, with its styles in a viewport of `extent` and its
 // layout in a viewport of `viewport`, which differ for a printed document (htmlPageContainingExtent).
 bool htmlPresentationUpdate(PrCssPresentation* presentation, PrLayoutVec extent, PrLayoutVec viewport);
+
+// Loads a document from `source`, as prHtmlPageLoad does, without the microtask checkpoint that ends it, for a load
+// that the page's own work makes, as an iframe's.
+PrStatus htmlPageLoad(PrHtmlPage* page, PrStringView source, PrStringView url, const PrHtmlResponseHeaders* PR_NULLABLE headers);
 
 // Starts a load whose input arrives in pieces, as prHtmlPageBeginLoad does, without dropping the page's document load
 // (prHtmlPageNavigate), which calls it as its response arrives.
@@ -604,7 +644,7 @@ struct HtmlPageOptions {
 
 // Creates a page as prHtmlPageCreate does, with `options`. A null `options` creates the page of a top-level context in
 // a new group.
-PrHtmlPage* htmlPageCreate(const PrHtmlHost* PR_NULLABLE host, const HtmlPageOptions* PR_NULLABLE options);
+PrHtmlPage* htmlPageCreate(const PrHtmlHost* host, const HtmlPageOptions* PR_NULLABLE options);
 
 } // namespace pr_impl
 

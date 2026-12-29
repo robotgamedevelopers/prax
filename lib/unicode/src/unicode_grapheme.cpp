@@ -38,7 +38,7 @@ bool keeps(const PrUnicodeGraphemeState& look, PrUnicodeGraphemeBreak next, uint
         return true;                                                // GB9a
     if (before == PrUnicodeGraphemeBreak_Prepend)
         return true;                                                // GB9b
-    if (look.conjunct == 2 && prUnicodeIndicConjunctBreak(nextCodePoint) == PrUnicodeIndicConjunctBreak_Consonant)
+    if (look.linked && prUnicodeIndicConjunctBreak(nextCodePoint) == PrUnicodeIndicConjunctBreak_Consonant)
         return true;                                                // GB9c
     if (look.pictographicZwj && (prUnicodeFlags(nextCodePoint) & PrUnicodeFlag_ExtendedPictographic))
         return true;                                                // GB11
@@ -55,12 +55,20 @@ void advance(PrUnicodeGraphemeState& look, uint32_t codePoint, PrUnicodeGrapheme
     look.pictographicZwj = look.pictographic && b == PrUnicodeGraphemeBreak_ZWJ;
     look.pictographic = pictographic || (look.pictographic && b == PrUnicodeGraphemeBreak_Extend);
     PrUnicodeIndicConjunctBreak incb = prUnicodeIndicConjunctBreak(codePoint);
-    if (incb == PrUnicodeIndicConjunctBreak_Consonant)
-        look.conjunct = 1;
-    else if (incb == PrUnicodeIndicConjunctBreak_Linker && look.conjunct != 0)
-        look.conjunct = 2;
-    else if (incb != PrUnicodeIndicConjunctBreak_Extend)
-        look.conjunct = 0;
+    look.linked =
+        incb == PrUnicodeIndicConjunctBreak_Linker || (look.linked && incb == PrUnicodeIndicConjunctBreak_Extend);
+}
+
+// The first byte of the code points from U+0300 on, before which no code point extends a cluster but a line feed.
+constexpr uint8_t kFirstExtending = 0xcc;
+
+// The first code point that joins an Indic conjunct.
+constexpr uint32_t kFirstConjoining = 0x900;
+
+// Returns true if a cluster always ends before the code point at `at`, which follows `before`: neither is past U+02FF,
+// where the characters that join others start, and they are not a carriage return and a line feed.
+bool separates(uint32_t before, PrStringView text, size_t at) {
+    return before < 0x300 && uint8_t(text.data[at]) < kFirstExtending && !(before == '\r' && text.data[at] == '\n');
 }
 
 bool isLetter(PrUnicodeWordBreak b) {
@@ -187,6 +195,8 @@ size_t prUnicodeGraphemeNext(PrStringView text, size_t at) {
         return text.size;
     uint32_t codePoint = 0;
     at += prWtf8Decode(text, at, &codePoint);
+    if (at < text.size && separates(codePoint, text, at))
+        return at;
     PrUnicodeGraphemeState state = prUnicodeGraphemeStateBegin(codePoint);
     while (at < text.size) {
         uint32_t next = 0;
@@ -196,6 +206,49 @@ size_t prUnicodeGraphemeNext(PrStringView text, size_t at) {
         at += length;
     }
     return at;
+}
+
+bool prUnicodeGraphemeStartsAt(PrStringView text, size_t at, PrUnicodeGraphemeCursor* cursor) {
+    if (at >= text.size) {
+        cursor->boundary = text.size;
+        return true;
+    }
+    uint32_t before = cursor->codePoint;
+    PrUnicodeGraphemeState look{.before = cursor->before};
+    if (at != 0 && cursor->end != at) {
+        size_t start = at - 1;
+        while (start > 0 && (uint8_t(text.data[start]) & 0xc0) == 0x80)
+            --start;
+        prWtf8Decode(text, start, &before);
+        look.before = prUnicodeGraphemeBreak(before);
+    }
+    uint32_t next = 0;
+    cursor->end = at + prWtf8Decode(text, at, &next);
+    PrUnicodeGraphemeBreak b = prUnicodeGraphemeBreak(next);
+    cursor->codePoint = next;
+    cursor->before = b;
+    // Two letters of the scripts without conjuncts.
+    bool isPlain = look.before == PrUnicodeGraphemeBreak_Other && b == PrUnicodeGraphemeBreak_Other;
+    if (at == 0 || (isPlain && next < kFirstConjoining)) {
+        cursor->boundary = at;
+        return true;
+    }
+    if (!isPlain && keeps(look, b, next))
+        return false;
+    // The rules that look back past one code point: those of flags, of pictographs that a joiner joins, and of Indic
+    // conjuncts, whose linkers may be of any class.
+    bool looksBack = look.before == PrUnicodeGraphemeBreak_RegionalIndicator && b == look.before;
+    bool extends = look.before == PrUnicodeGraphemeBreak_Extend || look.before == PrUnicodeGraphemeBreak_ZWJ;
+    if (extends && b == PrUnicodeGraphemeBreak_Other)
+        looksBack = (prUnicodeFlags(next) & PrUnicodeFlag_ExtendedPictographic) != 0;
+    if (prUnicodeIndicConjunctBreak(next) == PrUnicodeIndicConjunctBreak_Consonant)
+        looksBack = prUnicodeIndicConjunctBreak(before) != PrUnicodeIndicConjunctBreak_None;
+    while (looksBack && cursor->boundary < at)
+        cursor->boundary = prUnicodeGraphemeNext(text, cursor->boundary);
+    if (looksBack && cursor->boundary != at)
+        return false;
+    cursor->boundary = at;
+    return true;
 }
 
 size_t prUnicodeWordNext(PrStringView text, size_t at) {

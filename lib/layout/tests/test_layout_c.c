@@ -3,9 +3,9 @@
 #include "pr/layout_query.h"
 #include "pr/layout_scene.h"
 #include "pr/layout_style.h"
+#include "pr/layout_text_geometry.h"
 #include "pr/layout_tree.h"
-#include "pr/layout_worker.h"
-#include "pr/text_harfbuzz.h"
+#include "pr/text_builtin.h"
 
 int prTestLayoutCApi(void);
 
@@ -13,7 +13,7 @@ int prTestLayoutCApi(void);
 // out an empty root.
 int prTestLayoutCApi(void) {
     PrFontSet* fonts = prFontSetCreate(NULL);
-    PrTextShaper* shaper = prTextHarfBuzzCreate();
+    PrTextShaper* shaper = prTextBuiltinCreate();
     PrTextFontDesc defaultFontDesc = {.set = fonts, .style = prFontStyleDefault()};
     PrTextFont* defaultFont = prTextFontCreate(&defaultFontDesc);
     PrLayoutTreeDesc desc = {.font = defaultFont, .shaper = shaper, .targetPixelRatio = 1};
@@ -32,8 +32,8 @@ int prTestLayoutCApi(void) {
     uint32_t record = prLayoutStyleIntern(tree, &style);
     result |= record == 0 || prLayoutStyleIntern(tree, &style) != record;
     PrLayoutNode root = prLayoutNodeCreateElement(tree, kPrLayoutNodeNone, record);
-    PrLayoutRoot viewport = {root, prLayoutVecFromPx((PrVec2){100, 50})};
-    prLayoutTreeLayout(tree, &viewport, 1);
+    PrLayoutViewport viewport = {.root = root, .extent = prLayoutVecFromPx((PrVec2){100, 50})};
+    prLayoutTreeLayout(tree, &viewport, NULL, 0);
     PrRect bounds = prLayoutRectToPx(prLayoutNodeBounds(tree, root, PrLayoutCoordinates_Viewport));
     result |= bounds.right != 100 || bounds.bottom != 0;
     prLayoutTreeDestroy(tree);

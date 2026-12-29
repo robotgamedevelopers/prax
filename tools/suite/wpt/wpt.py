@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Runs web-platform-tests in pr_shell, with WPT's harness and a vendor result reporter.
 
-A run covers one suite: the directories of the checkout that SUITES names for it, without those of NOT_RUN. Its tests
+A run covers the areas of the suite that it names, or every area: each a family of specs, with the directories of the
+checkout that AREAS names for it, without those of NOT_RUN. An area is run alone for speed. Its tests
 are found as WPT's manifest finds them. They are every page except those in a support or resources directory and the
 references that a reftest compares against. They also include every .any.js and .window.js file, which runs in a page
-made for it, as WPT's server makes one. A testharness page's cases are its subtests, keyed "<file>:<index>" in
-registration order, where <file> is the page's path in the checkout. A crashtest is one case, which passes if the page
+made for it, as WPT's server makes one. A testharness page's tests are its subtests, keyed "<file>:<index>" in
+registration order, where <file> is the page's path in the checkout. A crashtest is one test, which passes if the page
 loads and becomes ready, as wptrunner waits for it (its root without the class test-wait), without the shell failing.
 
 A page runs on a virtual clock (pr_shell --virtual-time) under the shell's own deadline, and a shell that takes more
@@ -13,7 +14,7 @@ memory than SHELL_MEMORY_LIMIT is killed (MemoryGuard), so that a page fails on 
 run's other pages. The pages run in lanes (Lanes), --jobs of them at once, each a shell and a WPT server of its own
 (tools/suite/wpt/wpt_serve.py), so that what a page meets in the server does not depend on how many lanes the run has.
 
-A reftest is one case. It is rendered if the test and each of its references can be rendered at WPT's 800 by 600: an
+A reftest is one test. It is rendered if the test and each of its references can be rendered at WPT's 800 by 600: an
 HTML, XHTML or SVG document loads in the shell, as a browser loads it, with its scripts, style sheets and fonts. Where
 the shell serves, one run of it renders the test and its references once they are ready, and compares them
 (--reference). Otherwise the shell captures each page as a PNG (--screenshot), and the reftest harness
@@ -29,7 +30,7 @@ only if the luma of its channels' differences is nonzero. suites/wpt/fuzzy.txt o
 browser's metadata does, each with its reason. --write keeps each reftest's render, its reference and their
 difference, as tools/suite/reftest.py does, and those of a print reftest's later page with `-page<n>` after the stem.
 A match in which the engine draws nothing for both the test and its reference does not pass, because two renders of
-nothing agree without testing anything. It counts as a file that completed and a test that failed, so that what the
+nothing agree without testing anything. It counts as a file that finished and a test that failed, so that what the
 engine draws does not change what is counted. A reftest that is not rendered is listed and not counted. Results are one
 row per module: a directory's first two levels, with CSS2 split by its subdirectories.
 
@@ -43,11 +44,11 @@ A plain run takes every test of the suite except those that a person runs, which
 test. --match takes the tests that it names,
 and names each of their assertions that does not pass, as --failures does. A plain run and a run of modules leave out
 each page that tests a feature that tools/suite/wpt/web_features.txt does not rule as built by the engine. The
-WEB_FEATURES.yml files of the checkout map pages to features. --left-out lists every page that a plain run of any suite
+WEB_FEATURES.yml files of the checkout map pages to features. --left-out lists every page that a plain run of any area
 leaves out, with what it needs, for the viewer to mark.
 
-A file is complete if its harness reports OK and the shell exits cleanly. A test counts if it passes or the errata
-record it. A recorded case is one in which the engine follows the spec and the corpus does not. A file with no
+A file finishes if its harness reports OK and the shell exits cleanly. A test counts if it passes or the errata
+record it. A recorded test is one in which the engine follows the spec and the corpus does not. A file with no
 subtests counts as one test unless the errata excuse it. --raw counts as WPT does: a test counts only if it passes.
 
 --verify checks the engine's incremental rendering as the pages run. The shell compares each page's render with a full
@@ -63,13 +64,14 @@ positions fall on halves and quarters of a pixel. A run at another ratio leaves 
 renders on one, instead of the cpu renderer, where a reftest's test and references are drawn by the same renderer. A run
 on it leaves the scoreboard alone.
 
-A plain run of the default build's shell writes its suite's table in suites/wpt/scoreboard.md, and a run of modules
-writes those modules' rows of it, whose selection is a plain run's. The table gives each module's files that are
-complete or excused, its tests passed and its pass rate, and the total, which is the sum of the rows. The scoreboard is
-committed with the change that alters it, so its diff shows what a change did: a rate that fell, and whether the
-passing tests or the counted tests changed it.
+A plain run of the default build's shell writes suites/wpt/scoreboard.md (corpus.Results): a table for each area, with
+its total, and in it a row for each module, of its files that finished or that the errata excuse, its tests that count
+and its pass rate. A run of some areas, or of some modules, whose selection is a plain run's, writes the rows of those
+modules and keeps the others. The scoreboard is committed
+with the change that alters it, so its diff shows what a change did: a rate that fell, and whether the passing tests or
+the counted tests changed it.
 
-Usage: python3 -m tools.suite.wpt.wpt [SUITE] [--binary PATH] [--tests DIR] [--match GLOB] [--verbose]
+Usage: python3 -m tools.suite.wpt.wpt [AREA...] [--binary PATH] [--tests DIR] [--match GLOB] [--verbose]
                       [--list] [--failures] [--first-errors] [--raw] [--json FILE] [--jobs N]
                       [--verify] [--pixel-ratio PIXELS] [--renderer NAME] [--module GLOB | --all | --left-out]
 """
@@ -101,11 +103,11 @@ from tools.suite.wpt import wpt_serve
 # tests through that link can exceed Windows' limit of 260 characters.
 WPT = os.path.realpath(os.path.join(corpus.ROOT, "third_party", "wpt"))
 CSS = os.path.join(WPT, "css")
-# The suites, each with the directories of the checkout that it runs. A directory belongs to the suite of the standard
-# that it tests, so a suite is a family of specs, not a directory of WPT's.
-SUITES = {
+# The areas of the suite, each with the directories of the checkout that it runs. A directory belongs to the area of the
+# standard that it tests, so an area is a family of specs, not a directory of WPT's.
+AREAS = {
     "accessibility": ("accname", "html-aam", "wai-aria", "core-aam"),
-    "css": ("css", "web-animations", "compat", "resize-observer"),
+    "css": ("css", "web-animations", "scroll-animations", "compat", "resize-observer"),
     "dom": ("dom", "domparsing", "selection", "shadow-dom", "uievents", "pointerevents", "input-events", "webidl",
             "intersection-observer"),
     "encoding": ("encoding",),
@@ -124,7 +126,7 @@ SUITES = {
     "webaudio": ("webaudio",),
     "xhr": ("xhr",),
 }
-# The directories inside a suite's that no suite runs.
+# The directories inside an area's that no run takes.
 NOT_RUN = {
     "css/css-device-adapt", "css/css-exclusions", "css/css-layout-api", "css/css-link-params", "css/css-navigation",
     "html/capability-delegation",
@@ -241,7 +243,9 @@ def url_of(path, variant=""):
     """Returns the URL at which the thread's lane's server serves the page at `path`, in the checkout or the scratch
     directory, with the variant that it runs as. A .any.js or .window.js test runs in the page that the server makes for
     it (script_suffix). A page whose name has `.https.` is served over HTTPS. A page that the server does not serve
-    loads at its file: URL."""
+    loads at its file: URL. A reftest's document keeps the query and fragment that its link gives (resolve_href)."""
+    variant = document_suffix(path) + variant
+    path = document_file(path)
     ports = LANES.lane().server.ports
     scratch = os.path.relpath(path, SCRATCH_DIRECTORY)
     checkout = os.path.relpath(path, WPT)
@@ -386,7 +390,11 @@ class Lanes:
     runner's deadline times out, and one whose shell passes its memory limit (MemoryGuard) fails, each without a run
     again, which would only take as long again or as much memory again. A lane whose server ends gets a new server and
     new shells, and the run counts the lapse, since what the lane ran while its server ended measures that and not the
-    engine."""
+    engine.
+
+    After each page, a lane asks its server for the connections that the shell left idle without end (wpt_serve.Control,
+    check). Each is a failure of the lane, which the run lists with the page after which the lane found it, and which
+    voids the run, since a shell that leaks connections exhausts the machine's descriptors and fails later pages."""
 
     def __init__(self):
         self.local = threading.local()
@@ -395,6 +403,7 @@ class Lanes:
         self.lanes = []
         self.lapses = 0
         self.stuck = False
+        self.failures = []          # the lanes' failures (check), each a line
 
     def lane(self):
         """Returns the thread's lane, which starts the first time that the thread asks for it, with a server that
@@ -436,8 +445,24 @@ class Lanes:
 
     def run(self, binary, args, timeout):
         """Returns the result of running the shell with its setup and `args`, as subprocess.run returns it with text
-        output. Raises subprocess.TimeoutExpired as subprocess.run does. A shell killed for its memory exits with
-        OVER_MEMORY, and says so on the first line of its stderr."""
+        output, and checks the lane after it (check). Raises subprocess.TimeoutExpired as subprocess.run does. A shell
+        killed for its memory exits with OVER_MEMORY, and says so on the first line of its stderr."""
+        try:
+            return self.answer(binary, args, timeout)
+        finally:
+            self.check(args)
+
+    def check(self, args):
+        """Records the lane's failures after the run of `args` (Lanes)."""
+        lane = self.local.lane
+        page = next((arg for arg in reversed(args) if "://" in arg), " ".join(args))
+        found = ["%s, found after %s" % (failure, page) for failure in lane.server.idle_failures()]
+        if found:
+            with self.lock:
+                self.failures.extend(found)
+
+    def answer(self, binary, args, timeout):
+        """Returns the result of the run of `args`, as run does."""
         command = [binary] + self.setup(binary) + args
         if not self.serves(binary):
             return self.own_process(command, timeout)
@@ -557,28 +582,31 @@ class Lanes:
         return bytes(line)
 
     def close(self):
-        """Ends each lane's shells, which are given SHELL_EXIT_TIMEOUT to exit, and then its server."""
+        """Ends the lanes' shells, which are given SHELL_EXIT_TIMEOUT to exit, and then their servers, every lane at
+        once."""
         with self.lock:
             lanes = list(self.lanes)
+        shells = [(lane, shell) for lane in lanes for shell in lane.shells.values()]
+        for _, shell in shells:
+            MEMORY.forget(shell)
+            if shell.poll() is None:
+                shell.stdin.close()
+        deadline = time.monotonic() + SHELL_EXIT_TIMEOUT
+        for lane, shell in shells:
+            try:
+                shell.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                print("pr_shell %d did not exit in %d seconds, and was killed" % (shell.pid, SHELL_EXIT_TIMEOUT),
+                      file=sys.stderr)
+                self.stuck = True
+                shell.kill()
+                shell.wait()
+            shell.pump.join()
+            shell.stdout.close()
+            lane.shells.pop(shell.binary, None)
+        wpt_serve.stop([lane.server for lane in lanes if lane.server is not None])
         for lane in lanes:
-            for shell in list(lane.shells.values()):
-                MEMORY.forget(shell)
-                if shell.poll() is None:
-                    shell.stdin.close()
-                    try:
-                        shell.wait(timeout=SHELL_EXIT_TIMEOUT)
-                    except subprocess.TimeoutExpired:
-                        print("pr_shell %d did not exit in %d seconds, and was killed"
-                              % (shell.pid, SHELL_EXIT_TIMEOUT), file=sys.stderr)
-                        self.stuck = True
-                        shell.kill()
-                        shell.wait()
-                shell.pump.join()
-                shell.stdout.close()
-                lane.shells.pop(shell.binary, None)
-            if lane.server is not None:
-                lane.server.stop()
-                lane.server = None
+            lane.server = None
 
 
 LANES = Lanes()
@@ -623,83 +651,12 @@ FUZZY_FILE = DATA.path("fuzzy.txt")
 DEFERRED_FILE = DATA.path("deferred.txt")
 CUT_FILE = DATA.path("cut.txt")
 SKIP_FILE = DATA.path("skip.txt")
-SCOREBOARD_FILE = DATA.path(corpus.SCOREBOARD)
-
-
-# A row of the scoreboard: the files complete or excused and the tests passed, each as
-# "done/count", and the pass rate.
-Score = collections.namedtuple("Score", "files tests rate")
-
-
-def score(counts):
-    """Returns the Score of `counts`."""
-    return Score("%d/%d" % (counts["completed"] + counts["excused"], counts["files"]),
-                 "%d/%d" % (counts["passed"], counts["tests"]), corpus.pass_rate(counts["passed"], counts["tests"]))
-
-
-def parse_scoreboard(text):
-    """Returns the Scores of a scoreboard's tables, by suite, then by module and TOTAL."""
-    boards, suite = {}, None
-    for line in text.splitlines():
-        if line.startswith("## "):
-            suite = boards.setdefault(line[3:].strip(), {})
-        elif suite is not None and line.startswith("|"):
-            cells = [cell.strip().strip("*") for cell in line.strip().strip("|").split("|")]
-            if len(cells) == 4 and cells[3].endswith("%"):
-                suite[cells[0]] = Score(cells[1], cells[2], float(cells[3][:-1]))
-    return boards
-
-
-def format_scoreboard(boards):
-    """Returns a scoreboard of `boards`: one table per suite, with its total last."""
-    text = ["# WPT scoreboard", "",
-            "What a plain run of each suite of tools/suite/wpt/wpt.py passes: of each module, the files "
-            "complete",
-            "or excused, the tests passed, and the rate. A plain run writes its suite's table, and a run of "
-            "modules", "their rows; the diff of a change to it is what the change did.", ""]
-    for suite in sorted(boards):
-        rows = [(module, boards[suite][module]) for module in sorted(boards[suite])
-                if module != corpus.TOTAL]
-        if corpus.TOTAL in boards[suite]:
-            rows.append(("**%s**" % corpus.TOTAL, boards[suite][corpus.TOTAL]))
-        cells = [(module, row.files, row.tests, "%.1f%%" % row.rate) for module, row in rows]
-        text += ["## " + suite, ""] + corpus.table(("Module", "Files", "Tests", "Passing"), cells) + [""]
-    return "\n".join(text)
 
 
 def in_modules(module, patterns):
     """Returns true if a run of the modules `patterns` (--module) selects the module `module`."""
     return any(fnmatch.fnmatchcase(module, pattern) or fnmatch.fnmatchcase(module.split("/")[0], pattern)
                for pattern in patterns)
-
-
-def total_of(rows):
-    """Returns the Score that sums the Scores `rows`."""
-    sums = [0, 0, 0, 0]
-    for row in rows:
-        for i, cell in enumerate((row.files, row.tests)):
-            done, count = cell.split("/")
-            sums[2 * i] += int(done)
-            sums[2 * i + 1] += int(count)
-    return Score("%d/%d" % (sums[0], sums[1]), "%d/%d" % (sums[2], sums[3]), corpus.pass_rate(sums[2], sums[3]))
-
-
-def record_scoreboard(suite, table, modules=()):
-    """Writes `table`, by module, as the suite's table of the scoreboard, with its total. A run of the modules
-    `modules` replaces the rows of those modules and keeps the others."""
-    boards = {}
-    if os.path.exists(SCOREBOARD_FILE):
-        with open(SCOREBOARD_FILE, encoding="utf-8") as f:
-            boards = parse_scoreboard(f.read())
-    rows = {module: row for module, row in table.items() if module != corpus.TOTAL}
-    if modules:
-        kept = {module: row for module, row in boards.get(suite, {}).items()
-                if module != corpus.TOTAL and not in_modules(module, modules)}
-        rows = {**kept, **rows}
-    rows[corpus.TOTAL] = total_of(rows.values())
-    boards[suite] = rows
-    with open(SCOREBOARD_FILE, "w", encoding="utf-8", newline="\n") as f:
-        f.write(format_scoreboard(boards))
 
 
 ERRATA = DATA.errata
@@ -850,17 +807,34 @@ def kind_of(path, relative):
     return None
 
 
+def resolve_href(path, href):
+    """Returns the document that `href` names from the page at `path`: the file in the checkout that it resolves to,
+    followed by its query and fragment, which the document loads with, as wptrunner loads a reference at its URL."""
+    file = re.split(r"[?#]", href, maxsplit=1)[0]
+    base = WPT if file.startswith("/") else os.path.dirname(path)
+    return os.path.normpath(os.path.join(base, file.lstrip("/"))) + href[len(file):]
+
+
+def document_file(document):
+    """Returns the file of a document that resolve_href gives, without its query and fragment."""
+    return re.split(r"[?#]", document, maxsplit=1)[0]
+
+
+def document_suffix(document):
+    """Returns the query and fragment of a document that resolve_href gives, or the empty string."""
+    return document[len(document_file(document)):]
+
+
 def references(path):
-    """Returns the reftest's references, as (rel, path): each link whose rel is match or mismatch."""
+    """Returns the reftest's references, as (rel, document): each link whose rel is match or mismatch, by the document
+    that it names (resolve_href)."""
     found = []
     for tag in REFTEST_LINK.findall(page_text(path)):
         attributes = {m.group(1).lower(): next(g for g in m.groups()[1:] if g is not None)
                       for m in LINK_ATTRIBUTE.finditer(tag)}
         rel = attributes.get("rel", "").lower()
         if rel in ("match", "mismatch") and attributes.get("href"):
-            href = attributes["href"].split("?")[0].split("#")[0]
-            base = WPT if href.startswith("/") else os.path.dirname(path)
-            found.append((rel, os.path.normpath(os.path.join(base, href.lstrip("/")))))
+            found.append((rel, resolve_href(path, attributes["href"])))
     return found
 
 
@@ -888,9 +862,7 @@ def fuzzy_ranges(path, contents):
         parts = content.rsplit(":", 1)
         key = None
         if len(parts) == 2:
-            href = parts[0].strip().split("?")[0].split("#")[0]
-            base = WPT if href.startswith("/") else os.path.dirname(path)
-            key = os.path.normpath(os.path.join(base, href.lstrip("/")))
+            key = resolve_href(path, parts[0].strip())
         keyed[key] = corpus.fuzzy_content_ranges(parts[-1])
     return keyed
 
@@ -905,8 +877,9 @@ def renderable(path):
     """Returns true if the test and each of its references can be rendered."""
     refs = references(path)
     printed = is_print(path)
+    files = [document_file(r) for _, r in refs]
     return (bool(refs) and drawable(path, printed)
-            and all(os.path.exists(r) and drawable(r, printed) for _, r in refs))
+            and all(os.path.exists(f) and drawable(f, printed) for f in files))
 
 
 def page_ranges(path):
@@ -924,9 +897,7 @@ def page_ranges(path):
         parts = attributes.get("content", "").rsplit(":", 1)
         document = path
         if len(parts) == 2:
-            href = parts[0].strip().split("?")[0].split("#")[0]
-            base = WPT if href.startswith("/") else os.path.dirname(path)
-            document = os.path.normpath(os.path.join(base, href.lstrip("/")))
+            document = resolve_href(path, parts[0].strip())
         ranges[document] = "".join(parts[-1].split())
     return ranges
 
@@ -1127,20 +1098,20 @@ def module_of(name):
 
 
 def tested_features(root, features):
-    """Returns the features that the suites test, by the manifests of the checkout at `root`."""
-    directories = {directory for suite in SUITES.values() for directory in suite}
+    """Returns the features that the suite tests, by the manifests of the checkout at `root`."""
+    directories = {directory for area in AREAS.values() for directory in area}
     return web_features.Pages(root, features).named(directories, NOT_RUN)
 
 
 def check_rulings(root):
-    """Exits unless tools/suite/wpt/web_features.txt rules on exactly the features that the suites test, by the
+    """Exits unless tools/suite/wpt/web_features.txt rules on exactly the features that the suite tests, by the
     manifests of the checkout at `root`, since a page's ruling decides whether a run selects it."""
     features = web_features.data()
     if features is None:
         sys.exit("no web-features data; run ./dev.sh fetch webfeatures")
     problems = web_features.check(features, tested_features(root, features))
     if problems:
-        sys.exit("%s does not match the suites:\n%s" % (os.path.relpath(web_features.RULINGS_FILE, corpus.ROOT),
+        sys.exit("%s does not match the suite:\n%s" % (os.path.relpath(web_features.RULINGS_FILE, corpus.ROOT),
                                                         "\n".join("  " + problem for _, problem in problems)))
 
 
@@ -1182,13 +1153,13 @@ def select(root, directories, modules=(), all_tests=False, match=None, needs=Non
             need = unbuilt(pages, ruled, name)
         deferred = DEFERRED.get(name, DEFERRED.get(page_of(name)))
         if need is None and pruned and deferred is not None:
-            need = "deferred: " + deferred.split(":", 1)[0]
+            need = "deferred.txt: " + deferred.split(":", 1)[0]
         cut = CUT.get(name, CUT.get(page_of(name)))
         if need is None and pruned and cut is not None:
-            need = "cut: " + cut.split(":", 1)[0]
+            need = "cut.txt: " + cut.split(":", 1)[0]
         skip = SKIP.get(name, SKIP.get(page_of(name)))
         if need is None and pruned and skip is not None:
-            need = "skip: " + skip.split(":", 1)[0]
+            need = "skip.txt: " + skip.split(":", 1)[0]
         if need is None:
             tests.append((path, name, kind))
         else:
@@ -1440,16 +1411,11 @@ def reftest_try(path, answers):
     return int(reftest_outcome(path, answers) == "pass"), 1, failure.split(":")[0] if failure else "OK"
 
 
-def rate(counts):
-    """Returns the percentage of the tests in `counts` that passed."""
-    return 100.0 * counts["passed"] / counts["tests"] if counts["tests"] else 100.0
-
-
 def main():
     global TEXT, WRITE, FUZZY_OVERRIDES
     ap = corpus.arguments(SHELL, WPT)
-    ap.add_argument("suite", nargs="?", default="css", choices=sorted(SUITES),
-                    help="the suite to run (default: css)")
+    ap.add_argument("area", nargs="*", choices=sorted(AREAS),
+                    help="the areas to run, every one unless named")
     ap.add_argument("--first-errors", action="store_true",
                     help="print a separate table with the first file or test failure per module")
     ap.add_argument("--write", metavar="DIR",
@@ -1474,7 +1440,7 @@ def main():
                                 "selects its subdivisions")
     selection.add_argument("--all", action="store_true", help="run every discovered test")
     selection.add_argument("--left-out", action="store_true",
-                           help="print each page that a plain run of any suite leaves out, as its "
+                           help="print each page that a plain run of any area leaves out, as its "
                                 "name and what it needs, a tab apart")
     args = ap.parse_args()
     if args.verify:
@@ -1490,7 +1456,9 @@ def main():
         SETUP.extend(["--renderer", args.renderer])
     if args.gc_stress:
         SETUP.append("--gc-stress")
-        args.diagnostic = True
+    # The scoreboard measures a plain run's selection, at WPT's ratio, on the cpu renderer.
+    args.diagnostic = (args.gc_stress or args.all or args.raw or args.renderer != "cpu"
+                       or (args.pixel_ratio is not None and args.pixel_ratio != 1))
     FUZZY_OVERRIDES = corpus.read_fuzzy_overrides(FUZZY_FILE)
 
     for path, entries in ((DEFERRED_FILE, DEFERRED), (CUT_FILE, CUT), (SKIP_FILE, SKIP)):
@@ -1500,12 +1468,13 @@ def main():
     check_rulings(args.tests)
     if args.left_out:
         needs = {}
-        for directories in SUITES.values():
+        for directories in AREAS.values():
             select(args.tests, directories, needs=needs)
         for name in sorted(needs):
             print("%s\t%s" % (name, needs[name]))
         return 0
-    directories = SUITES[args.suite]
+    areas = args.area or sorted(AREAS)
+    directories = tuple(directory for area in areas for directory in AREAS[area])
     found, left = select(args.tests, directories, args.module, args.all, args.match)
     if not found:
         sys.exit("no tests selected under %s; check the selection or run ./dev.sh fetch wpt"
@@ -1521,22 +1490,21 @@ def main():
                 print("  %-44s %5d" % (need, count))
         return 0
 
-    corpus.require(args.binary, "%s-wpt" % args.suite)
+    corpus.require(args.binary, "wpt")
     MEMORY.start()
     records = {}
-    modules = collections.defaultdict(collections.Counter)
     first_failure = {}
     reftests = collections.Counter()
     seen = set()
     # The reftests that are rendered. They run in the same pool as every other test.
     rendered = {name for path, name, kind in found if kind == REFTEST and renderable(path)}
     if rendered:
-        corpus.require(reftest.HARNESS, "%s-wpt" % args.suite)
+        corpus.require(reftest.HARNESS, "wpt")
     progress = Progress(sum(kind != REFTEST or name in rendered for _, name, kind in found))
     out = progress.write
     # A file is a case, whose tests are counted, and which ended as its harness says. The errata record where WPT is
     # wrong, and the failures that they do not record are counted in the scoreboard.
-    results = corpus.Results(args, DATA, requires_errata=False, width=width, out=out)
+    results = corpus.Results(args, DATA, requires_errata=False, files=True, width=width, out=out)
     durations = read_durations()
     took = {}
     # The slowest tests run first, by their last run. A test that has not run is assumed to take the typical time.
@@ -1598,7 +1566,6 @@ def main():
                 results.look("%s agrees now; drop the entry" % name)
             ok = int(passed or (recorded and not args.raw))
             failure = next((a["status"] for a in answers if a["status"]), "")
-            modules[module].update(files=1, completed=not failure, excused=0, tests=1, passed=ok)
             records[name] = {"complete": not failure, "reftest": outcome, "harness": failure or None}
             if not passed:
                 first_failure.setdefault(module, name + ": " + (failure or "reftest does not match"))
@@ -1633,8 +1600,6 @@ def main():
         if count == 0 and not excused:
             count = 1
             ok = int(finished)
-        modules[module].update(files=1, completed=finished, excused=excused, tests=count,
-                               passed=ok)
         records[name] = {"complete": finished, "excused": excused, "harness": test.harness,
                          "tests": test.results}
 
@@ -1653,36 +1618,30 @@ def main():
             lines += ["recorded: %s: %s" % (key, ERRATA[key]) for key in [name] + keys if key in ERRATA]
         raw = passed_tests(records[name])
         results.case(name, raw, count, status=status_of(records[name]), part=module, excused=ok - raw,
-                     detail=timed_detail(message_of(failure), test), lines=lines,
+                     finished=finished or excused, detail=timed_detail(message_of(failure), test), lines=lines,
                      tries=[test_try(narrow(tried, name, args.match), name in ERRATA and not args.raw)
                             for tried in tries[name]])
 
     LANES.close()
     if LANES.stuck:
         results.void("a shell did not exit")
+    for failure in LANES.failures:
+        results.void("a lane failed: " + failure)
     if LANES.lapses:
         results.void("a lane's WPT server ended %d time(s) while the run used it" % LANES.lapses)
     durations.update(took)
     write_durations(durations)
     progress.clear()
-    rows = []
-    total = sum(modules.values(), collections.Counter())
-    for module in sorted(modules.keys() | reftests.keys()):
-        notes = "%d reftests not rendered" % reftests[module] if reftests[module] else ""
-        if modules[module]["excused"]:
-            notes = ("%d file(s) excused by ERRATA" % modules[module]["excused"]
-                     + ("; " + notes if notes else ""))
-        rows.append((module, modules[module], notes))
-    rows.append(("total", total, "%d file(s) excused by ERRATA" % total["excused"]
-                 if total["excused"] else ""))
-    column = max(len(name) for name, _, _ in rows)
-    print("\n%s  %-11s  %s" % ("".ljust(column), "Files", "Tests"))
-    for name, counts, note in rows:
-        print(("%s  %-11s  %-13s %5.1f%%   %s"
-               % (name.ljust(column),
-                  "%d/%d" % (counts["completed"] + counts["excused"], counts["files"]),
-                  "%d/%d" % (counts["passed"], counts["tests"]), rate(counts), note)).rstrip())
-    # Why the files that did not complete stopped, by the status that their harness or reftest gave, with one file of
+    unrendered = sum(reftests.values())
+    if unrendered:
+        print("%d reftests not rendered, which are not counted" % unrendered)
+    # The pages that deferred.txt and skip.txt leave out. What cut.txt and web_features.txt leave out is what the
+    # engine chooses not to build, and a page that a person runs is not the engine's to run.
+    for need, count in left.items():
+        listed = need.split(".txt:", 1)[0]
+        if listed in ("deferred", "skip"):
+            results.leave(listed, count)
+    # Why the files that did not finish stopped, by the status that their harness or reftest gave, with one file of
     # each. A run whose counts fall with no change to the engine shows here what its pages met.
     reasons = collections.Counter()
     examples = {}
@@ -1693,10 +1652,11 @@ def main():
         reasons[reason] += 1
         examples.setdefault(reason, name)
     if reasons:
-        print("\nIncomplete files")
+        print("\nFiles that did not finish")
         for reason, count in reasons.most_common():
             print("%6d  %s, as %s" % (count, reason, examples[reason]))
     if args.first_errors and first_failure:
+        column = max(len(module) for module in first_failure)
         print("\n%s  First error" % "Module".ljust(column))
         for module in sorted(first_failure):
             print("%s  %s" % (module.ljust(column), first_failure[module]))
@@ -1707,20 +1667,24 @@ def main():
         for key in ERRATA:
             if key not in seen and any(corpus.names(key.split(":")[0], top) for top in directories):
                 results.look("%s names no case" % key)
-    status = results.finish(table=False)
+    # A run of some areas, or of some modules, took those parts whole, and the scoreboard keeps the others' rows.
+    def covers(module):
+        return ((not args.area or module.split("/")[0] in directories)
+                and (not args.module or in_modules(module, args.module)))
+
+    # The scoreboard has a section for each area, whose progress is followed apart from the others'.
+    areas_of = {directory: area for area, directories in AREAS.items() for directory in directories}
+
+    def section_of(module):
+        return areas_of[module.split("/")[0]]
+
+    status = results.finish(sort=True, covers=covers if args.area or args.module else None, section_of=section_of)
     if args.verify:
         print("\n%d page(s) whose render failed a check" % len(verify_failures))
         for page in sorted(verify_failures):
             print("  %s\n      %s" % (page, verify_failures[page]))
-    # Only a plain run of the default build, or of some of its modules, writes the scoreboard, because the scoreboard
-    # measures that run's selection under that build's deadlines.
-    plain = not (args.match or args.all or args.raw or TEXT or args.renderer != "cpu"
-                 or (args.pixel_ratio is not None and args.pixel_ratio != 1))
-    if plain and not results.voided and os.path.abspath(args.binary) == corpus.binary("pr_shell", corpus.DEFAULT):
-        table = {module: score(counts) for module, counts in modules.items() if counts["files"]}
-        record_scoreboard(args.suite, table, args.module)
-        print("\nThe scoreboard is written to %s." % os.path.relpath(SCOREBOARD_FILE, corpus.ROOT))
     return status
+
 
 if __name__ == "__main__":
     # A failure's message quotes what a page wrote, which the console's own encoding may not hold.

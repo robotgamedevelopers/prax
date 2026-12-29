@@ -176,16 +176,13 @@ void waitAndDispatch(WaylandApp* app) {
         wl_display_cancel_read(display);
         PrAppEvent event{};
         event.kind = PrAppEventKind_QuitRequested;
-        event.time = appLinuxSecondsNow();
+        event.time = appLinuxNow();
         event.quit.sessionEnding = true;
         appLinuxDeliver(app, nullptr, event);
         appLinuxStop(app);
         return;
     }
-    double deadline = waylandFrameDeadline(app);
-    double repeat = waylandRepeatDeadline(app);
-    if (repeat >= 0 && (deadline < 0 || repeat < deadline))
-        deadline = repeat;
+    PrClockTime deadline = prClockTimeEarliest(waylandFrameDeadline(app), waylandRepeatDeadline(app));
     struct pollfd fds[3];
     uint32_t count = 0;
     fds[count++] = pollfd{.fd = wl_display_get_fd(display), .events = POLLIN, .revents = 0};
@@ -207,7 +204,7 @@ void waitAndDispatch(WaylandApp* app) {
     if (wl_display_get_error(display) != 0) {
         PrAppEvent event{};
         event.kind = PrAppEventKind_QuitRequested;
-        event.time = appLinuxSecondsNow();
+        event.time = appLinuxNow();
         event.quit.sessionEnding = true;
         appLinuxDeliver(app, nullptr, event);
         appLinuxStop(app);

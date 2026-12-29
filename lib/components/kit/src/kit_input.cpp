@@ -1102,13 +1102,13 @@ PrLayoutNode textField(PrKit* kit, PrLayoutNode parent, const PrKitTextField& fi
     bool disabled = false;
     PrUiFlags editing = editFlags(PrUiFlag_Pressable | PrUiFlag_Focusable, field.disabled);
     PrLayoutNode node = control(*kit, parent, field.key, editing, &disabled);
-    // A field is named by the row that holds it, or else by its placeholder, as an input is named by its placeholder
-    // when nothing else names it (html-aam-1.0/#input-type-text).
+    // A field is named by its own name, or else by the row that holds it, or else by its placeholder, as an input is
+    // named by its placeholder when nothing else names it (html-aam-1.0/#input-type-text).
     PrSemanticNodeDesc textbox = prSemanticNodeDescDefault(PrSemanticRole_Textbox);
-    PrStringView rowLabel = kitRowLabel(*kit, node);
-    textbox.name = rowLabel.size != 0 ? rowLabel : field.placeholder;
+    PrStringView name = field.name.size != 0 ? field.name : kitRowLabel(*kit, node);
+    textbox.name = name.size != 0 ? name : field.placeholder;
     textbox.value = text;
-    textbox.description = rowLabel.size != 0 ? field.placeholder : PrStringView{};
+    textbox.description = name.size != 0 ? field.placeholder : PrStringView{};
     textbox.actions = PrSemanticActionFlag_SetValue | PrSemanticActionFlag_Focus;
     prUiSetSemantics(kit->ui, node, &textbox);
     TextState* state = static_cast<TextState*>(prUiState(kit->ui, node, &kKitOwner, StateKey_Text, sizeof(TextState)));
@@ -1186,6 +1186,10 @@ void sliderKeys(const PrKit& kit, PrLayoutNode node, const PrKitSlider& slider, 
         {PrAppKey_Right, 0, fraction + step},
         {PrAppKey_Left, PrAppModifierFlag_Shift, fraction - step * 10},
         {PrAppKey_Right, PrAppModifierFlag_Shift, fraction + step * 10},
+        {PrAppKey_Down, 0, fraction - step},
+        {PrAppKey_Up, 0, fraction + step},
+        {PrAppKey_PageDown, 0, fraction - step * 10},
+        {PrAppKey_PageUp, 0, fraction + step * 10},
         {PrAppKey_Home, 0, 0},
         {PrAppKey_End, 0, 1},
     };
@@ -1342,11 +1346,11 @@ PrLayoutNode prKitSuggestField(PrKit* kit, PrLayoutNode parent, PrKitSuggestFiel
     if (arrived)
         state->chose = false;
     PrRect box = prLayoutRectToPx(prLayoutNodeBounds(kit->tree, node, PrLayoutCoordinates_Viewport));
-    PrKitPopoverStyle placed{.offset = PrVec2{0, 2}, .minWidth = box.right - box.left};
+    PrKitPopoverStyle placed{.offset = PrVec2{0, 2}, .minWidth = box.right - box.left, .leavesFocus = true};
     PrLayoutNode popover = suggest.count != 0 ? prKitPopover(kit, node, {}, placed) : kPrLayoutNodeNone;
     if (popover == kPrLayoutNodeNone)
         return node;
-    PrLayoutNode menu = prKitMenu(kit, popover, {}, {.leavesFocus = true});
+    PrLayoutNode menu = prKitMenu(kit, popover, {}, {});
     for (uint32_t i = 0; i < suggest.count; ++i) {
         if (prUiActivated(ui, prKitMenuItem(kit, menu, {.text = suggest.suggestions[i]}, {}))) {
             replaceText(*kit, node, suggest.field.buffer, suggest.suggestions[i]);

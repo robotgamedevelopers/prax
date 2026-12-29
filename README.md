@@ -27,16 +27,16 @@ The libraries, by area. The first comment of each library's `CMakeLists.txt` say
 
 | area | libraries |
 | --- | --- |
-| Foundation | `core`, `task`, `cache`, `storage`, `webidl`, `command`, `undo` |
+| Foundation | `core`, `simd`, `file`, `resource`, `task`, `cache`, `storage`, `credential`, `digest`, `webidl`, `command`, `undo` |
 | System | `app`, `app_host`, `gpu`, `audio`, `media`, `process` |
-| Networking | `net`, `tls`, `http`, `websocket`, `fetch`, `xhr`, `url`, `mime`, `mcp` |
+| Networking | `net`, `tls`, `http`, `dns`, `websocket`, `fetch`, `xhr`, `url`, `mime`, `mcp`, `sasl`, `oauth`, `imap`, `smtp`, `mail` |
 | Data | `json`, `xml`, `compress`, `image`, `color`, `geom`, `charset`, `locale`, `unicode`, `html_entity` |
-| Formats | `png`, `jpeg`, `gif`, `webp`, `bmp`, `ico`, `tiff`, `hdr`, `qoi`, `tga`, `psd`, `exr`, `ktx`, `dds`, `basis`, `bc`, `etc2`, `emjc`, `deflate`, `brotli`, `lzfse`, `lz4`, `zstd`, `zip`, and `entropy`, which their coders share |
+| Formats | `png`, `jpeg`, `gif`, `webp`, `av1`, `isobmff`, `heif`, `bmp`, `ico`, `tiff`, `ccitt`, `jbig2`, `jpeg2000`, `hdr`, `qoi`, `tga`, `psd`, `exr`, `ktx`, `dds`, `basis`, `bc`, `etc2`, `emjc`, `deflate`, `brotli`, `lzfse`, `lz4`, `zstd`, `zip`, and `coding`, the primitives that their coders share |
 | Text | `font`, `font_bundle`, `text`, `text_edit`, `text_view`, `syntax`, `regex`, `text_diff` |
 | Graphics | `path`, `texture`, `draw`, `canvas`, `lottie` |
 | Documents | `css`, `dom`, `layout`, `html`, `svg`, `mathml`, `tex`, `markdown` |
 | Developer tools | `lsp`, `dap`, `vterm` |
-| Interface | `ui`, `icons`, `components/kit`, `text_editor`, `terminal` |
+| Interface | `ui`, `icons`, `forma`, `components/kit`, `text_editor`, `terminal` |
 
 **Verified.** WPT, the test suites of CommonMark, GFM, resvg and the Lottie players, and Prax's own suites check
 conformance. Benchmarks measure immediate-mode frames and dynamic retained documents.
@@ -63,9 +63,9 @@ tables (Unicode's and CLDR's data, the web's specifications) as it builds. A mac
 runs on macOS 26 or newer on Apple Silicon, on iOS, tvOS and visionOS 26 or newer, and on Windows 10 version 1809 or
 newer; configuring a build for anything older fails. The build fetches its dependencies at pinned releases and checks
 each against its hash (`cmake/dependencies.cmake`), and the sources of its generated data at pinned commits
-(`tools/fetch/checkouts.py`). `PR_INTL_LANGUAGES` lists the languages whose locale data `lib/intl` keeps, as `en;ja`; it
-keeps every language's by default. To use your own copy of a dependency, set `FETCHCONTENT_SOURCE_DIR_<NAME>` to its
-source directory.
+(`tools/fetch/checkouts.py`). `PR_INTL_LANGUAGES` lists the languages whose locale data `lib/intl` keeps, as `en;ja`, and
+`PR_TEXT_HYPHEN_LANGUAGES` those whose hyphenation rules `lib/text` builds in; each keeps every language's by default.
+To use your own copy of a dependency, set `FETCHCONTENT_SOURCE_DIR_<NAME>` to its source directory.
 
 - Each library is a CMake target named for its module (`prax::draw`, `prax::layout`), or for its module and language
   binding (`prax::html_js`).
@@ -132,6 +132,13 @@ third-party library. A development build (`PR_DEVELOP`), an examples build (`PR_
 | audio | `PR_AUDIO_WINDOWS` | WASAPI | Windows | on |
 | compression | `PR_COMPRESS_BUILTIN` | Prax's codecs, for Deflate, Brotli, LZFSE, LZ4 and Zstandard | every platform | on |
 | compression | `PR_COMPRESS_APPLE` | Apple's Compression library, for Deflate, Brotli and LZFSE | Apple platforms | on |
+| credentials | `PR_CREDENTIAL_KEYCHAIN` | the Keychain | Apple platforms | on |
+| credentials | `PR_CREDENTIAL_WINDOWS` | the Credential Manager | Windows | on |
+| credentials | `PR_CREDENTIAL_MEMORY` | the program's memory | every platform | on |
+| dns | `PR_DNS_APPLE` | DNS Service Discovery | Apple platforms | on |
+| dns | `PR_DNS_WINDOWS` | the DNS Client service | Windows | on |
+| dns | `PR_DNS_POSIX` | the C library's resolver | POSIX platforms whose C library has one, which Android's does not | on, except on Apple platforms |
+| dns | `PR_DNS_HTTPS` | a DNS-over-HTTPS server (RFC 8484), through `lib/http` | every platform | on |
 | draw renderer | `PR_DRAW_CPU` | CPU renderer | every platform | on |
 | draw renderer | `PR_DRAW_CANVAS` | the browser's Canvas 2D | the web | on |
 | draw renderer | `PR_DRAW_TRIANGLES` | GPU renderer: colored and textured triangles | every platform | on |
@@ -139,6 +146,8 @@ third-party library. A development build (`PR_DEVELOP`), an examples build (`PR_
 | draw writer | `PR_DRAW_SVG` | SVG documents, which need `PR_DRAW_CPU` | every platform | on |
 | draw writer | `PR_DRAW_PDF` | tagged PDF documents, which need `PR_DRAW_CPU` | every platform | on |
 | fetch | `PR_FETCH_BUILTIN` | the Fetch Standard over `lib/http` | every platform | on |
+| files | `PR_FILE_POSIX` | POSIX | POSIX platforms | on |
+| files | `PR_FILE_WINDOWS` | Win32 | Windows | on |
 | font hinter | `PR_FONT_FREETYPE` | FreeType | every platform | off |
 | system fonts | `PR_FONT_CORETEXT` | CoreText | Apple platforms | on |
 | system fonts | `PR_FONT_DIRECTWRITE` | DirectWrite | Windows | on |
@@ -151,8 +160,9 @@ third-party library. A development build (`PR_DEVELOP`), an examples build (`PR_
 | gpu | `PR_GPU_WEBGPU` | WebGPU, with slots and no bindless | the web | on |
 | gpu | `PR_GPU_CANVAS2D` | memory and a web page's canvases, without shaders | the web | on |
 | http | `PR_HTTP_BUILTIN` | HTTP/1.1 over `lib/net` and `lib/tls` | every platform | on |
-| image codecs | `PR_IMAGE_BUILTIN` | Prax's codecs, for PNG, JPEG, GIF, WebP, ICO, TIFF, Radiance HDR, OpenEXR and EMJC | every platform | on |
+| image codecs | `PR_IMAGE_BUILTIN` | Prax's codecs, for PNG, JPEG, GIF, WebP, AVIF, ICO, TIFF, Radiance HDR, OpenEXR, EMJC, JBIG2 and JPEG 2000 | every platform | on |
 | image codecs | `PR_IMAGE_IMAGEIO` | ImageIO, for the formats that it decodes | Apple platforms | on |
+| image codecs | `PR_IMAGE_SVG` | `lib/svg`, for SVG documents | every platform | on |
 | immersive sessions | `PR_SURFACE_COMPOSITOR_SERVICES` | CompositorServices and ARKit | visionOS | on |
 | media | `PR_MEDIA_BUILTIN` | Prax | every platform | on |
 | media | `PR_MEDIA_APPLE` | AVFoundation | Apple platforms | on |
@@ -162,9 +172,13 @@ third-party library. A development build (`PR_DEVELOP`), an examples build (`PR_
 | net | `PR_NET_NULL` | no connections, and an event loop that the caller runs | every platform | on |
 | process launcher | `PR_PROCESS_POSIX` | posix_spawn | macOS and Linux | on |
 | process launcher | `PR_PROCESS_WINDOWS` | CreateProcessW | Windows | on |
+| resources | `PR_RESOURCE_APPLE` | the application bundle | Apple platforms | on |
+| resources | `PR_RESOURCE_LINUX` | the files beside the executable | Linux | on |
+| resources | `PR_RESOURCE_WEB` | the files that the page packages | the web | on |
+| resources | `PR_RESOURCE_WINDOWS` | the files beside the executable | Windows | on |
 | syntax languages | `PR_SYNTAX_TREESITTER` | tree-sitter's grammars | every platform | off |
 | task pool | `PR_TASK_BUILTIN` | Prax | every platform | on |
-| text shaper | `PR_TEXT_SIMPLE` | one glyph per character, with pair kerning | every platform | on |
+| text shaper | `PR_TEXT_BUILTIN` | Prax, over the font's OpenType tables | every platform | on |
 | text shaper | `PR_TEXT_CORETEXT` | CoreText | Apple platforms | on |
 | text shaper | `PR_TEXT_HARFBUZZ` | HarfBuzz | every platform | off |
 | text shaper | `PR_TEXT_KB` | kb | every platform | off |

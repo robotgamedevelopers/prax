@@ -3,6 +3,7 @@
 #include "pr/ascii.h"
 #include "pr/charset.h"
 #include "pr/memory.h"
+#include "pr/mime.h"
 #include "pr/perfect_hash.h"
 #include "pr/string_ops.h"
 #include "pr/url.h"
@@ -73,13 +74,13 @@ void takeOwnerAttributes(PrCssStyleSheet* sheet, PrDomElement* element) {
 // Fires load or error at a style element for one update of its block. Releases the element that the task held.
 void fireStyleLoad(void* data) {
     PrDomElement* element = static_cast<PrDomElement*>(data);
-    domEventFire(element, "load");
+    domEventFire(element, "load", domDocumentNow(element->document));
     domNodeUnhold(element);
 }
 
 void fireStyleError(void* data) {
     PrDomElement* element = static_cast<PrDomElement*>(data);
-    domEventFire(element, "error");
+    domEventFire(element, "error", domDocumentNow(element->document));
     domNodeUnhold(element);
 }
 
@@ -134,6 +135,17 @@ void dropSheetFetch(void* PR_NULLABLE data) {
 }
 
 void sheetFetched(void* PR_NULLABLE data, const DomFetchResult* result);
+
+// Returns true if the resource that `result` answers is a style sheet by its type (css-cascade-5/#content-type,
+// html/#link-type-stylesheet): it has no Content-Type metadata, or its type is text/css, or the document is in quirks
+// mode and has the origin of the response's URL. Any other resource is a network error.
+bool isStyleSheet(const PrDomDocument* document, const DomFetchResult* result) {
+    if (result->contentType.data == nullptr)
+        return true;
+    if (document->quirks == DomQuirks_Yes && result->sameOrigin)
+        return true;
+    return prAsciiEqualsFold(prMimeTypeEssenceFromString(result->contentType), "text/css");
+}
 
 // Called when the element's sheets have all arrived or failed. Removes the element from the blocking sheets, and runs
 // its owner's steps.
@@ -221,14 +233,15 @@ void sheetFetched(void* PR_NULLABLE data, const DomFetchResult* result) {
     PrDomElement* element = fetch->element;
     CssElementStyle* style = element->style;
     bool current = style != nullptr && style->generation == fetch->generation;
-    bool loaded = result->status == PrStatus_Ok;
+    bool loaded = result->status == PrStatus_Ok && isStyleSheet(element->document, result);
     // The sheet decodes in its fetch's charset unless its bytes or response name another
     // (css-syntax-3/#determine-the-fallback-encoding). An imported sheet decodes in that charset too, in place of its
     // parent sheet's.
     PrRawString decoded = {};
     PrStringView text;
     if (loaded)
-        text = cssDecodeBytes(domFetchText(result), prCharsetFromMimeType(result->contentType), fetch->environment, &decoded);
+        text =
+            cssDecodeBytes(domFetchText(result), prMimeTypeCharsetFromString(result->contentType), fetch->environment, &decoded);
     else
         text = PrStringView{};
     CssSheetData* sheet = nullptr;
@@ -288,10 +301,10 @@ void instructionSheetFetched(void* PR_NULLABLE data, const DomFetchResult* resul
     InstructionFetch* fetch = static_cast<InstructionFetch*>(data);
     PrDomNode* instruction = fetch->instruction;
     PrDomDocument* document = instruction->document;
-    if (result->status != PrStatus_Ok || instruction->parent == nullptr)
+    if (result->status != PrStatus_Ok || !isStyleSheet(document, result) || instruction->parent == nullptr)
         return;
     PrRawString decoded = {};
-    PrCharset charset = prCharsetFromMimeType(result->contentType);
+    PrCharset charset = prMimeTypeCharsetFromString(result->contentType);
     PrStringView text = cssDecodeBytes(domFetchText(result), charset, document->charset, &decoded);
     PrCssStyleSheet* sheet = cssStyleSheetCreate(cssSheetDataCreate());
     sheet->href = prRawStringClone(&fetch->href);

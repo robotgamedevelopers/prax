@@ -1,12 +1,14 @@
 """The builds: the default build and the others, configured and built with CMake and Ninja.
 
-The default build is optimized, with debug symbols and without link-time optimization. Everything runs against it
-except the benchmarks, which read their numbers from Release. Debug keeps the assertions. The sanitizer builds are
-Debug as well. One catches reads past the end of a buffer that the others let through, and the other catches races
-between threads. The WebAssembly build compiles with Emscripten (emsdk.py), runs on one thread, and runs its tests under
-Node.js. The builds for UIKit's platforms, iOS, tvOS and visionOS, are the default cross-compiled with Xcode's SDKs, on
-macOS: for a platform's devices, which only builds, or for its simulator, whose programs run on a simulator device. Each
-of these cross-compiled builds has a Debug form beside it, which keeps the assertions.
+The default build is optimized, with debug symbols and without link-time optimization, and records profiling's scopes
+(pr/perf.h). Everything runs against it except the benchmarks, which read their numbers from Release, which records no
+scopes, and the profiles, which sample the profile build: Release's code with debug symbols and the scopes, without the
+default build's assertions. Debug keeps the assertions. The sanitizer
+builds are Debug as well. One catches reads past the end of a buffer that the others let through, and the other catches
+races between threads. The WebAssembly build compiles with Emscripten (emsdk.py), runs on one thread, and runs its tests
+under Node.js. The builds for UIKit's platforms, iOS, tvOS and visionOS, are the default cross-compiled with Xcode's
+SDKs, on macOS: for a platform's devices, which only builds, or for its simulator, whose programs run on a simulator
+device. Each of these cross-compiled builds has a Debug form beside it, which keeps the assertions.
 
 Each build has a lean form, in a directory of its own, for a machine that only tests, as ./dev.sh ci and CI's runners
 do: PR_LEAN, which builds the tests, the examples and the apps, and fetches only what the tests read
@@ -29,19 +31,19 @@ EXAMPLE_CHECKOUTS = {"video": ["videos"]}
 
 # The build directories, under the root. PR_BUILD_DIR names the default build's directory in place of build, for a
 # second checkout's work beside the first's, or work that must not share a build with another running at the same time.
-DEFAULT = os.path.join(dev.ROOT, os.environ.get("PR_BUILD_DIR", "build"))
-DEBUG = os.path.join(dev.ROOT, "build-debug")
-RELEASE = os.path.join(dev.ROOT, "build-release")
-PROFILE = os.path.join(dev.ROOT, "build-profile")
-ASAN = os.path.join(dev.ROOT, "build-asan")
-TSAN = os.path.join(dev.ROOT, "build-tsan")
+DEFAULT = dev.build_directory(os.environ.get("PR_BUILD_DIR", "build"))
+DEBUG = dev.build_directory("build-debug")
+RELEASE = dev.build_directory("build-release")
+PROFILE = dev.build_directory("build-profile")
+ASAN = dev.build_directory("build-asan")
+TSAN = dev.build_directory("build-tsan")
 WEB = os.path.join(dev.ROOT, "build-web")
 WEB_DEBUG = os.path.join(dev.ROOT, "build-web-debug")
 LANGUAGES = os.path.join(dev.ROOT, "build-languages")
 # What runs the simulator builds' programs, as their tests run them (pr_write_tests).
 SIMULATOR_RUNNER = os.path.join(dev.ROOT, "tools", "build", "simulator.py")
 # The base of an A/B comparison: its sources, its builds, and its harnesses by commit (ab.py).
-AB = os.path.join(dev.ROOT, "build-ab")
+AB = dev.build_directory("build-ab")
 # The libraries built and installed as a consumer takes them, and the consumers built against them.
 PACKAGE = os.path.join(dev.ROOT, "build-package")
 
@@ -114,23 +116,30 @@ class Mode:
         return {"PR_BUILD": self.directory, "PR_SLOWDOWN": self.slowdown}
 
 
-# The cache entries of the default configuration, which is optimized and checks assertions (pr/assert.h).
-CHECKED = {"PR_ASSERTIONS": "ON"}
-# The languages that the languages configuration keeps the locale data of (PR_INTL_LANGUAGES), whose tests run the
-# cases of the languages that it keeps and skip the rest.
-INTL_LANGUAGES = "en;es"
+# The cache entries of the configurations that record profiling's scopes (pr/perf.h): every one that is not what ships
+# (release) or a sanitizer's.
+PERF = {"PR_PERF": "ON"}
+# The cache entries of the default configuration, which is optimized, checks assertions (pr/assert.h) and records
+# profiling's scopes.
+CHECKED = dict(PERF, PR_ASSERTIONS="ON")
+# The languages that the languages configuration keeps the locale data and the hyphenation rules of
+# (PR_INTL_LANGUAGES, PR_TEXT_HYPHEN_LANGUAGES), whose tests run the cases of the languages that it keeps and skip the
+# rest.
+KEPT_LANGUAGES = "en;es"
 
 MODES = {
     "default": Mode("default", DEFAULT, "RelWithDebInfo", cache=CHECKED),
-    "languages": Mode("languages", LANGUAGES, "RelWithDebInfo", cache=dict(CHECKED, PR_INTL_LANGUAGES=INTL_LANGUAGES)),
-    "debug": Mode("debug", DEBUG, "Debug"),
+    "languages": Mode("languages", LANGUAGES, "RelWithDebInfo", cache=dict(
+        CHECKED, PR_INTL_LANGUAGES=KEPT_LANGUAGES, PR_TEXT_HYPHEN_LANGUAGES=KEPT_LANGUAGES)),
+    "debug": Mode("debug", DEBUG, "Debug", cache=PERF),
     "release": Mode("release", RELEASE, "Release"),
-    # The release build's code with what a profiler reads (PR_PROFILE). What ships, the release build, keeps none.
-    "profile": Mode("profile", PROFILE, "Release", cache={"PR_PROFILE": "ON"}),
+    # The release build's code with what a sampling profiler reads (PR_PROFILE), and profiling's scopes. What ships, the
+    # release build, keeps neither.
+    "profile": Mode("profile", PROFILE, "Release", cache=dict(PERF, PR_PROFILE="ON")),
     "asan": Mode("asan", ASAN, "Debug", SANITIZE, ASAN_SLOWDOWN),
     "tsan": Mode("tsan", TSAN, "Debug", THREAD_SANITIZE, TSAN_SLOWDOWN),
     "web": Mode("web", WEB, "RelWithDebInfo", web=True, cache=CHECKED),
-    "web-debug": Mode("web-debug", WEB_DEBUG, "Debug", web=True),
+    "web-debug": Mode("web-debug", WEB_DEBUG, "Debug", web=True, cache=PERF),
 }
 
 
@@ -143,7 +152,7 @@ def uikit_modes():
             for suffix, build_type in (("", "RelWithDebInfo"), ("-debug", "Debug")):
                 found[target + suffix] = Mode(target + suffix, os.path.join(dev.ROOT, "build-" + target + suffix),
                                               build_type, platform=platform, simulator=simulator,
-                                              cache=CHECKED if build_type == "RelWithDebInfo" else None)
+                                              cache=CHECKED if build_type == "RelWithDebInfo" else PERF)
     return found
 
 
@@ -329,6 +338,27 @@ def simulator_runner(platform):
     return "%s;%s;--platform;%s" % (sys.executable, SIMULATOR_RUNNER, platform)
 
 
+# Where clang-cl is, if it is not on the path: LLVM's installer's directory, and Visual Studio's own copy of LLVM.
+CLANG_CL_DIRECTORIES = [os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "LLVM", "bin")]
+
+
+def clang_cl():
+    """Returns the cache entries that compile a Windows build with clang-cl and link it with LLVM's linker, after
+    ./dev.sh --clang-cl, or none for MSVC. MSVC's environment still gives the headers and the libraries."""
+    if not dev.CLANG_CL:
+        return []
+    found = shutil.which("clang-cl")
+    if found is None:
+        vs = os.environ.get("VCINSTALLDIR")
+        candidates = CLANG_CL_DIRECTORIES + ([os.path.join(vs, "Tools", "Llvm", "x64", "bin")] if vs else [])
+        found = next((os.path.join(d, "clang-cl.exe") for d in candidates
+                      if os.path.exists(os.path.join(d, "clang-cl.exe"))), None)
+    if found is None:
+        dev.fail("--clang-cl needs clang-cl: LLVM's installer, or Visual Studio's C++ Clang tools")
+    found = found.replace("\\", "/")
+    return ["-DCMAKE_C_COMPILER=" + found, "-DCMAKE_CXX_COMPILER=" + found, "-DCMAKE_LINKER_TYPE=LLD"]
+
+
 def configure(source, directory, build_type, flags="", out=None, web=False, platform=None, simulator=False,
               entries=None):
     """Configures the build of the sources in `source` into `directory`, of `build_type`, with the compiler and linker
@@ -393,8 +423,8 @@ def configure(source, directory, build_type, flags="", out=None, web=False, plat
     elif lines is None and dev.WINDOWS:
         # MSVC's default flags, such as /EHsc, stay, and the build's flags add to them. The linker takes none.
         dev.run(["cmake", "-S", source, "-B", directory, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=" + build_type,
-                 "-DCMAKE_C_FLAGS_INIT=" + flags, "-DCMAKE_CXX_FLAGS_INIT=" + flags, *options()], stdout=out,
-                stderr=out)
+                 "-DCMAKE_C_FLAGS_INIT=" + flags, "-DCMAKE_CXX_FLAGS_INIT=" + flags, *clang_cl(), *options()],
+                stdout=out, stderr=out)
     elif lines is None:
         dev.run(["cmake", "-S", source, "-B", directory, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=" + build_type,
                  "-DCMAKE_C_FLAGS=" + flags, "-DCMAKE_CXX_FLAGS=" + flags, "-DCMAKE_OBJC_FLAGS=" + flags,

@@ -6,11 +6,12 @@
 // natural dimensions. Nodes hold no pointers to client objects, so a client can build, compare and modify trees as
 // plain data. A client maps its own objects to nodes with keys (prLayoutNodeSetKey).
 //
-// Layout runs on the roots that it is given: nodes with no parent, each in a containing block of its own. The first is
-// the viewport's, which the tree's scenes show. Painting (pr/layout_scene.h) and geometry queries (pr/layout_query.h)
-// read the result of the last prLayoutTreeLayout, so a layout must follow every change before painting or querying.
-// Geometry is in layout units (PrLayoutUnit), relative to the top left of the containing block of the node's root: the
-// initial containing block for the viewport's root.
+// Layout runs on the boxes with no parent that it is given: the viewport's root, the boxes of its top layer over it,
+// and embedded roots, each in a containing block of its own. The tree's scenes show the viewport. Painting
+// (pr/layout_scene.h) and geometry queries (pr/layout_query.h) read the result of the last prLayoutTreeLayout, so a
+// layout must follow every change before painting or querying. Geometry is in layout units (PrLayoutUnit), relative to
+// the top left of the containing block of the node's root: the initial containing block for the viewport's root and the
+// boxes of its top layer.
 
 #pragma once
 
@@ -20,6 +21,7 @@
 #include "pr/layout_style.h"
 #include "pr/raw_string.h"
 #include "pr/string_view.h"
+#include "pr/text_geometry.h"
 #include "pr/texture_cache.h"
 #include "pr/vec.h"
 
@@ -32,6 +34,52 @@ extern "C" {
 // ---------------------------------------------------------------------------------------------------------------------
 // Trees
 
+// A handle to a node of a tree. Handles are never reused: after the node is erased, its handle refers to no node. This
+// makes it safe to hold handles across erases, as a compositor does for the nodes in its committed scenes.
+typedef uint64_t PrLayoutNode;
+
+// The null node handle.
+enum { kPrLayoutNodeNone = 0 };
+
+// The physical axes of a size query container's content box that its descendants may query.
+enum {
+    PrLayoutQueryAxisFlag_Width = 1 << 0,
+    PrLayoutQueryAxisFlag_Height = 1 << 1,
+};
+typedef uint8_t PrLayoutQueryAxisFlags;
+
+// What the descendants of a size query container may read of it (PrLayoutBoxStyle::containerType): the size of its
+// content box, physical, in the axes that it is a container in and whose size its record contains (containInline,
+// containBlock): its inline axis for inline-size, and both for size. A client gives a box that it makes a container the
+// size containment of its axes wherever containment applies (css-contain-2/#containment-size), and a box without it has
+// no axis there. A box that math layout sizes, whose content decides its inline size, has no axes. A query of an axis
+// that the state lacks is unknown (css-conditional-5/#size-container). `contentBox` is 0 in the axes that it does not
+// have. A container that breaks across fragmentainers is queried by the content box that it would have unbroken.
+typedef struct PrLayoutQueryState {
+    PrLayoutVec contentBox;
+    PrLayoutQueryAxisFlags axes;
+} PrLayoutQueryState;
+
+// What a tree asks of its client while it lays out, for the styles that depend on layout. Layout calls it on the thread
+// that lays out, between the layouts of the boxes that it is laying out. A verification's layout calls it too
+// (prLayoutTreeVerify).
+typedef struct PrLayoutStyler {
+    void* PR_NULLABLE context;
+
+    // Brings the descendants of the size query container `container` to `state`: sets their records, and creates,
+    // erases, inserts and removes nodes among them, as their styles for that state call for. Layout calls it each time
+    // it lays out the content of a box whose record makes it a container, before that content, so that the content is
+    // laid out in the styles of the state that it is laid out for, and a layout ends with each container's descendants
+    // in the styles of the state that its laid-out box has. A box laid out as an inline box, which is not atomic, is
+    // never called for, and a query of it is unknown.
+    //
+    // The function changes nothing but the descendants of `container`: not the container, its ancestors or anything
+    // else that layout has placed. It changes nothing if they are already in the styles of `state`, since the styles of
+    // a container's descendants are a function of its state. It neither lays the tree out nor reads its layout. Null if
+    // the client has no size query containers.
+    void (*PR_NULLABLE styleContents)(void* PR_NULLABLE context, PrLayoutNode container, const PrLayoutQueryState* state);
+} PrLayoutStyler;
+
 // What a tree lays text out with, and the target pixel ratio that it lays out and paints for. The tree holds a
 // reference to `font`. It shapes with `shaper`, which outlives it, on the thread that uses it.
 //
@@ -42,6 +90,7 @@ typedef struct PrLayoutTreeDesc {
     PrTextFont* PR_NULLABLE font;       // the text font of a font group that names none
     PrTextShaper* PR_NULLABLE shaper;
     float targetPixelRatio;             // target pixels per px, which font metrics snap to; zero if not yet known
+    PrLayoutStyler styler;              // what styles the content of size query containers
 } PrLayoutTreeDesc;
 
 // Creates an empty tree whose tables of records and groups hold only their defaults. One thread uses a tree at a time.
@@ -120,6 +169,10 @@ typedef uint8_t PrLayoutScrollbarKind;
 PR_CONSTANT float kPrLayoutScrollbarWidth = 15.0f;
 PR_CONSTANT float kPrLayoutScrollbarThinWidth = 11.0f;
 
+// The width, in px, of the strip along a box's edge where an overlay scrollbar is drawn. The scrollbar takes up no
+// space, so content that must not be covered by it, such as a table's last column, leaves this much space clear.
+PR_CONSTANT float kPrLayoutScrollbarOverlayBand = 12.0f;
+
 // Sets or returns the kind of the tree's scrollbars. Setting another kind lays the tree out and paints it again at its
 // next layout.
 void prLayoutTreeSetScrollbarKind(PrLayoutTree* tree, PrLayoutScrollbarKind kind);
@@ -142,13 +195,6 @@ PrTextFont* PR_NULLABLE prLayoutTreeDefaultFont(const PrLayoutTree* tree);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Nodes
-
-// A handle to a node of a tree. Handles are never reused: after the node is erased, its handle refers to no node. This
-// makes it safe to hold handles across erases, as a compositor does for the nodes in its committed scenes.
-typedef uint64_t PrLayoutNode;
-
-// The null node handle.
-enum { kPrLayoutNodeNone = 0 };
 
 // The kind of a node. Its flags say whether the node is a box that its record styles, rather than content of its
 // parent's lines, and whether it is an element, whose children are laid out in it.
@@ -202,7 +248,8 @@ PrLayoutNodeKind prLayoutNodeKind(const PrLayoutTree* tree, PrLayoutNode node);
 PrLayoutNode prLayoutTreeRoot(const PrLayoutTree* tree);
 
 // Inserts detached `node` as a child of element `parent`, before child `before`, or last if `before` is
-// kPrLayoutNodeNone. The node is not a root of the last layout.
+// kPrLayoutNodeNone. The node is not the viewport's root or an embedded root of the last layout. A box of the
+// viewport's top layer leaves it, and the next layout lays it out where it is inserted.
 void prLayoutTreeInsert(PrLayoutTree* tree, PrLayoutNode parent, PrLayoutNode node, PrLayoutNode before);
 
 // Detaches the node from its parent. The node and its descendants remain valid and can be inserted again.
@@ -215,6 +262,11 @@ PrLayoutNode prLayoutNodeLastChild(const PrLayoutTree* tree, PrLayoutNode node);
 PrLayoutNode prLayoutNodePreviousSibling(const PrLayoutTree* tree, PrLayoutNode node);
 PrLayoutNode prLayoutNodeNextSibling(const PrLayoutTree* tree, PrLayoutNode node);
 
+// Returns a negative number if `a` comes before `b` in preorder, a positive number if it comes after, and zero if they
+// are the same node or in no tree together. An ancestor comes before its descendants. The cost follows the depth of the
+// nodes and the siblings between the children of their deepest common ancestor that hold them.
+int32_t prLayoutNodeCompareOrder(const PrLayoutTree* tree, PrLayoutNode a, PrLayoutNode b);
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Styles and text
 
@@ -224,6 +276,11 @@ PrLayoutNode prLayoutNodeNextSibling(const PrLayoutTree* tree, PrLayoutNode node
 // contents (css-display-4/#valdef-display-contents). Every other node has a record.
 void prLayoutNodeSetStyle(PrLayoutTree* tree, PrLayoutNode node, PrLayoutStyleIndex style);
 void prLayoutNodeSetText(PrLayoutTree* tree, PrLayoutNode text, PrStringView value);
+
+// Records that the descendants of the size query container `container` are to be styled again, for a change that the
+// client has yet to apply to them (PrLayoutStyler::styleContents). The next layout lays out the container's content
+// again, even if its box is unchanged, and so calls the styler for it first.
+void prLayoutNodeRestyleContents(PrLayoutTree* tree, PrLayoutNode container);
 
 // Sets the record that styles `element` on the first formatted line of its block container
 // (css-pseudo-4/#first-line-styling), or kPrLayoutStyleNone for none. The text directly in the element is set and
@@ -248,14 +305,6 @@ typedef struct PrLayoutTextPosition {
     PrLayoutNode node;
     uint32_t offset;
 } PrLayoutTextPosition;
-
-// Which of two places a position stands at where it ends one part of the text and starts another, as at a soft wrap or
-// a level boundary: the start of the part after it in the order of the text, or the end of the part before it.
-enum {
-    PrLayoutTextAffinity_Downstream,
-    PrLayoutTextAffinity_Upstream,
-};
-typedef uint8_t PrLayoutTextAffinity;
 
 // A highlight of a range of a text node's text, such as a selection (css-pseudo-4/#highlight-pseudos): the bytes from
 // `start` to `end`, whose boxes (prLayoutNodeTextRangeBoxes) are filled with `background` behind the text, and whose
@@ -289,7 +338,7 @@ uint32_t prLayoutNodeHighlights(const PrLayoutTree* tree, PrLayoutNode text, PrL
 // and the text's highlights. A caret is an input of painting and never of layout.
 typedef struct PrLayoutCaret {
     PrLayoutTextPosition position;
-    PrLayoutTextAffinity affinity;
+    PrTextAffinity affinity;
     PrColor16 color;
 } PrLayoutCaret;
 
@@ -442,7 +491,7 @@ void prLayoutTreeRepaint(PrLayoutTree* tree);
 // (PrLayoutPainter::revision): the replaced elements whose content it is, the boxes whose background, mask or mask
 // border layers it paints, and the canvas if the root's background is among them. Returns true if anything is to be
 // drawn again. A tree that holds no painter with a revision returns false at once. A client that runs painters whose
-// revisions change calls this before each job.
+// revisions change calls this before each layout.
 bool prLayoutTreeRepaintPainters(PrLayoutTree* tree);
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -450,17 +499,45 @@ bool prLayoutTreeRepaintPainters(PrLayoutTree* tree);
 
 // Sets or returns the scroll offset of an element's scroll container, or of the viewport for kPrLayoutNodeNone. The
 // viewport scrolls the document and uses the root's overflow value; the root itself does not clip
-// (css-overflow-3/#overflow-propagation). The tree stores the offset unclamped. Painting and queries clamp it to the
-// scroll range of the last layout. Setting an offset drops the container's scroll anchor (prLayoutTreeLayout), so the
-// next layout chooses another from where the container then shows.
-void prLayoutNodeSetScroll(PrLayoutTree* tree, PrLayoutNode element, PrLayoutVec offset);
-PrLayoutVec prLayoutNodeScroll(const PrLayoutTree* tree, PrLayoutNode element);
+// (css-overflow-3/#overflow-propagation). The tree stores the offset unclamped, though for a container other than a
+// window of a longer content (prLayoutNodeSetVirtualScroll) only as far as a unit reaches, which is past any range it
+// has. Painting and queries clamp it to the scroll range of the last layout. Setting an offset drops the container's
+// scroll anchor (prLayoutTreeLayout), so the next layout chooses another from where the container then shows.
+void prLayoutNodeSetScroll(PrLayoutTree* tree, PrLayoutNode element, PrLayoutScrollVec offset);
+PrLayoutScrollVec prLayoutNodeScroll(const PrLayoutTree* tree, PrLayoutNode element);
+
+// A scroll container's content as a window of a longer content, as a list that lays out only the items near what it
+// shows is. Along `axes`, the longer content's scrollable overflow reaches from `start` to `end`, in the container's
+// unscrolled space, as it would if all of it were laid out, and the content that the container lays out has its origin
+// at `base` in it. The other fields along other axes are not read.
+typedef struct PrLayoutVirtualScroll {
+    PrLayoutScrollFlags axes;
+    PrLayoutScrollVec start;
+    PrLayoutScrollVec end;
+    PrLayoutScrollVec base;
+} PrLayoutVirtualScroll;
+
+// Makes the content of the element's scroll container a window of a longer content as `desc` says, or makes it the
+// whole content again if `desc` has no axes. Along the window's axes, the container's scroll range is the range of the
+// longer content, its offsets are offsets in it, and the scrollbars, keys and smooth scrolls go over all of it. At an
+// offset, what the container lays out scrolls by the offset less `base`, which stays within the range of what it lays
+// out: past it, the container shows the end of what it lays out, as a compositor's scroll ahead of the client does,
+// until the client lays out the window there. The container's offset stays as it is, so a new base moves what it lays
+// out under it. Scroll anchoring passes over the container, whose client knows what it shows.
+void prLayoutNodeSetVirtualScroll(PrLayoutTree* tree, PrLayoutNode element, PrLayoutVirtualScroll desc);
+
+// Sets the scroll containers, of `count` nodes or the viewport for kPrLayoutNodeNone, whose offsets drive what a
+// compositor cannot compute from a scene, as an animation that a scroll drives and the compositor does not play is. A
+// compositor moves none of them: it hands the client what each takes of a scroll (PrLayoutScroll), and a frame shows
+// each at the client's committed offset, with what the offset drives. Replaces the containers set before. A scene holds
+// them.
+void prLayoutTreeSetDependentScrolls(PrLayoutTree* tree, const PrLayoutNode* PR_NULLABLE nodes, uint32_t count);
 
 // A move of a scroll container's offset that scroll anchoring made: the element's, or the viewport's for
 // kPrLayoutNodeNone.
 typedef struct PrLayoutScrollAdjustment {
     PrLayoutNode node;
-    PrLayoutVec delta;
+    PrLayoutScrollVec delta;
 } PrLayoutScrollAdjustment;
 
 // Writes to `out` up to `capacity` of the moves that scroll anchoring made since the last call, one for each container,
@@ -470,23 +547,39 @@ uint32_t prLayoutTreeTakeScrollAdjustments(PrLayoutTree* tree, PrLayoutScrollAdj
 // ---------------------------------------------------------------------------------------------------------------------
 // Layout
 
-// A root that a layout lays out: a box with no parent, an element or a replaced element such as the root svg element of
-// an SVG document, and the extent of its containing block.
+// The content of a viewport: the root, a box with no parent or kPrLayoutNodeNone for a viewport with no content, the
+// extent of the viewport, and the viewport's top layer, the boxes with no parent rendered over the root, from the
+// bottom (css-position-4/#top-layer). A viewport with no root has no top layer.
+typedef struct PrLayoutViewport {
+    PrLayoutNode root;
+    PrLayoutVec extent;
+    const PrLayoutNode* PR_NULLABLE topLayer;
+    uint32_t topLayerCount;
+} PrLayoutViewport;
+
+// A root embedded in the content of a replaced element: a box with no parent, an element or a replaced element such as
+// the root svg element of an SVG document, and the extent of its containing block.
 typedef struct PrLayoutRoot {
     PrLayoutNode node;
     PrLayoutVec extent;
 } PrLayoutRoot;
 
-// Lays out `count` roots, at least one, committing an open frame first (pr/layout_frame.h).
+// Lays out the viewport and `count` embedded roots, committing an open frame first (pr/layout_frame.h).
 //
-// The first root is the viewport's, in a viewport of its extent, which is the initial containing block
-// (css-display-4/#initial-containing-block). Its node may be kPrLayoutNodeNone for a viewport with no content. Its
-// background is the canvas's, the viewport scrolls it and takes its overflow, and fixed boxes are placed in the
-// viewport. A scene shows it.
+// The viewport's root is laid out in the viewport, whose scrollport is the initial containing block
+// (css-display-4/#initial-containing-block), in flow whatever its position. Its background is the canvas's, the
+// viewport scrolls it and takes its overflow, and fixed boxes are placed in the viewport. A scene shows it.
 //
-// Each other root is laid out in a containing block of its extent, which holds every box out of flow under it, as an
-// embedded document's root is: by a replaced element's painter (prLayoutNodeDraw), which draws it in its content.
-// Viewport units in it are still the viewport's.
+// Each box of the top layer is laid out after the root, as if it were the root's sibling (css-position-4/#top-styling):
+// out of flow in the initial containing block, whose writing mode is the root's (css-writing-modes-4/#principal-flow),
+// from a static position at its start corner, or in the viewport if its position is fixed. Its containing block holds
+// every box out of flow under it that no box in it holds. The viewport's scene shows the top layer over the root, in
+// its order, and none of the root's effects applies to it. A fixed box of the top layer stays in place in the viewport,
+// with what it holds, as a fixed box does. Any other scrolls with the viewport's content.
+//
+// Each embedded root is laid out in flow in a containing block of its extent, which holds every box out of flow under
+// it, as an embedded document's root is: by a replaced element's painter (prLayoutNodeDraw), which draws it in its
+// content. Viewport units in it are still the viewport's.
 //
 // Layout is incremental: a block box reuses its cached result, subtree included, when nothing in the subtree changed
 // and its constraint space is the same. A change confined to a record's paint groups invalidates no layout.
@@ -497,7 +590,8 @@ typedef struct PrLayoutRoot {
 // moves the container's offset by as far as the anchor moved in that axis, unless a change that suppresses anchoring
 // reached the anchor in a layout in the same viewport extent (css-scroll-anchoring-1/#suppression-triggers). A layout
 // that has nothing to lay out anchors nothing.
-void prLayoutTreeLayout(PrLayoutTree* tree, const PrLayoutRoot* roots, uint32_t count);
+void prLayoutTreeLayout(PrLayoutTree* tree, const PrLayoutViewport* viewport, const PrLayoutRoot* PR_NULLABLE roots,
+    uint32_t count);
 
 // Work counts for the last layout and paint, for tests, benchmarks and debugging. The counters name the work that the
 // implementation does, and change when it does.

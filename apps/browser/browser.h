@@ -1,15 +1,14 @@
 // The browser: its tabs, the chrome around them, and what every tab's page shares.
 //
-// The browser runs on three threads:
+// The browser runs on two threads:
 //
 //   - The window's thread takes the window's events and frames. It builds the chrome with Studio Kit, posts input and
 //     frames to the active tab's view, and presents the window's compositor: the chrome's scene, which shows the active
 //     tab's page in its page's box.
-//   - The page's thread runs the agent's event loop (prDomAgentRun), which runs every tab's page. It opens and closes
-//     the tabs' pages, and after each run it publishes what the chrome shows of each tab.
-//   - The agent's layout thread lays out and records the pages in jobs of about a frame's work. As each job finishes,
-//     the tab's view commits its scene to the window's compositor, for the tab's embed, which asks the window for a
-//     frame.
+//   - The page's thread runs the agent's event loop (prDomAgentRun), which runs every tab's page and their rendering
+//     updates. It opens and closes the tabs' pages, and after each run it publishes what the chrome shows of each tab.
+//     Each rendering update of a tab ends with its view committing the tab's frame to the window's compositor, for the
+//     tab's embed, which asks the window for a frame.
 
 #pragma once
 
@@ -21,16 +20,19 @@
 #include "pr/audio_mixer.h"
 #include "pr/base.h"
 #include "pr/cache.h"
+#include "pr/clock.h"
 #include "pr/command.h"
 #include "pr/compress.h"
 #include "pr/draw.h"
 #include "pr/draw_display.h"
 #include "pr/draw_renderer.h"
 #include "pr/fetch.h"
+#include "pr/file.h"
 #include "pr/font_set.h"
 #include "pr/gpu.h"
 #include "pr/html_js.h"
 #include "pr/html_page.h"
+#include "pr/html_print.h"
 #include "pr/html_storage.h"
 #include "pr/html_view.h"
 #include "pr/http.h"
@@ -58,6 +60,7 @@
 #include "apps/browser/favorites.h"
 #include "apps/browser/frame_state.h"
 #include "apps/browser/history.h"
+#include "apps/browser/pdf_navigation.h"
 #include "apps/browser/statistics.h"
 #include "apps/browser/tab_info.h"
 
@@ -120,32 +123,54 @@ struct Tab {
     bool closing = false;
 
     // A print that the page's thread made for the window's thread to save, under the mutex: the document's bytes, the
-    // file that a Save dialog answered for it, and whether it was written. `printed` is true from the print until the
-    // window's thread takes it.
+    // file that a Save dialog answered for it, and how its print ended: Ok, Io if the document did not load, or another
+    // status if it could not be written. `printed` is true from the print until the window's thread takes it.
     Array<uint8_t> printBytes;
     PrAppDataSource printFile = kPrAppDataSourceNone;
-    bool printOk = false;
+    PrStatus printStatus = PrStatus_Ok;
     bool printed = false;
 
     // The page's thread's state. `pending` is the URL of the navigation that the window asked for, which the chrome
-    // shows until the page's document is the new one. `loadStarted` is when that navigation started, and zero ticks
-    // once its load has been reported.
+    // shows until the page's document is the new one. `loadStarted` is when that navigation started, on the browser's
+    // clock, and absent once its load has been reported.
     PrHtmlSessionHistory* PR_NULLABLE history = nullptr;
     PrHtmlPage* PR_NULLABLE page = nullptr;
     String pending;
-    PrTimePerf loadStarted{};
+    PrClockTime loadStarted{};
 
-    // The page's thread's account of a viewport's changes under --trace: the viewport last seen, when the first of the
-    // changes that have not settled arrived, and the jobs that they took and those laid out at a viewport already
-    // replaced.
-    PrVec2 traceExtent{};
-    double traceResized = 0;
-    uint32_t traceJobs = 0;
-    uint32_t traceStale = 0;
+    // The page's thread's print of the tab's document, which loads it afresh until it is ready to write, the file that
+    // the document goes to, and whether it is written for archiving. A print that is not ready yet gives way to the
+    // tab's next print, and to its closing.
+    PrHtmlPrintJob* PR_NULLABLE printJob = nullptr;
+    PrAppDataSource printing = kPrAppDataSourceNone;
+    bool printArchival = false;
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The browser
+
+// A store's failure that the user was last told of, and whether to tell them of it in the next round: each new failure
+// opens a dialog once.
+struct StorageNotice {
+    PrStatus status = PrStatus_Ok;
+    bool open = false;
+};
+
+// The views of the sidebar beside a PDF.
+enum {
+    PdfSidebarView_Thumbnails,      // a thumbnail of each page
+    PdfSidebarView_Outline,         // the PDF's outline (pr/pdf_outline.h)
+};
+typedef uint8_t PdfSidebarView;
+
+// A thumbnail of a page of a PDF that a worker draws for the chrome (prHtmlPdfThumbnailDraw), and asks the window for a
+// frame to show. `done` is set last, once the job no longer touches what it holds, and the chrome then frees it.
+struct ThumbnailJob {
+    Browser* browser;
+    PdfRef pdf;
+    uint32_t page = 0;
+    Atomic<bool> done;
+};
 
 // The chrome's state between rounds, on the window's thread.
 struct Chrome {
@@ -170,6 +195,40 @@ struct Chrome {
     bool deleteCache = true;        // the HTTP cache's responses
     bool deleteSiteData = false;    // every origin's local storage
 
+    StorageNotice siteData;         // the sites' local storage (prHtmlStorageProviderStatus)
+    StorageNotice cache;            // the HTTP cache (browserCacheStatus)
+
+    // The page field of a tab that shows a PDF, which shows the current page's number. While the field has focus, its
+    // text is the user's. `pageTab` is the tab whose page the field shows, and `focusPage` is true to move focus to the
+    // field in the next round.
+    String pageText;
+    const Tab* PR_NULLABLE pageTab = nullptr;
+    bool pageFocused = false;
+    bool focusPage = false;
+
+    // The sidebar beside a PDF that the active tab shows: whether it shows, and the view that the user chose, which is
+    // the thumbnails' for a PDF without an outline. `outlinePdf` keeps the PDF whose outline `outline` shows, and
+    // `outlineFold` is the fold that a round asked for, which the next round applies before its rows read the outline.
+    // A view brings the current page's row into view when the PDF, the page or the view changes.
+    bool pdfSidebar = false;
+    PdfSidebarView pdfView = PdfSidebarView_Thumbnails;
+    PdfRef outlinePdf;
+    OutlineRows outline;
+    PrKitTreeFold outlineFold{.row = kPrKitRowNone};
+
+    // The item that the user went to last, which is the current section while its page is current.
+    uint32_t outlineChosen = kPrPdfOutlineItemNone;
+
+    // The cursors of the sidebar's views, and the PDF, page and view that a view last brought into view.
+    PrKitSelection outlineSelection{};
+    PrKitSelection thumbnailSelection{};
+    PdfRef followedPdf;
+    uint32_t followedPage = 0;
+    PdfSidebarView followedView = PdfSidebarView_Thumbnails;
+
+    // The thumbnails that workers draw, which the chrome frees once they are done (ThumbnailJob).
+    Array<ThumbnailJob*> thumbnailJobs;
+
     // The box that the active tab's page fills, or none while the tab shows the start page. Its bounds come from the
     // layout of the last frame, in px, and are empty while there is no box.
     PrLayoutNode slot = kPrLayoutNodeNone;
@@ -182,11 +241,14 @@ constexpr FrameCauses kFrameCompositorAsked = FrameCauses(1) << FrameCause_Count
 
 // The browser's state, which main() composes.
 struct Browser {
+    PrClock* PR_NULLABLE clock = nullptr;      // the application's clock, which the pages and the frames run on
+    PrFileSystem* PR_NULLABLE files = nullptr;
+
     // The options of the command line.
-    Array<String> addresses;                // the URLs that open first, a tab each
+    Array<String> arguments;                // the addresses that it names, as the address bar reads them
+    Array<String> addresses;                // the URLs that open first, a tab each, which the arguments resolve to
     String cacheDirectory;                  // the HTTP cache's directory, or empty for the platform's cache directory
     bool stats = false;                     // true to print the frames' statistics once a second
-    bool trace = false;                     // true to print what the views do with their layout jobs
 
     // What every page shares: text, images, media, storage, the network, the agent whose event loop runs the pages, and
     // the script engine of the agent.
@@ -203,6 +265,8 @@ struct Browser {
     PrTaskPool* PR_NULLABLE workers = nullptr; // threads that share the agent's work with the page's thread, such as
                                                // restyles
     PrStorage* PR_NULLABLE cache = nullptr;
+    PrStatus cacheOpened = PrStatus_Ok;     // why the cache's directory did not open, if it did not: the cache is then
+                                            // kept in memory
     PrHtmlStorageProvider* PR_NULLABLE localStorage = nullptr;
     PrHtmlStorageProvider* PR_NULLABLE sessionStorage = nullptr;
     PrNet* PR_NULLABLE net = nullptr;
@@ -212,6 +276,15 @@ struct Browser {
     PrFetchNetwork* PR_NULLABLE fetcher = nullptr;  // answers the browser's own pages, and passes the rest to `network`
     PrDomAgent* PR_NULLABLE agent = nullptr;
     PrHtmlJsEngine* PR_NULLABLE engine = nullptr;
+
+    // What the tabs' prints present their documents with (pr/html_print.h): lib/draw's CPU renderer on a memory device
+    // of their own, whose cache realizes their images on `workers` and wakes the agent as each arrives. The writer
+    // reads the images in place there, as it cannot on the window's device. A print presents with them even where the
+    // window renders in memory too, so that what a print writes never depends on what the window renders with.
+    PrGpuDevice* PR_NULLABLE printDevice = nullptr;
+    PrTextureCache* PR_NULLABLE printTextures = nullptr;
+    PrDrawGlyphDecoder* PR_NULLABLE printGlyphs = nullptr;
+    PrDrawRenderer* PR_NULLABLE printRenderer = nullptr;
 
     // The local time zone as it was at the start or at the latest TimeZoneChanged event, which the window's thread
     // reads (tabsSetTimeZone).
@@ -256,10 +329,6 @@ struct Browser {
     PrUi* PR_NULLABLE ui = nullptr;
     PrKit* PR_NULLABLE kit = nullptr;
     PrCache* PR_NULLABLE icons = nullptr;
-
-    // The safe area and backdrop of the window's last frame, for prKitWindow.
-    PrAppInsets safeArea{};
-    PrAppWindowBackdrop backdrop = PrAppWindowBackdrop_Opaque;
 
     Chrome chrome;
 
@@ -327,7 +396,7 @@ struct Browser {
     // frame.
     uint64_t framesHandled = 0;
     uint64_t framesRendered = 0;
-    double statsSince = 0;             // seconds on the clock of PrAppFrame::time, or zero before the first frame
+    PrClockTime statsSince{};          // a time of PrAppFrame::time, or absent before the first frame
     uint32_t statsFrames = 0;          // every frame, whether it rendered or not
     uint32_t statsRendered = 0;
     uint32_t statsSkipped = 0;
@@ -347,16 +416,15 @@ struct Browser {
     // window shows.
     FrameCauses frameCauses = 0;
     bool frameSkipped = false;
-    bool captureWanted = false;        // a capture of the window waits for a frame that renders (prAppWindowSetCapture)
 
     // What asks for the next frame, on the window's thread: the causes recorded since the last frame, the times that
-    // the last frame's outputs asked for a frame at, each zero for none, and which of its outputs asked for another
+    // the last frame's outputs asked for a frame at, each absent for none, and which of its outputs asked for another
     // frame at once.
     FrameCauses asked = 0;
-    double chromeDue = 0;
-    double pageDue = 0;
-    double imageDue = 0;
-    double statsDue = 0;
+    PrClockTime chromeDue{};
+    PrClockTime pageDue{};
+    PrClockTime imageDue{};
+    PrClockTime statsDue{};
     bool chromeWanted = false;
     bool pageWanted = false;
     bool compositorWanted = false;
@@ -377,6 +445,10 @@ void browserWantFrame(Browser& b, FrameCauses causes);
 
 // Returns true while the window collects the GPU's time for the frames' statistics.
 bool browserCollectsStats(const Browser& b);
+
+// Returns Ok while the HTTP cache keeps what it is given on the disk, or why it does not: its directory did not open,
+// or it stopped saving (prStorageStatus).
+PrStatus browserCacheStatus(const Browser& b);
 
 // Returns the active tab, or null if there is none.
 Tab* PR_NULLABLE browserActiveTab(const Browser& b);

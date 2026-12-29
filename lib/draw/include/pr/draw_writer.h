@@ -70,14 +70,19 @@ typedef struct PrDrawWriterOptions {
     const PrImageCodecSet* PR_NULLABLE images;      // encodes the images of a format that embeds them encoded, as PNG;
                                                     // without it, such a format writes no images
 
-    // The renderer that rasterizes what the format cannot express into pixels (prDrawRendererRenderPartPixels), such as
-    // the CPU renderer on a memory device. The textures that the pages draw must be on its device, from which the
-    // writer reads them. Without a renderer, the writer omits both and writes everything else. It must outlive the
-    // writer.
+    // The renderer that rasterizes what the format cannot express into pixels (prDrawRendererRenderPartPixels). It
+    // renders in memory (prDrawRendererRendersInMemory), as the CPU renderer on a memory device does, and the textures
+    // that the pages draw are on its device, whose texels the writer reads in place. Content that a renderer on another
+    // device presents is recorded again for this one to be written. Without a renderer, the writer omits both what it
+    // rasterizes and the textures, and writes everything else. It must outlive the writer.
     PrDrawRenderer* PR_NULLABLE rasterizer;
 
     float rasterScale;                              // the target pixels per px at which a writer rasterizes what its
                                                     // format cannot draw, finite and above zero
+
+    // Writes each document for long-term archiving, as its format's archival standard defines it, and claims it:
+    // PDF/A-4 (ISO 19005-4) for PDF, whose colors are sRGB. A format without an archival standard ignores it.
+    bool archival;
 } PrDrawWriterOptions;
 
 // Returns options without codecs or a glyph decoder, which rasterize at two target pixels per px.

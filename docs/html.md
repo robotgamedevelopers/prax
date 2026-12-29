@@ -87,7 +87,7 @@ generator takes them from WHATWG's `entities.json`.
   quota, in memory or on disk (`lib/storage`). Local storage is shared by every browsing context, and session storage
   by a tab's navigations. An opaque origin, or a host that gives no provider, has no storage, and the attribute throws.
   `pr_shell` keeps both in memory and empties them for each run, and the browser keeps local storage in the user's
-  data directory (`prFileUserDirectory`).
+  data directory (`PrFileLocation_Data`).
 - Scripts run in this order:
   - A parser-blocking script pauses the parse until it is fetched and no sheet that the parser inserted is still being
     fetched (html/#pending-parsing-blocking-script). Then the script runs, and the parse continues in tasks. The XML
@@ -150,7 +150,11 @@ generator takes them from WHATWG's `entities.json`.
   loads as an HTML document whose body holds that DOM, and an element's children can be set to it, whole or as the
   source streams. Tasks build a streamed document a slice at a time, as they parse HTML. A document parses the variant
   that its content type names (RFC 7763): `CommonMark` alone, `GFM`'s extensions, or, for any other variant or none,
-  the extensions that GitHub renders.
+  the extensions that GitHub renders and front matter.
+- A document of Markdown is the HTML document that a static site generator makes of it. Its head holds a `title` of
+  the Markdown's title, and its `html` element's `lang` is the Markdown's language
+  ([markdown.md](markdown.md#title-and-language)), each as the Markdown has it after each change. Markdown that declares
+  no language takes the document's default, as HTML does, from the Content-Language that a host serves it with.
 - The builder takes the events of lib/markdown's HTML (`prMarkdownWriteHtml`) and feeds tree construction
   tokens that it makes from them (`htmlTokenizerMakeTag`, `htmlTokenizerMakeCharacters`), so that Markdown's text is
   never tokenized. Raw HTML goes through the tokenizer. While raw
@@ -173,20 +177,25 @@ generator takes them from WHATWG's `entities.json`.
   an iframe's window, and the windows that have a task due take turns. Each window keeps its own task queue and
   timers. A discarded iframe's window leaves the loop, and a window whose load is running on the stack runs no task
   except from its settle hook.
-- The Window's timers, animation frames and animations run on the host's clock (`PrHtmlHost::now`), or else on the
-  system's clock. A host that steps its own clock runs pages deterministically, as the tests do.
-- A rendering update reveals the document, fires the scroll events that are due, moves its presentation's animations to
-  the frame's time and fires the transition and animation events that changed, runs the animation frame callbacks, and
-  computes the document's styles, which starts the transitions that its changes make. The host's view then lays out and
-  paints the document. Updates are due while frames are requested, while events are waiting, if styles changed, or while
-  the presentation's animations run. A page is idle (`prDomAgentIsIdle`) once nothing is pending except frames for
-  animations that send no more events, so an infinite animation's iterations do not keep a page busy.
-- A view (`pr/html_view.h`) is how a host presents a browsing context. It sizes the viewport, which the media
-  environment follows. It commits the scene of each job to a compositor and starts the next job if something changed.
-  It hands the offsets that the compositor scrolled back to the document, whose next rendering update fires their
-  events. And it routes the host's input (`PrAppEvent`, `prHtmlViewEvent`) to the document's elements. A host calls the
-  view when its frames start, as tasks run, and when the agent's layout thread finishes its jobs
-  (`prDomAgentSetLayoutDone`).
+- The Window's timers, animation frames, animations, event timestamps and dates run on the host's clock
+  (`PrHtmlHost::clock`), or else on its agent's. An iframe's window runs on the clock of the window around it. A host
+  that steps its own clock runs pages deterministically, as the tests do.
+- A top-level window runs one rendering update for itself and every iframe window in its tree, which run none of their
+  own. The update runs each step for every document before the next step, in the iframes' shadow-including tree order:
+  it reveals the documents, fires the scroll events that are due, moves the presentations' animations to the frame's
+  time and fires the transition and animation events that changed, runs the animation frame callbacks, and settles each
+  presentation (`prCssPresentationSettle`) before and after the ResizeObserver callbacks. The focus fix-up follows in
+  every document, then a last settle of every document, since its events run script, then the intersection observations.
+  The view's steps begin and end it: the first takes the compositor's scrolls and the pointer's hover, and the last
+  records every document and commits the frame. Updates are due while frames are requested, while events are waiting, if
+  styles changed, while the presentation's animations run, or while the view has something to show
+  (`prHtmlPageRendersNext`). A page is idle (`prDomAgentIsIdle`) once nothing is pending except frames for animations
+  that send no more events, so an infinite animation's iterations do not keep a page busy.
+- A view (`pr/html_view.h`) is how a host presents a top-level browsing context. It sizes the viewport, which the media
+  environment follows. It presents each rendering update's frame to a compositor in one commit. It hands the offsets
+  that the compositor scrolled back to the document, whose rendering update fires their events. And it routes the
+  host's input (`PrAppEvent`, `prHtmlViewEvent`) to the document's elements. A host runs the agent's event loop, which
+  runs the rendering updates as they come due, and tells the view when its frames start.
 - A user's wheel scrolls in the compositor, on the host's thread, unless the document may cancel it. An element's
   wheel listener that is not passive puts the element's box, with what its descendants reach, in its scene's wheel
   region, and such a listener on the window, the document, its root or its body puts the whole viewport there. The
@@ -194,6 +203,13 @@ generator takes them from WHATWG's `entities.json`.
   for a wheel that waits, and scrolls the document as the event's default action. The compositor scrolls a wheel that
   does not wait, and the view then fires a `wheel` that cannot be canceled. A sequence of
   wheels is one gesture. It keeps the target of its first wheel, and its first wheel decides whether the rest wait.
+- A scroll container whose offset drives what the compositor cannot compute is the document's to move, so that no
+  frame shows its offset without what the offset drives. A document's settle names the containers whose
+  progress-based timelines drive an animation that the compositor does not play (`prLayoutTreeSetDependentScrolls`).
+  The compositor's scrolls still chain through them, but hand the document what each takes, which the view applies
+  when it takes the compositor's scrolls, gliding on from where the container is heading if the compositor would have
+  glided. A composited animation on a progress-based timeline keeps its layer while it plays or finished, so that a
+  scroll alone brings it back into effect on the compositor. Keys and scrollbars scroll in the document always.
 - Input reaches into frames. The view hit tests through a frame's content box into the frame's document, so the
   pointer and the wheel go to that document's elements, and keys go to the focused frame's focused element. A scroll
   that a frame's document cannot take passes on to the containers around the frame, unless its root's
@@ -206,9 +222,6 @@ generator takes them from WHATWG's `entities.json`.
   whether the user agent autofilled a control (`:autofill`). A restyle asks the host (`PrHtmlHost::elementState`), and a
   script always sees a link as unvisited. The host calls `prHtmlPageInvalidateHostStates` once what it knows changes,
   which restyles the elements that the change can reach.
-- A rendering update does not wait for the layout thread. Its styles are computed at once, and the layout tree takes
-  them when the view starts the next job, so the page's tasks continue while the layout thread lays out
-  (`prCssPresentationIsBusy`).
 - A click that is a MouseEvent runs the activation behavior of an a or area element, or of an SVG a element that is a
   hyperlink, at or above the click's target. The activation behavior follows the hyperlink. Following a URL of the
   document with a fragment scrolls to the element that the fragment indicates, and that element becomes the document's
@@ -221,9 +234,9 @@ generator takes them from WHATWG's `entities.json`.
   rules apply, as its paper and margins give it, and the document's `@page` rules give each page's size, margins and
   background over it (css-page-3/#page-properties), by the page's name, side, and whether it is the first or a blank
   page.
-- Layout asks for a page's box on whichever thread lays the tree out, and the rules are the document's, which only the
-  document's thread reads. So the view resolves the boxes ahead, for every kind of page that the rules' selectors tell
-  apart, each time the host asks for the page count, and layout reads only those boxes.
+- Layout asks for a page's box from within the layout tree, which knows nothing of the document's rules. So the view
+  resolves the boxes ahead, for every kind of page that the rules' selectors tell apart, each time the host asks for
+  the page count, and layout reads only those boxes.
 - Each page's margin boxes come from its @page rules' margin rules (css-page-3/#margin-boxes), which the
   presentation makes into boxes of the tree once the content is laid out into pages (css.md, Page-margin boxes). So
   counting pages lays the content out, makes the margin boxes from what each page holds, and lays out again, which
@@ -239,16 +252,30 @@ generator takes them from WHATWG's `entities.json`.
 An `iframe` is a replaced element whose content is embedded. Its slot shows the document of its browsing context. That
 document is laid out in a viewport of the iframe's content box. A script's query, or a scroll, in the frame's document
 first brings the parent's layout up to date and takes the content box from it (`DomDocumentHost::viewport`), so a frame
-that measures or scrolls itself while it loads sees its real size. A view lays the document out in the extent of the
-slot that the last scene around it gave, which is the same box. The view prepares every document's job before it posts
-any, so the jobs run back to back on the agent's layout thread, and it commits each job's scene to the compositor by
-the document's id.
+that measures or scrolls itself while it loads sees its real size. A rendering update settles the frame's document after
+its parent's, in the same way, so the frame that the view commits shows the frame's document laid out in the box that
+the parent's scene gives it. The view commits each document's scene to the compositor by the document's id.
 
 An `img` is a replaced element of its presentation's tree. Its box is sized by the natural size of the image of its
 current request, and draws the image, decoded by the host's codec (`PrHtmlHost::images`). An SVG image is instead parsed
 as its own document and drawn by `lib/svg` at the size that the box shows it ([svg.md](svg.md)), and loads nothing else.
 If there is no image, the box draws nothing. A new image tells the presentation that what the element shows has changed,
 which sets the box's natural size and content without a restyle.
+
+A navigable whose response is a PDF shows it in the PDF viewer's document (`html/src/html_pdf.h`): a section and an
+embed for each page, down one scroll. The viewer is the model of a reader's interface, which a host presents in its own
+(`pr/html_pdf.h`), for every viewer, a frame's as well as a tab's:
+
+- **The page most in view** is found in each rendering update, once the update has laid the document out: a search
+  through the pages' boxes, which go down the document in order, for those that show, whose cost follows the pages
+  that show and not the document's length. A host reads it, so that what shows the current page follows a scroll at the
+  cost of a read.
+- **Moves** to a page or to a destination, such as an outline item's (`pr/pdf_outline.h`), scroll the document, and the
+  zoom stays the page's.
+- **The PDF** is counted by references and read from any thread, so that a host shows its outline and its pages'
+  thumbnails from its own. A thumbnail is the page's recording, drawn on demand and kept for the thumbnails asked for
+  most recently, a bounded number, which a host shows as a list source that its renderer renders once at the
+  thumbnail's size.
 
 ## Button layout
 
@@ -303,6 +330,39 @@ them over through `clipboardData`. The clipboard is the application's, through t
 (`prHtmlViewSetWindow`). A paste reads it, and the view posts the text that the read returns to its agent as a Paste
 event. A paste that the user chooses from a system menu reaches the view as a Paste event from the host.
 
+## Selecting a document's text
+
+The user selects a document's text through the view, and the result is the document's selection (selection-api), so
+scripts read it and selectionchange fires as for a script's change. The view keeps the range that it gives the
+selection alive, as the selection holds its range only weakly.
+
+- **Shown text.** A selection moves over the geometry of the text boxes that show the document's Text nodes
+  (`prLayoutTextGeometry`), with a filter that leaves out text the user cannot select: generated content, a text
+  control's field, hidden text, and text whose used `user-select` is `none`. CSS maps between the two
+  (`css/src/css_selection.h`): a boundary point stands at the nearest such text, in flat tree order, and a position of a
+  box at the boundary point in its node. A position in a shadow tree goes into the selection at its host's edge, since
+  the selection holds no point outside the document tree.
+- **Input.** A press places a caret, two select a word and three a paragraph, and a drag extends from what the press
+  selected, keeping its unit whole. Shift extends from the anchor, by a press or an arrow. Select-all selects the
+  children of the editing host or the body, and copy writes the selection's text as rendered. A press on a link, an
+  image, a draggable element, a widget or unselectable text leaves the selection alone, and a press in a text control
+  selects in the control and collapses the document's selection before it, as focusing a control does in browsers.
+  A mousedown that a listener cancels selects nothing. A drag's moves between two updates extend the selection once,
+  to the last of them, before any other input.
+- **A point off text.** A press or a drag stands at the text of the box under the pointer: the topmost box there that
+  holds text, or the nearest box around it that does, and in it, the nearest line and the nearest position along it
+  (`prLayoutTextPositionFromPoint`). A box takes the text in its flow, not that of the floats and the boxes out of flow
+  inside it, which the pointer reaches only over them. Between paragraphs, beside a line or below a column's end, the
+  pointer so stays in its column, rather than reaching text level with it in a box beside it. CSSOM View leaves this to
+  hit testing, which no specification defines yet, and caretPositionFromPoint answers the same way.
+- **selectstart.** A change that the user makes to an empty or collapsed selection first fires selectstart at the node
+  where the new selection starts, and a listener that cancels it keeps the selection as it was. A drag continues what
+  its press started and fires none.
+- **Painting.** The presentation marks the text boxes that the selection covers with highlights in the colors of
+  their element's `::selection`, again when the selection or the boxes change.
+
+A PDF viewer's selection is its own, over the PDF's text (`html/src/html_pdf.h`).
+
 ## Semantics
 
 A document's semantics (`pr/html_semantics.h`) is a pass over the DOM, apart from painting, that builds the semantic
@@ -313,9 +373,9 @@ and reads style and layout only to learn what is hidden.
 - **Roles.** Each element's role is its `role` attribute's first token that names a WAI-ARIA role, or else its implicit
   role, as HTML-AAM's element role mappings give it. The node takes the role, and the structure type that the element
   maps to, which says more than the role for ruby, quotations and description lists: headings by their level
-  (`aria-level`, or the element's rank), paragraphs, lists and their items, tables, rows, header and data cells, figures
-  and images, links, block quotes, code. An element whose role is generic, none or presentation adds no node, and its
-  children join its parent's. So does a role that has no structure type of its own.
+  (`aria-level`, at any depth, or the element's rank), paragraphs, lists and their items, tables, rows, header and
+  data cells, figures and images, links, block quotes, code. An element whose role is generic, none or presentation
+  adds no node, and its children join its parent's. So does a role that has no structure type of its own.
 - **Content.** A text node is a key child of the node of its nearest element that adds one. An image, and any element
   whose role is img, is a figure whose alternate text is its accessible name (accname-1.2/#computation-steps), and its
   own key is its child, since layout marks a replaced element by its element. Its descendants add nothing.
@@ -333,6 +393,8 @@ and reads style and layout only to learn what is hidden.
   the presentation lists with its link, and the structure makes a link of each copy, after the document's content, so
   that the link stays a link on every page. The running element itself, which no box shows where it is, is left out.
 - **Names and text.** A link's URI is its `href`, resolved against the document's base URL. A link to a fragment of the
-  document goes to the first key of the element that the fragment indicates, in tree order. A heading's title is its
-  text content, which the outline shows. An `abbr`'s `title` is its expansion. An element's `lang` is its node's
-  language when it differs from its parent's, and the document's language is the root's.
+  document goes to the first key of the element that the fragment indicates, in tree order, and keeps the fragment
+  as its name. A cell's `headers` names its header cells by ID. A heading's title is its text content, which the
+  outline shows. An `abbr`'s `title` is its expansion. An element's `lang` is its node's language when it differs from
+  its parent's, and the document's language is the root's (html/#language): its `lang`, or else the document's
+  default, which a `content-language` pragma or the Content-Language header gives.

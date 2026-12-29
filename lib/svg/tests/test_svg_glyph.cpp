@@ -12,6 +12,8 @@
 #include "pr/vec.h"
 
 #include "tools/harness/harness_textures.h"
+#include "tools/harness/test_files.h"
+#include "tools/harness/wait.h"
 
 #include "tools/harness/test.h"
 
@@ -241,7 +243,7 @@ TEST_CASE("every image glyph of a frame arrives, however many the frame draws, w
     uint32_t keptCount = 0;
     PrDrawList* list = prDrawListCreate();
     // Each frame asks for every glyph that the glyph cache has not kept, and then trims the cache.
-    bool arrived = awaitUntil("every glyph's texture", [&] {
+    waitUntil([&] {
         for (uint32_t i = 0; i < kGlyphs; ++i) {
             if (kept[i])
                 continue;
@@ -255,7 +257,6 @@ TEST_CASE("every image glyph of a frame arrives, however many the frame draws, w
         prTextureCacheTrim(textures);
         return keptCount == kGlyphs;
     });
-    CHECK(arrived);
     prDrawListRelease(list);
     prDrawGlyphDecoderDestroy(decoder);
     prTextureCacheDestroy(textures);

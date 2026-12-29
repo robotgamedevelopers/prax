@@ -1,10 +1,11 @@
-# Charsets: the encodings of the Encoding Standard, decoded to UTF-8 and encoded from it.
+# Charsets: the encodings of the Encoding Standard and PDFDocEncoding, decoded to UTF-8 and encoded from it.
 pr_library(charset INCLUDE include
     src/charset.cpp
     GENERATED charset
     src/charset_labels.cpp
+    src/charset_pdf_doc.cpp
 )
-target_link_libraries(pr_charset PUBLIC prax::core PRIVATE prax::core_cpp prax::mime)
+target_link_libraries(pr_charset PUBLIC prax::core PRIVATE prax::core_cpp)
 if (PR_CHARSET_LEGACY)
     pr_generated(pr_charset charset src/charset_tables.cpp)
     target_compile_definitions(pr_charset PRIVATE PR_CHARSET_HAS_LEGACY)

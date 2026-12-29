@@ -36,8 +36,8 @@ void clearRecording(DrawRecording& r) {
         drawListRelease(r.lists.data[i]);
     for (uint32_t i = 0; i < r.filters.count; ++i)
         prDrawFilterRelease(r.filters.data[i]);
-    for (uint32_t i = 0; i < r.sources.count; ++i)
-        prTextureSourceRelease(r.sources.data[i]);
+    for (uint32_t i = 0; i < r.textures.count; ++i)
+        prTextureRelease(r.textures.data[i]);
     for (uint32_t i = 0; i < r.held.count; ++i)
         r.held.data[i].release(r.held.data[i].context);
     for (uint32_t i = 0; i < r.awaited.count; ++i)
@@ -48,7 +48,7 @@ void clearRecording(DrawRecording& r) {
     r.fonts.clear();
     r.lists.clear();
     r.filters.clear();
-    r.sources.clear();
+    r.textures.clear();
     r.held.clear();
     r.awaited.clear();
     r.unsettled = false;
@@ -62,7 +62,7 @@ void resetRecording(DrawRecording& r) {
     r.fonts.reset();
     r.lists.reset();
     r.filters.reset();
-    r.sources.reset();
+    r.textures.reset();
     r.held.reset();
     r.awaited.reset();
 }
@@ -100,13 +100,16 @@ void holdFilter(DrawRecording& r, const PrDrawFilter* filter) {
     r.unsettled = r.unsettled || !prDrawFilterIsSettled(filter);
 }
 
-// Takes a reference to the list of a List source, and notes whether the source is settled. A Texture source needs no
-// reference, because the host owns the texture and keeps it.
+// Takes a reference to the list of a List source, or to the texture of a Texture source, and notes whether the texture
+// animates, which keeps the list from being settled.
 void holdSource(DrawRecording& r, const PrDrawSource& source) {
-    if (source.kind == PrDrawSourceKind_List && source.list != nullptr)
+    if (source.kind == PrDrawSourceKind_List && source.list != nullptr) {
         holdList(r, source.list);
-    else if (source.kind == PrDrawSourceKind_Texture)
-        r.unsettled = r.unsettled || !source.settled;
+    } else if (source.kind == PrDrawSourceKind_Texture && source.texture != nullptr) {
+        prTextureRetain(source.texture);
+        r.textures.push(source.texture);
+        r.unsettled = r.unsettled || (prTextureFlags(source.texture) & PrTextureFlag_Animates) != 0;
+    }
 }
 
 // Copies the brush's stops into side storage and takes a reference to its image or list.
@@ -564,6 +567,7 @@ bool commandsReadBackdrop(const PrDrawCommand* commands, uint32_t count) {
 // is not opaque within a clip (prDrawListReadsDestination).
 struct DestinationReads {
     bool always;
+    bool unclamped;             // it reads a destination that does not clamp its channels, under any transform
     bool clearsInClips;
     bool clears;                // it has a Clear that is not opaque, within a clip or not
 };
@@ -575,8 +579,10 @@ DestinationReads commandsDestinationReads(const PrDrawCommand* commands, uint32_
     uint32_t clips = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const PrDrawCommand& c = commands[i];
-        if (c.composite != PrDrawComposite_SourceOver || c.blendMode != PrDrawBlendMode_Normal)
+        if (prDrawCompositeReadsDestination(c.composite, c.blendMode, true))
             reads.always = true;
+        else if (prDrawCompositeReadsDestination(c.composite, c.blendMode, false))
+            reads.unclamped = true;
         switch (c.kind) {
             case PrDrawCommandKind_PushClipRect:
             case PrDrawCommandKind_PushClipTargetRect:
@@ -600,6 +606,7 @@ DestinationReads commandsDestinationReads(const PrDrawCommand* commands, uint32_
             case PrDrawCommandKind_Embed: {
                 DestinationReads inner = listDestinationReads(c.embed.list);
                 reads.always = reads.always || inner.always;
+                reads.unclamped = reads.unclamped || inner.unclamped;
                 reads.clears = reads.clears || inner.clears;
                 // A Clear of the embedded list lies within the clips in force here too.
                 reads.clearsInClips = reads.clearsInClips || inner.clearsInClips || (clips != 0 && inner.clears);
@@ -615,7 +622,7 @@ DestinationReads commandsDestinationReads(const PrDrawCommand* commands, uint32_
 // Returns what the list reads of the destination, as it was cached when the list was frozen.
 DestinationReads listDestinationReads(const PrDrawList* list) {
     if (list->frozen)
-        return DestinationReads{list->readsDestination, list->clearsInClips, list->clears};
+        return DestinationReads{list->readsDestination, list->readsUnclamped, list->clearsInClips, list->clears};
     return commandsDestinationReads(list->recording.commands.data, list->recording.commands.count);
 }
 
@@ -847,6 +854,7 @@ void drawListFreeze(DrawList* list) {
         const RawArray<PrDrawCommand>& commands = list->recording.commands;
         DestinationReads reads = commandsDestinationReads(commands.data, commands.count);
         list->readsDestination = reads.always;
+        list->readsUnclamped = reads.unclamped;
         list->clearsInClips = reads.clearsInClips;
         list->clears = reads.clears;
         // A list that awaits an ask draws an approximation or leaves an image out, and its holder records a new list
@@ -899,12 +907,6 @@ void prDrawListHold(PrDrawList* list, void (*release)(void* PR_NULLABLE context)
     list->recording.held.push(DrawHeld{release, context});
 }
 
-void prDrawListHoldSource(PrDrawList* list, const PrTextureSource* source) {
-    PR_ASSERT(!list->frozen);
-    prTextureSourceRetain(source);
-    list->recording.sources.push(source);
-}
-
 void prDrawListAwait(PrDrawList* list, const PrTextureSource* source, PrTextureCacheAsk ask) {
     PR_ASSERT(!list->frozen);
     prTextureSourceRetain(source);
@@ -921,10 +923,8 @@ PrDrawAwaited prDrawListAwaited(const PrDrawList* list, uint32_t index) {
 }
 
 PrTextureCacheState prDrawListRealize(PrDrawList* list, PrTextureCache* cache, const PrTextureSource* source,
-        PrTextureCacheAsk ask, PrTextureRegion* out) {
+        PrTextureCacheAsk ask, const PrTexture* PR_NULLABLE* PR_NONNULL out) {
     PrTextureCacheState state = prTextureCacheRealize(cache, source, ask, out);
-    if (state == PrTextureCacheState_Ready || state == PrTextureCacheState_Partial)
-        prDrawListHoldSource(list, source);
     if (state == PrTextureCacheState_Pending || state == PrTextureCacheState_Partial)
         prDrawListAwait(list, source, ask);
     return state;
@@ -1099,7 +1099,7 @@ void prDrawListNineSlice(PrDrawList* list, PrDrawSource source, const PrDrawNine
 void prDrawListWritePixels(PrDrawList* list, PrDrawSource source, PrIVec2 origin) {
     if (!prDrawSourceIsValid(source))
         return;
-    PR_ASSERT(source.kind == PrDrawSourceKind_Texture);
+    PR_ASSERT(source.kind != PrDrawSourceKind_List);
     PrDrawCommand* c = add(list, PrDrawCommandKind_WritePixels, PrDrawEdges_Antialiased);
     holdSource(list->recording, source);
     c->writePixels.source = source;
@@ -1275,9 +1275,9 @@ bool prDrawListReadsBackdrop(const PrDrawList* list) {
     return commandsReadBackdrop(list->recording.commands.data, list->recording.commands.count);
 }
 
-bool prDrawListReadsDestination(const PrDrawList* list, const PrDrawTransform* transform) {
+bool prDrawListReadsDestination(const PrDrawList* list, const PrDrawTransform* transform, bool clamped) {
     DestinationReads reads = listDestinationReads(list);
-    if (reads.always)
+    if (reads.always || (!clamped && reads.unclamped))
         return true;
     return reads.clearsInClips &&
         commandsClearInPart(list->recording.commands.data, list->recording.commands.count, *transform, true);

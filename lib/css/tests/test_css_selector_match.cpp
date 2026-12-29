@@ -7,10 +7,13 @@
 #include "css/src/css_selector_match.h"
 #include "css/tests/css_tests.h"
 #include "dom/src/dom_custom.h"
+#include "tools/harness/harness_clock.h"
 
 #include "tools/harness/test.h"
 
 namespace pr_impl {
+
+using namespace harness;
 
 namespace {
 
@@ -622,6 +625,51 @@ TEST_CASE(":lang matches the inherited language by extended filtering") {
     CHECK(matches(detached, ":lang('')"));
 }
 
+TEST_CASE("::part() matches a part of a host's shadow tree through the host, and the part through what follows it") {
+    Doc doc(E("html").add(E("div").attr("class", "outer").add(E("x-a").attr("id", "host").attr("class", "h"))));
+    PrDomElement* host = doc.byId("host");
+    PrDomShadowRootInit init = prDomShadowRootInitDefault(PrDomShadowRootMode_Open);
+    PrDomShadowRoot* shadow = nullptr;
+    REQUIRE(domAttachShadow(host, &init, &shadow) == PrStatus_Ok);
+    PrDomElement* part = static_cast<PrDomElement*>(build(doc.document, shadow, E("span").attr("part", "p q")));
+    const PrStringView names[] = {"p", "q"};
+    // Matches the selector in the context of `tree`, the document or the shadow root, with the part under `count` of
+    // the names.
+    auto matchesPart = [&](const char* text, PrDomNode* tree, uint32_t count = 2) {
+        PrCssSelectors* selectors = cssParseDomSelectors(text);
+        REQUIRE(selectors != nullptr);
+        CssPartSelector selector = {};
+        bool matched = false;
+        if (cssSelectorPart(selectors, selectors->list.first, &selector)) {
+            CssSelectorMatcher matcher;
+            cssSelectorMatcherInit(&matcher, selectors, nullptr, doc.document, tree);
+            matched = cssSelectorMatcherMatchesPart(&matcher, selectors->list.first, selector, part, host, names, count);
+            cssSelectorMatcherReset(&matcher);
+        }
+        cssSelectorsDestroy(selectors);
+        return matched;
+    };
+    PrDomNode* outer = prDomDocumentAsNode(doc.document);
+    PrDomNode* inner = prDomShadowRootAsNode(shadow);
+    CHECK(matchesPart("::part(p)", outer));
+    CHECK(matchesPart("#host.h::part(q p)", outer));
+    CHECK(matchesPart(".outer > x-a::part(q)", outer));
+    CHECK(!matchesPart(".outer > x-a::part(q)", outer, 1));
+    CHECK(!matchesPart("::part(p r)", outer));
+    CHECK(!matchesPart("#other::part(p)", outer));
+    // The selectors after ::part() match the part, not the host, which is an undefined custom element.
+    CHECK(matchesPart("x-a:not(:defined)::part(p):defined", outer));
+    CHECK(!matchesPart("::part(p):not(:defined)", outer));
+    CHECK(matchesPart("::part(p):not(:hover)::before", outer));
+    // A rule of the shadow tree matches its featureless host through :host alone.
+    CHECK(matchesPart(":host::part(p)", inner));
+    CHECK(matchesPart(":host(.h)::part(p):not(:focus)", inner));
+    CHECK(!matchesPart(":host(:defined)::part(p)", inner));
+    // The DOM's queries match elements, and never a pseudo-element.
+    CHECK(select(doc, "::part(p)") == "");
+    CHECK(select(inner, "*::part(p)") == "");
+}
+
 TEST_CASE(":lang reaches a shadow tree's host") {
     Doc doc(E("html").attr("lang", "en").add(E("div").attr("id", "host").attr("lang", "fr")));
     PrDomShadowRootInit init = prDomShadowRootInitDefault(PrDomShadowRootMode_Open);
@@ -741,6 +789,7 @@ TEST_CASE("a link the host knows is visited is visited to the style, and unvisit
         return element == context ? PrDomHostState(wanted & PrDomHostState_Visited) : PrDomHostState(0);
     };
     doc.document->host = &host;
+    doc.document->clock = manualClock();
     PrCssSelectors* selectors = cssParseDomSelectors(":visited");
     REQUIRE(selectors != nullptr);
     CssSelectorMatcher matcher;

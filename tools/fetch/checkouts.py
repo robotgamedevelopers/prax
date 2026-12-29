@@ -11,15 +11,19 @@ reads one directory of each. A checkout fetches only what it lacks, and a file w
 commit names it, is fetched again.
 """
 
+import concurrent.futures
 import contextlib
 import hashlib
+import json
 import os
+import re
 import shutil
 import tempfile
 import urllib.request
 import zipfile
 
 from tools import dev
+from tools.gen import unicode_version
 
 THIRD_PARTY = os.path.join(dev.ROOT, "third_party")
 # The locks of the checkouts, which every worktree shares through third_party (locked).
@@ -96,6 +100,54 @@ class Files:
                 f.write(self.stamp[1] + "\n")
 
 
+class Encodes:
+    """Videos that ffmpeg encodes into `directory`, each by its name from the arguments that make it: its input, a file
+    under third_party (`{third_party}` in an argument) or a URL that ffmpeg reads the part of that it needs, and the
+    encoder's. The videos encode in order, so one may read another. Their recipe is stamped, and a change to it encodes
+    them all again; a newer ffmpeg alone does not. A machine without ffmpeg, or whose ffmpeg lacks an encoder that the
+    recipe names, fails the fetch."""
+
+    def __init__(self, directory, videos):
+        self.directory = directory
+        self.videos = videos
+
+    def fetch(self):
+        directory = os.path.join(THIRD_PARTY, self.directory)
+        os.makedirs(directory, exist_ok=True)
+        recipe = hashlib.sha256(repr(self.videos).encode()).hexdigest()
+        stamp_file = os.path.join(directory, "recipe")
+        try:
+            with open(stamp_file) as f:
+                current = f.read().strip()
+        except FileNotFoundError:
+            current = None
+        if current != recipe:
+            for name, _ in self.videos:
+                path = os.path.join(directory, name)
+                if os.path.exists(path):
+                    os.remove(path)
+        ffmpeg = shutil.which("ffmpeg")
+        for name, args in self.videos:
+            path = os.path.join(directory, name)
+            if os.path.exists(path):
+                continue
+            if ffmpeg is None:
+                dev.fail("encoding %s/%s needs ffmpeg on the PATH" % (self.directory, name))
+            print("encoding %s/%s" % (self.directory, name), flush=True)
+            # A failed encode leaves nothing.
+            handle, temporary = tempfile.mkstemp(dir=directory, suffix=os.path.splitext(name)[1])
+            os.close(handle)
+            command = [ffmpeg, "-v", "error", "-y"] + [arg.format(third_party=THIRD_PARTY) for arg in args]
+            # SVT-AV1 prints its configuration to the console unless its log level is that of errors.
+            if dev.run(command + [temporary], env={"SVT_LOG": "1"}, check=False) != 0:
+                os.remove(temporary)
+                dev.fail("ffmpeg could not encode %s/%s: it needs libx265, libsvtav1 and libvpx" %
+                         (self.directory, name))
+            os.replace(temporary, path)
+        with open(stamp_file, "w") as f:
+            f.write(recipe + "\n")
+
+
 class Captures:
     """The pages of a checkout, each a path under `checkout`, captured into `directory` by tools/pages/pages.py with
     what they load from other origins, so that they load the same on every run and without the network. A capture is
@@ -165,36 +217,93 @@ class Zip:
             os.remove(archive)
 
 
-class Captures:
-    """The pages of a checkout, each a path under `checkout`, captured into `directory` by tools/pages/pages.py with
-    what they load from other origins, so that they load the same on every run and without the network. A capture is
-    made once, and again only when the `stamp` changes, since what a server answers can change while the pin does
-    not."""
+class Links:
+    """The files that a checkout names by URL instead of holding them: each `<name>.link` file in `links`, a directory
+    under third_party, holds the URL of the file `<name>`, which is fetched into `directory`. Their servers have no
+    versions, so each file is pinned by its SHA-256 in `pins`, a file beside this one whose lines are `<digest> <name>`,
+    and only the files that it lists are fetched. `md5s()` returns the MD5 that the checkout records for each file, by
+    name, which says what bytes its tests were written against. Pinning (`pin`) keeps each file that is fetched whole
+    with that MD5, and leaves out each that its server no longer serves, or serves changed."""
 
-    def __init__(self, directory, checkout, pages, stamp):
+    def __init__(self, directory, links, pins, md5s):
         self.directory = directory
-        self.checkout = checkout
-        self.pages = pages
-        self.stamp = stamp
+        self.links = links
+        self.pins = pins
+        self.md5s = md5s
+
+    def urls(self):
+        """Returns the URL of each file that the checkout names, by name."""
+        links = os.path.join(THIRD_PARTY, self.links)
+        out = {}
+        for entry in sorted(os.listdir(links)):
+            if entry.endswith(".link"):
+                with open(os.path.join(links, entry), encoding="utf-8") as f:
+                    out[entry[:-len(".link")]] = archived_original(f.read().strip())
+        return out
+
+    def pinned(self):
+        """Returns the SHA-256 of each pinned file, by name."""
+        with open(os.path.join(os.path.dirname(__file__), self.pins), encoding="utf-8") as f:
+            return dict(reversed(line.split(None, 1)) for line in f.read().splitlines() if line)
 
     def fetch(self):
         directory = os.path.join(THIRD_PARTY, self.directory)
-        stamp_file = os.path.join(directory, self.stamp[0])
-        try:
-            with open(stamp_file) as f:
-                current = f.read().strip()
-        except FileNotFoundError:
-            current = None
-        if current != self.stamp[1]:
-            shutil.rmtree(directory, ignore_errors=True)
-            os.makedirs(directory)
-            with open(stamp_file, "w") as f:
-                f.write(self.stamp[1] + "\n")
-        missing = [page for page in self.pages
-                   if not os.path.exists(os.path.join(directory, os.path.splitext(page)[0] + ".json"))]
-        if missing:
-            print("capturing %d pages of %s" % (len(missing), self.checkout), flush=True)
-            dev.python("tools.pages.pages", "local", os.path.join(THIRD_PARTY, self.checkout), directory, *missing)
+        urls = self.urls()
+        missing = [(name, digest) for name, digest in sorted(self.pinned().items())
+                   if not os.path.exists(os.path.join(directory, name))]
+        if not missing:
+            return
+        print("fetching %d files of %s" % (len(missing), self.directory), flush=True)
+
+        def fetch(entry):
+            name, digest = entry
+            download(urls[name], os.path.join(directory, name), digest)
+
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            for _ in pool.map(fetch, missing):
+                pass
+
+    def pin(self):
+        directory = os.path.join(THIRD_PARTY, self.directory)
+        md5s = self.md5s()
+        urls = self.urls()
+        print("pinning %d files of %s" % (len(urls), self.directory), flush=True)
+
+        def pinned(name):
+            path = os.path.join(directory, name)
+            if not os.path.exists(path):
+                try:
+                    downloaded(urls[name], path, timeout=120)
+                except Exception as error:
+                    return name, None, "cannot fetch %s: %s" % (urls[name], error)
+            with open(path, "rb") as f:
+                data = f.read()
+            if hashlib.md5(data).hexdigest() != md5s.get(name):
+                os.remove(path)
+                return name, None, "its MD5 is not the %s that the checkout records" % md5s.get(name)
+            return name, hashlib.sha256(data).hexdigest(), None
+
+        lines = []
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            for name, digest, problem in pool.map(pinned, sorted(urls)):
+                if digest:
+                    lines.append("%s %s\n" % (digest, name))
+                else:
+                    print("left out %s: %s" % (name, problem), flush=True)
+        with open(os.path.join(os.path.dirname(__file__), self.pins), "w", encoding="utf-8") as f:
+            f.writelines(lines)
+        print("pinned %d of %d files" % (len(lines), len(urls)), flush=True)
+
+
+# A capture of the Wayback Machine, whose address serves the capture inside a page of the archive's own.
+WAYBACK = re.compile(r"^(https?://web\.archive\.org/web/\d+)(/https?://.+)$")
+
+
+def archived_original(url):
+    """Returns the address of what `url` names as it was served: for a capture of the Wayback Machine, the address
+    that serves the captured bytes alone, which `if_` after its timestamp asks for."""
+    match = WAYBACK.match(url)
+    return match.group(1) + "if_" + match.group(2) if match else url
 
 
 class Pages:
@@ -210,14 +319,15 @@ class Pages:
 USER_AGENT = "Mozilla/5.0 (compatible; Prax)"
 
 
-def download(url, path, digest=None):
-    """Writes what `url` holds to `path`, through a temporary file, so that a failed download leaves nothing. With a
-    `digest`, what it holds must have that SHA-256."""
+def downloaded(url, path, digest=None, timeout=None):
+    """Writes what `url` holds to `path`, through a temporary file, so that a failed download leaves nothing, or raises
+    why it cannot. With a `digest`, what it holds must have that SHA-256. A `timeout`, in seconds, bounds each wait on
+    the server."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     handle, temporary = tempfile.mkstemp(dir=os.path.dirname(path))
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with os.fdopen(handle, "wb") as out, urllib.request.urlopen(request) as response:
+        with os.fdopen(handle, "wb") as out, urllib.request.urlopen(request, timeout=timeout) as response:
             shutil.copyfileobj(response, out)
         if digest is not None:
             with open(temporary, "rb") as f:
@@ -225,8 +335,16 @@ def download(url, path, digest=None):
             if got != digest:
                 raise ValueError("its SHA-256 is %s, not the pinned %s" % (got, digest))
         os.replace(temporary, path)
-    except Exception as error:
+    except BaseException:
         os.remove(temporary)
+        raise
+
+
+def download(url, path, digest=None):
+    """Writes what `url` holds to `path`, as `downloaded` does, or fails saying why it cannot."""
+    try:
+        downloaded(url, path, digest)
+    except Exception as error:
         dev.fail("cannot fetch %s: %s" % (url, error))
 
 
@@ -240,6 +358,8 @@ WEBREF_COMMIT = "5216c7c2066f47b7f80c9620e56827f20d4c8283"
 WPT_COMMIT = "269bca0dd35c303639f3c9cf1d8bcb3d911bdb60"
 CSSPARSER_COMMIT = "d128a90e1203fc4afb959420d6dc5e24f77a3191"
 HTML5LIB_COMMIT = "224991ec10db04f056a89eed8b0bd8695fd2950e"
+GO_COMMIT = "78b766c92fc97802f8e2d62adf213c8a0baa6092"
+RE2_COMMIT = "2da0056814cf180480a19f5cf811e7e1c054bf6d"
 RESVG_COMMIT = "5bdbae64eefadc4bf0caa56dcf91702037929086"
 GOOGLE_FONTS_COMMIT = "23e54b51ddffbc7713c583748e3bd86f62b1fa4a"
 COLOR_FONTS_COMMIT = "0046ea4c3b69e9fbbe464c2594816894e3aa5e4b"
@@ -262,10 +382,19 @@ ENCODING_COMMIT = "be17ac5c49881336538acfc7b40dba3c8009144b"
 PUBLIC_SUFFIX_COMMIT = "3db7776283b0874634fea8b01168f785360d64f2"
 # MathML Core's repository, whose tables the MathML generator reads.
 MATHML_CORE_COMMIT = "66256baa0e7125171ff16b3831acfba3c43179c7"
-# Unicode CLDR, release 48, whose data the locale and Intl generators read.
-CLDR_COMMIT = "acd6d88ae493633240e19a87a721076a8a75c310"
+# Unicode CLDR, release 49, whose data the locale and Intl generators read.
+CLDR_COMMIT = "96e54b273d2da4ec6fbad350ba19ff23fa24a588"
+# Microsoft's font tools, whose additions to the Unicode data the shaping generator reads.
+FONT_TOOLS_COMMIT = "d06068439ff23fff99bfd058a5ab44a43183ecd9"
 # The IANA Time Zone Database, release 2026f, whose zones the time zone generator reads.
 TZDB_COMMIT = "a6cb1a1cebcc96269a02b25323c1a9424e3349a8"
+# hyph-utf8 as CTAN released it on 2024-12-31 (tag CTAN-2024.12.31), whose patterns the hyphenation generator reads.
+HYPH_UTF8_COMMIT = "29e003ea905f6740a0d66e114db9f60b26d07516"
+# libhyphen (hunspell/hyphen), whose tests of its hyphenation dictionaries are the corpus of the hyphen suite.
+LIBHYPHEN_COMMIT = "c281a3334362f78a1a6a85561807a63856afa1ae"
+# HarfBuzz 14.5.0, the release that the build compiles (cmake/dependencies.cmake), whose shaping tests are the corpus of
+# the harfbuzz suite.
+HARFBUZZ_COMMIT = "863d3f7787c6df18d20e4535c5906bf3eb803bd5"
 # tc39/test262, whose tests of ECMA-262 and ECMA-402 are the corpus of the test262 suite.
 TEST262_COMMIT = "ebf6ae620a0f292b4845cd4099cb9096735e64ae"
 # CommonMark 0.31.2, and cmark-gfm 0.29.0.gfm.13: the corpora of the Markdown suites, and the implementation that
@@ -297,11 +426,23 @@ PRINCE_SAMPLES = {
 # Thomas E. Dickey's esctest2, the maintained fork of George Nachman's esctest. Its tests send escape sequences to a
 # terminal and read the screen back through the terminal's reports.
 ESCTEST2_COMMIT = "2798f12149a19c3295e9b4853ab2da4b2eff1b2b"
+# The AV1 Bitstream & Decoding Process Specification's source, whose sections lib/av1 implements and whose tables, as
+# the default CDFs, its generator reads.
+AV1_SPEC_COMMIT = "5e04f3f75e73a5898d7616c47c52f032144b8f80"
 # Fred Wang's MathFonts, which holds math fonts as web fonts and Mozilla's MathML torture test, whose formulas stand
 # beside images of TeX's setting of them. The commit is of the site's branch (gh-pages), which holds the built fonts.
 # The OpenEXR project's test images: every layout, channel type and compression of the file format, and invalid and
 # truncated files, which the exr suite decodes with lib/image and with OpenEXR.
 OPENEXR_IMAGES_COMMIT = "e38ffb0790f62f05a6f083a6fa4cac150b3b7452"
+# SerenityOS's JBIG2 test files (BSD-2-Clause, as the repository's LICENSE says): one image coded with each kind of
+# segment, coding and option of T.88, which all decode to the BMP beside them, and the example data stream of T.88's
+# Annex H. The jbig2 suite decodes them with lib/jbig2.
+SERENITY_COMMIT = "cccdc526da7e8a5d2bd3430a8bf97b42d855e5f6"
+# The OpenJPEG project's test data: the conformance codestreams and files of ITU-T T.803 | ISO/IEC 15444-4, and the
+# images that they decode to, which the jpeg2000 suite compares with lib/jpeg2000's. The files are not under a free
+# license: input/conformance/COPYRIGHT grants their use for JPEG 2000 conformance, and no other, and asks that the
+# notice go with them. The suite fetches them for that use, and nothing of them is in this repository.
+OPENJPEG_DATA_COMMIT = "39524bd3a601d90ed8e0177559400d23945f96a9"
 # Jason Summers's BMP Suite: BMP files of each header version, depth, compression and color space, in the good, the
 # questionable and the bad directories, and a PNG of each file's picture, which the bmpsuite suite decodes with
 # lib/image. The release archive holds the files that the suite's generator writes, and its digest pins it.
@@ -311,13 +452,65 @@ BMPSUITE_DIGEST = "f1b1f18c4f310b76bf317378e64f25b84f875a3d0976fab33ff10befdb35d
 PILLOW_COMMIT = "4728e8ab35421715499c829a46a0fea93ce33c5f"
 # The QOI reference images: each image as QOI and as PNG, which the bmpsuite suite decodes with lib/image.
 QOI_TEST_IMAGES_DIGEST = "bd557fb208222478d9eefcae59fb473d10e047fd7a8885fcff48861f86599165"
+# The AVIF specification's test files (AOMediaCodec/av1-avif): images of each profile, bit depth, subsampling, alpha,
+# grid and transform, from several encoders, which the av1 suite decodes with lib/av1 and with dav1d.
+AV1_AVIF_COMMIT = "bf4c18d1f3971069b75e87d6ee469790589f4f09"
+# libavif's test images, which the av1 suite decodes as it does the specification's.
+LIBAVIF_COMMIT = "117993187dd24c6ba9cc59c95d1a0467ca0611ae"
+# The libaom commit whose test/test_vectors.cc lists the AV1 test vectors that the av1 suite reads. Each vector is an
+# IVF file, and the .md5 beside it holds the MD5 of each frame's decoded planes.
+AOM_COMMIT = "b141d9c45db236335351c8a4b2a14b3ade27c937"
+# The AV1 test vectors that code still pictures or exercise the tools of intra frames: every frame of the all-intra and
+# the intra block copy vectors, and the first frame, a key frame, of the vectors of each quantizer, each frame size
+# about the edges of a superblock, film grain and monochrome.
+AOM_TEST_VECTORS = (
+    ["av1-1-b8-02-allintra.ivf", "av1-1-b8-16-intra_only-intrabc-extreme-dv.ivf"]
+    + ["av1-1-b%d-00-quantizer-%02d.ivf" % (depth, index) for depth in (8, 10) for index in range(64)]
+    + ["av1-1-b8-01-size-%dx%d.ivf" % (width, height) for sizes in ((16, 18, 32, 34, 64, 66),
+                                                                   (196, 198, 200, 202, 208, 210, 224, 226))
+       for width in sizes for height in sizes]
+    + ["av1-1-b%d-23-film_grain-50.ivf" % depth for depth in (8, 10)]
+    + ["av1-1-b%d-24-monochrome.ivf" % depth for depth in (8, 10)])
 # The files of the Silesia corpus.
 SILESIA_FILES = ("dickens", "mozilla", "mr", "nci", "ooffice", "osdb", "reymont", "samba", "sao", "webster", "xml",
                  "x-ray")
-
+# Fred Wang's MathFonts, which holds math fonts as web fonts and Mozilla's MathML torture test, whose formulas stand
+# beside images of TeX's setting of them. The commit is of the site's branch (gh-pages), which holds the built fonts.
 MATHFONTS_COMMIT = "9182b146cb64ac1a5e9cb92a09cd79612ca95d1c"
+# The corpora of the pdf-objects suite, whose objects lib/pdf reads beside qpdf's reading of them: qpdf's own test
+# files, damaged ones among them; pdf.js's test files, with the files that it names by URL; and the veraPDF corpus of
+# PDF/A and PDF/UA files.
+QPDF_COMMIT = "ef1d5e746fff340928cbc8ee4dffe82074abbbc7"
+PDFJS_COMMIT = "93350465316c0a183223700a5ca484596fb61cd1"
+VERAPDF_CORPUS_COMMIT = "bb75f4f0073d9350dfd058c0162a367e6fadf25e"
+# veraPDF's greenfield release, the PDF Association's validator of PDF/A and PDF/UA, which the pdf-conformance suite
+# runs over the PDFs that the writer makes (tools/suite/pdf_conformance.py). It is dual-licensed under GPLv3+ and
+# MPLv2+, and is a tool that the suite runs, not code that Prax builds or ships. Its installer installs it on first use,
+# which needs Java.
+VERAPDF_VERSION = "1.30.4"
+VERAPDF_DIGEST = "04415ef3f149526a3048b9889723e81320ddf013bd891bcc7f0f297f3eadcc23"
+# PDFium's pixel tests, which the pdfium suite renders against PDFium's own renders of them.
+PDFIUM_COMMIT = "f9921f2b7843b19d227a0eb829390f74773f9dfd"
+# The Arlington PDF Model, whose TSV files the PDF generator reads.
+ARLINGTON_COMMIT = "cdc485e4238c55bbd6204f6fda31997245d54b71"
+# The Adobe Glyph List and the list of ITC Zapf Dingbats (BSD-3-Clause), whose names the font generator maps to code
+# points.
+AGL_COMMIT = "4036a9ca80a62f64f9de4f7321a9a045ad0ecfd6"
+# Adobe's archive of the AFM files of the standard 14 fonts, with the notice under which Adobe licenses them for any use
+# (MustRead.html), for the PDF fonts generator. The archive has no versions, so its digest pins it.
+CORE14_AFM_URL = "https://download.macromedia.com/pub/developer/opentype/tech-notes/Core14_AFMs.zip"
+CORE14_AFM_DIGEST = "8c892c3c49553cfd2d2a27c4495b4bb12e2875115be7fd127ed3876df19d8654"
 
-UCD = "https://www.unicode.org/Public/17.0.0/ucd/"
+# adobe-type-tools/cmap-resources (BSD-3-Clause): the predefined CMaps of the CJK character collections, from which the
+# PDF CMaps generator takes those that ISO 32000-2 predefines (Table 116). The directories are of the newest
+# supplement of each collection.
+CMAP_RESOURCES_COMMIT = "f5cf3bca7fdfeaceb77aa82847e974f2306c20b4"
+CMAP_RESOURCES = ("Adobe-CNS1-7/CMap", "Adobe-GB1-6/CMap", "Adobe-Japan1-7/CMap", "Adobe-Korea1-2/CMap")
+# adobe-type-tools/mapping-resources-pdf (BSD-3-Clause): the CMaps from the CIDs of each CJK character collection to
+# Unicode (Adobe-Japan1-UCS2 and the others), which give a character its text when its font has no ToUnicode (ISO
+# 32000-2, 9.10.2), for the PDF CMaps generator.
+MAPPING_RESOURCES_PDF_COMMIT = "2dd5e53fb74a01718b9dfd448a0d1cce6fff2aa5"
+
 OFL = "https://raw.githubusercontent.com/google/fonts/%s/ofl/" % GOOGLE_FONTS_COMMIT
 COLOR = "https://raw.githubusercontent.com/googlefonts/color-fonts/%s/fonts/" % COLOR_FONTS_COMMIT
 WPT_RAW = "https://raw.githubusercontent.com/web-platform-tests/wpt/%s/" % WPT_COMMIT
@@ -390,6 +583,47 @@ MATH_TEST_FONTS = (
     "underover-accentbaseheight4000-underbarextradescender5000",
     "underover-accentbaseheight4000-underbarverticalgap7000",
 )
+
+
+# The videos of the examples (examples/video, examples/incremental), whose sources and licenses tools/fetch/NOTICES.md
+# names. The sources are a ginger cat on a side table (public domain), Blender's trailer of Sintel, and a shot of
+# Blender's Cosmos Laundromat from its HDR master, which Netflix's open content keeps for AOM's tests: 163 frames of
+# 4096 by 2160 in JPEG 2000, 12 bits of RGB in PQ and P3-D65. ffmpeg encodes the trailer in every format that the
+# decoders take, at 8 and 10 bits, and the shot in each at 10 bits, as Y'CbCr of BT.2020's matrix, tagged as the PQ of
+# P3-D65 that it is. Each format's file names its codec and depth: sintel-hevc10.mp4, cosmos-av1.mp4.
+SINTEL_TRAILER = "https://download.blender.org/durian/trailer/sintel_trailer-1080p.mp4"
+COSMOS_HDR = "https://s3.amazonaws.com/download.opencontent.netflix.com/aom_test_materials/HDR/cosmos/12916-13078.zip"
+SDR_TAGS = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+PQ_YCBCR = ("scale=1920:-2:out_color_matrix=bt2020:out_range=tv,format=yuv420p10le,"
+            "setparams=color_primaries=smpte432:color_trc=smpte2084:colorspace=bt2020nc")
+# The encoders of each format, by the name that its files take, at 8 bits; the 10-bit encodes add their pixel format.
+VIDEO_ENCODERS = {
+    "hevc": ["-c:v", "libx265", "-preset", "fast", "-crf", "24", "-tag:v", "hvc1", "-x265-params", "log-level=error"],
+    "av1": ["-c:v", "libsvtav1", "-preset", "8", "-crf", "32"],
+    "vp9": ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "33", "-deadline", "good", "-cpu-used", "4", "-row-mt", "1"],
+}
+
+
+def videos():
+    sintel = ["-i", "{third_party}/videos/sintel.mp4", "-c:a", "copy"]
+    cosmos = ["-framerate", "24", "-i", "{third_party}/videos/cosmos/HDR/cosmos/12916-13078/frame%08d.j2k",
+              "-vf", PQ_YCBCR]
+    encodes = []
+    for codec, encoder in VIDEO_ENCODERS.items():
+        deep = ["-pix_fmt", "yuv420p10le"] + (["-profile:v", "2"] if codec == "vp9" else [])
+        encodes += [
+            ("sintel-%s.mp4" % codec, sintel + ["-vf", SDR_TAGS] + encoder + ["-pix_fmt", "yuv420p"]),
+            ("sintel-%s10.mp4" % codec, sintel + ["-vf", SDR_TAGS] + encoder + deep),
+            ("cosmos-%s.mp4" % codec, cosmos + encoder + deep),
+        ]
+    return [
+        Files("videos", [
+            ("cat.mp4", "https://archive.org/download/the-table-and-the-kitten/The%20Table%20And%20The%20Kitten.mp4"),
+            ("sintel.mp4", SINTEL_TRAILER),
+        ], digests={"sintel.mp4": "34bbd52a4b89fdf63c8ace50b268da26653a59508288100cd3c23de276db7931"}),
+        Zip("videos/cosmos", COSMOS_HDR, "b9446b90c7451732dc8cf56340de41430acec78e6f3f02b4b03f6feb9bd20b0e"),
+        Encodes("videos/formats", [(name, args + ["-movflags", "+faststart"]) for name, args in encodes]),
+    ]
 
 
 def fonts():
@@ -552,17 +786,39 @@ def eyeasme():
     return [Files("eyeasme", [(name, EYEASME + name) for name in EYEASME_FILES], digests=EYEASME_FILES)]
 
 
+def pdfjs_md5s():
+    """The MD5 of each of pdf.js's test files, by name, as its test manifest records them."""
+    with open(os.path.join(THIRD_PARTY, "pdf.js", "test", "test_manifest.json"), encoding="utf-8") as f:
+        return {os.path.basename(entry["file"]): entry["md5"] for entry in json.load(f) if "md5" in entry}
+
+
 # The checkouts, by name, each as what it fetches.
 CHECKOUTS = {
     # metadata for code generation.
     "webref": lambda: [Git("webref", "https://github.com/w3c/webref.git", WEBREF_COMMIT, "ed/css", "ed/dfns",
                            "ed/elements", "ed/headings", "ed/ids", "ed/idl")],
     # web-platform-tests, the conformance corpus, whole: a suite's pages load from across it, and
-    # tools/suite/wpt/wpt.py's SUITES chooses the directories that each suite runs.
+    # tools/suite/wpt/wpt.py's AREAS chooses the directories that each area runs.
     "wpt": lambda: [Git("wpt", "https://github.com/web-platform-tests/wpt.git", WPT_COMMIT)],
     # servo/rust-cssparser, for css-parsing-tests.
     "cssparser": lambda: [Git("cssparser", "https://github.com/servo/rust-cssparser.git", CSSPARSER_COMMIT,
                               "src/css-parsing-tests")],
+    # TeX's hyphenation patterns as hyph-utf8 publishes them, for the hyphenation generator: each language's patterns
+    # and exceptions as plain text, and its TeX source, whose header holds the patterns' license and the fewest letters
+    # that they are made to leave on each side of a hyphen.
+    "hyphenation": lambda: [Git("hyph-utf8", "https://github.com/hyphenation/tex-hyphen.git", HYPH_UTF8_COMMIT,
+                                "hyph-utf8/tex/generic/hyph-utf8/patterns/txt",
+                                "hyph-utf8/tex/generic/hyph-utf8/patterns/tex")],
+    # libhyphen's tests, each a dictionary, the words it hyphenates and their hyphenation, for the hyphen suite, and its
+    # READMEs, which describe the dictionaries' format.
+    "libhyphen": lambda: [Git("libhyphen", "https://github.com/hunspell/hyphen.git", LIBHYPHEN_COMMIT, "tests")],
+    # HarfBuzz's shaping tests, each a font, a text, and the glyphs that shaping gives, for the harfbuzz suite.
+    "harfbuzz": lambda: [Git("harfbuzz", "https://github.com/harfbuzz/harfbuzz.git", HARFBUZZ_COMMIT,
+                             "test/shape/data")],
+    # Go's regexp testdata, which RE2's tester generated: the expected matches of RE2's syntax, for the re2 suite.
+    "go_regexp": lambda: [Git("go", "https://github.com/golang/go.git", GO_COMMIT, "src/regexp/testdata")],
+    # RE2's syntax (doc/syntax.txt), the spec that lib/regex's RE2 grammar cites as re2/#....
+    "re2": lambda: [Git("re2", "https://github.com/google/re2.git", RE2_COMMIT, "doc")],
     # html5lib/html5lib-tests
     "html5lib": lambda: [Git("html5lib", "https://github.com/html5lib/html5lib-tests.git", HTML5LIB_COMMIT,
                              "tokenizer", "encoding")],
@@ -638,17 +894,13 @@ CHECKOUTS = {
     # release; a benchmark records the hash of the copy it read, so runs compare only on the same one.
     "docs": lambda: [Files("docs", [("vulkan.html",
                                      "https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html")])],
-    # The video example's video (examples/video): a ginger cat on a side table, from the Internet Archive under the
-    # Public Domain Mark 1.0 (archive.org/details/the-table-and-the-kitten). H.264 High in MP4, 720 by 1280, BT.709,
-    # 30 seconds, which every platform's media backend and every browser plays.
-    "videos": lambda: [Files("videos", [
-        ("cat.mp4", "https://archive.org/download/the-table-and-the-kitten/The%20Table%20And%20The%20Kitten.mp4"),
-    ])],
+    # The examples' videos (videos), and their encodes in each format.
+    "videos": videos,
     # The pictures that the incremental example streams (examples/incremental), each some tens of kilobytes with detail
-    # to watch arrive: a baseline JPEG photograph of clouds from prince-samples' magic8 sample (CC BY 4.0, YesLogic), a
-    # progressive JPEG screenshot of the Khronos glTF sample DragonDispersion, and an animated GIF screenshot of the
-    # sample MorphStressTest (each CC BY 4.0, as their LICENSE.md files say). The example encodes its PNGs from the
-    # first. Each is pinned to its commit and its digest.
+    # to watch arrive: a baseline JPEG photograph of clouds from prince-samples' magic8 sample, a progressive JPEG
+    # screenshot of the Khronos glTF sample DragonDispersion, and an animated GIF screenshot of the sample
+    # MorphStressTest, whose licenses tools/fetch/NOTICES.md gives. The example encodes its PNGs from the first. Each is
+    # pinned to its commit and its digest.
     "incremental": lambda: [Files("incremental", [
         ("baseline.jpg", "https://raw.githubusercontent.com/yeslogic/prince-samples/%s/magic8/blue-sky-m.jpg"
          % PRINCE_SAMPLES_COMMIT),
@@ -668,8 +920,8 @@ CHECKOUTS = {
     # The Unicode Character Database files that the generators read, at one version, UTS #51's emoji sequences for that
     # version, UTS #46's mapping table and conformance tests for that version, and the Unihan database's radical-stroke
     # counts (UAX #38, kRSUnicode), which the collations' radical-stroke order follows.
-    "unicode": lambda: [Files("unicode", [
-        (path.split("/")[-1], UCD + path) for path in (
+    "unicode": lambda: [Files(unicode_version.DIRECTORY, [
+        (path.split("/")[-1], unicode_version.UCD_URL + path) for path in (
             "extracted/DerivedBidiClass.txt", "extracted/DerivedJoiningType.txt", "BidiBrackets.txt", "BidiMirroring.txt",
             "BidiTest.txt",
             "BidiCharacterTest.txt", "LineBreak.txt", "auxiliary/LineBreakTest.txt", "EastAsianWidth.txt",
@@ -679,15 +931,20 @@ CHECKOUTS = {
             "auxiliary/SentenceBreakProperty.txt", "auxiliary/SentenceBreakTest.txt",
             "emoji/emoji-data.txt", "DerivedCoreProperties.txt", "PropList.txt",
             "UnicodeData.txt", "SpecialCasing.txt", "CaseFolding.txt", "Scripts.txt", "ScriptExtensions.txt",
-            "VerticalOrientation.txt",
+            "VerticalOrientation.txt", "IndicSyllabicCategory.txt", "IndicPositionalCategory.txt",
             "PropertyValueAliases.txt", "CompositionExclusions.txt", "NormalizationTest.txt",
             "DerivedNormalizationProps.txt")] + [
-        ("emoji-sequences.txt", "https://www.unicode.org/Public/17.0.0/emoji/emoji-sequences.txt"),
-        ("emoji-zwj-sequences.txt", "https://www.unicode.org/Public/17.0.0/emoji/emoji-zwj-sequences.txt"),
-        ("IdnaMappingTable.txt", "https://www.unicode.org/Public/17.0.0/idna/IdnaMappingTable.txt"),
-        ("IdnaTestV2.txt", "https://www.unicode.org/Public/17.0.0/idna/IdnaTestV2.txt"),
-    ]), Zip("unicode", UCD + "Unihan.zip", "f7a48b2b545acfaa77b2d607ae28747404ce02baefee16396c5d2d7a8ef34b5e",
+        ("emoji-sequences.txt", unicode_version.EMOJI_URL + "emoji-sequences.txt"),
+        ("emoji-zwj-sequences.txt", unicode_version.EMOJI_URL + "emoji-zwj-sequences.txt"),
+        ("IdnaMappingTable.txt", unicode_version.IDNA_URL + "IdnaMappingTable.txt"),
+        ("IdnaTestV2.txt", unicode_version.IDNA_URL + "IdnaTestV2.txt"),
+    ]), Zip(unicode_version.DIRECTORY, unicode_version.UCD_URL + "Unihan.zip", "4c93ea9c1f636451729a840978f1667a53886af37ba854fdcce109721c63d43e",
             ("Unihan_IRGSources.txt",))],
+    # Microsoft's additions to the Unicode data for its Universal Shaping Engine, for the shaping generator.
+    "microsoft-use": lambda: [Files("microsoft-use", [
+        (name, "https://raw.githubusercontent.com/microsoft/font-tools/%s/USE/%s" % (FONT_TOOLS_COMMIT, name))
+        for name in ("IndicSyllabicCategory-Additional.txt", "IndicPositionalCategory-Additional.txt",
+                     "IndicShapingInvalidCluster.txt")], ("commit", FONT_TOOLS_COMMIT))],
     # Unicode CLDR, for the language and internationalization generators: its supplemental data (likely subtags,
     # populations, plural rules, regions' conventions), each locale's data, the keys and types of the BCP 47 extensions
     # (common/bcp47), the collations of each language (common/collation), the scripts' metadata (common/properties),
@@ -702,6 +959,8 @@ CHECKOUTS = {
     # The RFCs that generators read. A published RFC never changes, so its number pins it.
     "rfcs": lambda: [Files("rfc", [(name, "https://www.rfc-editor.org/rfc/" + name)
                                    for name in ("rfc7932.txt", "rfc6386.txt", "rfc9649.txt")])],
+    # AOMediaCodec/av1-spec: the source of the AV1 specification.
+    "av1_spec": lambda: [Git("av1-spec", "https://github.com/AOMediaCodec/av1-spec.git", AV1_SPEC_COMMIT)],
     # The IANA Time Zone Database: its zones, rules and links, in the source form that zic reads.
     "tzdb": lambda: [Git("tzdb", "https://github.com/eggert/tz.git", TZDB_COMMIT)],
     # tc39/test262: the tests of ECMA-262 and ECMA-402 and the harness files that they include, the corpus of the
@@ -721,6 +980,24 @@ CHECKOUTS = {
     # AcademySoftwareFoundation/openexr-images: the corpus of the exr suite (tools/suite/exr.py).
     "openexr_images": lambda: [Git("openexr-images", "https://github.com/AcademySoftwareFoundation/openexr-images.git",
                                    OPENEXR_IMAGES_COMMIT)],
+    # SerenityOS's JBIG2 test files and the image that they code: the corpus of the jbig2 suite (tools/suite/jbig2.py).
+    "serenity_jbig2": lambda: [Git("serenity-jbig2", "https://github.com/SerenityOS/serenity.git", SERENITY_COMMIT,
+                                   "Tests/LibGfx/test-inputs/jbig2", "Tests/LibGfx/test-inputs/bmp")],
+    # The conformance data of T.803 and its reference images, from the OpenJPEG project's test data: the corpus of the
+    # jpeg2000 suite (tools/suite/jpeg2000.py).
+    "openjpeg_data": lambda: [Git("openjpeg-data", "https://github.com/uclouvain/openjpeg-data.git",
+                                  OPENJPEG_DATA_COMMIT, "input/conformance", "baseline/conformance")],
+    # The AVIF images of the av1 suite (tools/suite/av1.py): AOMediaCodec/av1-avif's test files, from each encoder
+    # that contributed them, and libavif's test data.
+    "av1_avif": lambda: [Git("av1-avif", "https://github.com/AOMediaCodec/av1-avif.git", AV1_AVIF_COMMIT,
+                             "testFiles/Link-U", "testFiles/Microsoft", "testFiles/Xiph", "testFiles/Apple")],
+    "libavif_test_data": lambda: [Git("libavif", "https://github.com/AOMediaCodec/libavif.git", LIBAVIF_COMMIT,
+                                      "tests/data")],
+    # libaom's AV1 test vectors, each with the MD5s of its frames, for the av1 suite. Their bucket has no versions, so
+    # the libaom commit that lists them stamps them.
+    "aom_test_vectors": lambda: [Files("aom-test-vectors", [
+        (name + suffix, "https://storage.googleapis.com/aom-test-data/" + name + suffix)
+        for name in AOM_TEST_VECTORS for suffix in ("", ".md5")], ("commit", AOM_COMMIT))],
     # MathML Core's operator dictionary, the operators that stretch along the inline axis, the combining characters
     # that stand for spacing accents, and the glyph assemblies built from Unicode characters, for the MathML generator,
     # with MathML 3's dictionary, the last that lists the accent property, at its dated Recommendation.
@@ -743,6 +1020,38 @@ CHECKOUTS = {
     "cmark_gfm": lambda: [Git("cmark-gfm", "https://github.com/github/cmark-gfm.git", CMARK_GFM_COMMIT, "test")],
     # ThomasDickey/esctest2: the corpus of the esctest suite, which lib/vterm runs (tools/suite/esctest.py).
     "esctest": lambda: [Git("esctest2", "https://github.com/ThomasDickey/esctest2.git", ESCTEST2_COMMIT, "esctest")],
+    # The corpora of the pdf-objects suite (tools/suite/pdf_objects.py). pdf.js names most of its test files by URL,
+    # and its manifest records the MD5 of each. pdf.js is whole: the pdfjs suite's references are drawn by its library,
+    # built from this checkout (compare/pdfjs.py).
+    "pdf_corpora": lambda: [
+        Git("qpdf", "https://github.com/qpdf/qpdf.git", QPDF_COMMIT, "qpdf/qtest/qpdf"),
+        Git("pdf.js", "https://github.com/mozilla/pdf.js.git", PDFJS_COMMIT),
+        Links("pdf.js-links", "pdf.js/test/pdfs", "pdfjs_links.txt", pdfjs_md5s),
+        Git("veraPDF-corpus", "https://github.com/veraPDF/veraPDF-corpus.git", VERAPDF_CORPUS_COMMIT),
+    ],
+    # veraPDF's installer, which the pdf-conformance suite installs from (tools/suite/pdf_conformance.py).
+    "verapdf": lambda: [Zip("verapdf-installer", "https://software.verapdf.org/releases/%s/verapdf-greenfield-%s-"
+                            "installer.zip" % (VERAPDF_VERSION.rsplit(".", 1)[0], VERAPDF_VERSION), VERAPDF_DIGEST)],
+    # PDFium's pixel tests (tools/suite/reftest.py): templates of PDF files and plain files, each beside the PNG of each
+    # page that PDFium renders.
+    "pdfium": lambda: [Git("pdfium", "https://pdfium.googlesource.com/pdfium", PDFIUM_COMMIT, "testing/resources/pixel")],
+    # pdf-association/arlington-pdf-model: every object of PDF, its keys and their types, as TSV files, for the PDF
+    # generator. tsv/latest is the model merged across versions, and the other directories of tsv/ are each version's.
+    "arlington": lambda: [Git("arlington-pdf-model", "https://github.com/pdf-association/arlington-pdf-model.git",
+                              ARLINGTON_COMMIT, "tsv")],
+    # adobe-type-tools/agl-aglfn: the Adobe Glyph List, and the names of ITC Zapf Dingbats, for the font generator.
+    "agl": lambda: [Files("agl", [
+        (name, "https://raw.githubusercontent.com/adobe-type-tools/agl-aglfn/%s/%s" % (AGL_COMMIT, name))
+        for name in ("glyphlist.txt", "zapfdingbats.txt", "LICENSE.md")], ("commit", AGL_COMMIT))],
+    # The AFM files of the standard 14 fonts, with Adobe's notice, for the PDF fonts generator.
+    "core14_afm": lambda: [Zip("core14-afm", CORE14_AFM_URL, CORE14_AFM_DIGEST)],
+    # The predefined CMaps and the CMaps of the character collections to Unicode, for the PDF CMaps generator.
+    "cmaps": lambda: [
+        Git("cmap-resources", "https://github.com/adobe-type-tools/cmap-resources.git", CMAP_RESOURCES_COMMIT,
+            *CMAP_RESOURCES),
+        Git("mapping-resources-pdf", "https://github.com/adobe-type-tools/mapping-resources-pdf.git",
+            MAPPING_RESOURCES_PDF_COMMIT, "pdf2unicode"),
+    ],
     # yeslogic/prince-samples: documents written for print, each with the PDF that Prince made of it, which the viewer
     # shows beside the engine's own PDF (tools/viewer/suite_prince.cpp). The repository provides a file without license
     # information only for evaluating Prince, so only the directories whose README licenses both the HTML and its PDF
@@ -760,6 +1069,22 @@ CHECKOUTS = {
                  ("commit", PRINCE_SAMPLES_COMMIT)),
     ],
 }
+
+
+def pin(*names):
+    """Pins anew what the checkouts named fetch without a version of their own, from the pins that name it."""
+    for name in names:
+        if name not in CHECKOUTS:
+            dev.fail("no checkout named %s; one of: %s" % (name, " ".join(CHECKOUTS)))
+        parts = CHECKOUTS[name]()
+        if not any(hasattr(part, "pin") for part in parts):
+            dev.fail("%s has nothing to pin but its commits and versions" % name)
+        # The parts that come before one to pin are what it reads, such as the manifest of a checkout.
+        for part in parts:
+            if hasattr(part, "pin"):
+                part.pin()
+            else:
+                part.fetch()
 
 
 def fetch(*names, pages_args=()):

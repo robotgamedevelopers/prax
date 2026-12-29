@@ -26,12 +26,15 @@
 #include "pr/draw_list.h"
 #include "pr/draw_renderer.h"
 #include "pr/draw_select.h"
+#include "pr/file.h"
+#include "pr/file_select.h"
 #include "pr/float.h"
 #include "pr/gpu.h"
 #include "pr/gpu_select.h"
 #include "pr/integer.h"
 #include "pr/net_select.h"
 #include "pr/print.h"
+#include "pr/resource_select.h"
 #include "pr/status.h"
 #include "pr/task.h"
 #include "pr/task_select.h"
@@ -50,6 +53,9 @@ using namespace scenes;
 // The scenes in a window, and the device that they render on.
 struct Window {
     uint32_t first = 1;         // the scene that --scene asked for, counted from 1
+    PrFileSystem* PR_NULLABLE files = nullptr;
+    PrClock* PR_NULLABLE appClock = nullptr;
+    PrResources* PR_NULLABLE resources = nullptr;
     const Scene* scenes = nullptr;
     uint32_t sceneCount = 0;
     uint32_t scene = 0;
@@ -81,7 +87,7 @@ struct Window {
 
     // The frames since the last report, and their time on the CPU. The device's thread adds each frame's time on the
     // GPU once its work is done.
-    double reported = 0;        // the frame time of the last report, in seconds
+    PrClockTime reported{};     // the frame time of the last report, or of the first frame before one
     uint32_t frames = 0;
     double cpuMilliseconds = 0;
     Atomic<uint64_t> gpuNanoseconds;    // starts zero, as the window is static
@@ -89,7 +95,7 @@ struct Window {
 };
 
 // The seconds between reports of the frames' times.
-constexpr double kReportSeconds = 2;
+constexpr double kReportMilliseconds = 2000;
 
 void announce(const Window& w) {
     print("{}: {}\n", w.scenes[w.scene].name, w.scenes[w.scene].description);
@@ -176,10 +182,12 @@ void frameDone(void* PR_NULLABLE context, PrGpuOutcome, double seconds) {
     w.gpuFrames.fetchAdd(1);
 }
 
-// Prints the frames' average times since the last report, every kReportSeconds. A device without timestamps reports no
-// time on the GPU.
-void report(Window& w, double time) {
-    if (time - w.reported < kReportSeconds || w.frames == 0)
+// Prints the frames' average times since the last report, every kReportMilliseconds. A device without timestamps
+// reports no time on the GPU.
+void report(Window& w, PrClockTime time) {
+    if (prClockTimeIsNone(w.reported))
+        w.reported = time;
+    if (time - w.reported < kReportMilliseconds || w.frames == 0)
         return;
     uint64_t gpuNanoseconds = w.gpuNanoseconds.exchange(0);
     uint32_t gpuFrames = w.gpuFrames.exchange(0);
@@ -231,13 +239,13 @@ PrAppOutput frame(void* context, PrAppWindow*, const PrAppFrame* f) {
         return PrAppOutput{.wantsFrame = creatingDevice(w)};
     prDrawPresenterWait(w.presenter);
     if (!w.paused)
-        w.clock += f->delta;
+        w.clock += f->delta / 1000;
     // The hold eases in a tenth of a second or so.
-    float ease = 1 - prF32Exp(-float(f->delta) * 18);
+    float ease = 1 - prF32Exp(-float(f->delta) * 0.018f);
     w.hold += ((w.held ? 1.0f : 0.0f) - w.hold) * ease;
 
     // The scene draws in logical pixels, and the list's transform takes them to the display's target pixels.
-    PrTimePerf began = prTimePerfNow();
+    PrClockTime began = prClockNow(w.appClock);
     float ratio = f->display.pixelRatio;
     prDrawListClear(w.list);
     prDrawListPushTransformAffine2(w.list, prAffine2Scale(PrVec2{ratio, ratio}));
@@ -251,7 +259,7 @@ PrAppOutput frame(void* context, PrAppWindow*, const PrAppFrame* f) {
     PrUVec2 extent = prAppFrameTargetExtent(f);
     if (extent.x != 0 && extent.y != 0)
         render(w, extent, f->display);
-    w.cpuMilliseconds += prTimePerfMilliseconds(began, prTimePerfNow());
+    w.cpuMilliseconds += prClockNow(w.appClock) - began;
     ++w.frames;
     report(w, f->time);
     return PrAppOutput{.wantsFrame = true};
@@ -288,21 +296,32 @@ void event(void* context, PrAppWindow*, const PrAppEvent* e) {
 bool start(void* context, PrApp* app) {
     Window& w = *static_cast<Window*>(context);
     w.app = app;
+    // The scenes' fonts are among the program's resources, and the host records automation in the files.
+    w.files = prFileSystemCreate(PrFileBackend_Default);
+    w.appClock = prAppClock(app);
+    w.resources = prResourcesCreate(PrResourceBackend_Default);
+    if (w.files == nullptr || w.resources == nullptr) {
+        printError("draw: the build has no file system, or the program has no resources\n");
+        prAppExit(app, 1);
+        return false;
+    }
     w.pool = prTaskPoolCreate(PrTaskPoolBackend_Default, 1);
     requestDevice(w);
     w.commands = prCommandRegistryCreate();
-    w.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default) : nullptr;
+    w.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default, w.appClock) : nullptr;
     w.compress = prCompressCodecSetCreateDefault();
     PrAppHostDesc host{
         .app = app,
+        .clock = w.appClock,
         .name = "draw_gallery",
         .commands = w.commands,
         .net = w.net,
+        .files = w.files,
         .compress = w.compress,
     };
     w.host = prAppHostCreate(&host);
     w.shaper = prTextShaperCreate(PrTextShaperBackend_Default);
-    scenesOpen(w.shaper);
+    scenesOpen(w.shaper, w.resources);
     w.scenes = allScenes(&w.sceneCount);
     w.scene = w.first >= 1 && w.first <= w.sceneCount ? w.first - 1 : 0;
     w.list = prDrawListCreate();
@@ -332,13 +351,16 @@ void shutdown(void* context, PrApp*) {
     closeDevice(w);
     prAppWindowDestroy(w.window);
     prDrawListRelease(w.list);
-    scenesClose();
+    if (w.shaper != nullptr)
+        scenesClose();
     prTextShaperDestroy(w.shaper);
     prAppHostDestroy(w.host);
     prCompressCodecSetDestroy(w.compress);
     prNetDestroy(w.net);
     prCommandRegistryDestroy(w.commands);
     prTaskPoolDestroy(w.pool);
+    prResourcesDestroy(w.resources);
+    prFileSystemDestroy(w.files);
 }
 
 } // namespace

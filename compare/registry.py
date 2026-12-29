@@ -6,7 +6,10 @@ rows, filed by engine, print side by side (speed.py). Agreement: a program check
 case by case (agreement.py), and the run fails on a case that differs unless the domain's errata record it (errata.py).
 """
 
-from compare import browser, compress, exr, flex, intl, lottie, markdown, standalone, terminals, vterm
+import sys
+
+from compare import (av1, browser, compress, exr, flex, font, intl, lottie, markdown, pdf, pdfjs, standalone,
+                     storage, terminals, vterm)
 from tools import dev
 from tools.bench import perf
 
@@ -45,10 +48,20 @@ DOMAINS = [
            ["wasm_compare"], [], standalone.runner("wasm_compare", "wasm")),
     Domain("exr", "lib/exr beside OpenEXR; --record writes the exr suite's digests",
            ["exr_compare"], ["openexr_images"], exr.run),
+    Domain("av1", "lib/av1 beside dav1d and the AVIF codec beside libavif; --record writes the av1 and avif suites' "
+           "digests", ["av1_compare", "avif_compare", "av1_speed"] + (["av1_speed_asm"] if av1.asm() else []),
+           ["av1_avif", "libavif_test_data", "aom_test_vectors"], av1.run),
     Domain("lottie", "rlottie's renders, captured as the rlottie suite's references",
            ["rlottie_reference"], ["lottie_corpora"], lottie.run),
+    Domain("pdf", "qpdf's readings of PDF files, captured as the pdf-objects suite's references",
+           [], ["pdf_corpora"], pdf.run),
+    Domain("pdfjs", "pdf.js's images of the pages of its reftests, captured as the pdfjs suite's references",
+           [], ["pdf_corpora"], pdfjs.run, named=True),
+    Domain("font", "lib/font's readers beside FreeType's, over the test fonts", ["font_compare"], ["fonts"], font.run),
     Domain("markdown", "lib/markdown's HTML beside cmark-gfm's",
            ["markdown_spec", "cmark_gfm_reference"], ["cmark_gfm"], markdown.run),
+    Domain("storage", "lib/storage's database beside SQLite's, alone and beside a writer in another process",
+           [] if sys.platform == "win32" else ["storage_compare"], [], storage.run),
     Domain("browser", "the scripted benchmarks in pr_shell and in the browsers installed",
            [], [], browser.run,
            prax=sorted({target for bench in perf.scripted_named([]) for target in bench.harnesses}

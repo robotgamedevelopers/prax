@@ -31,9 +31,11 @@
 #include "pr/semantic.h"
 #include "pr/string_ops.h"
 #include "pr/text_buffer.h"
-#include "pr/text_harfbuzz.h"
+#include "pr/text_builtin.h"
 
 #include "tools/harness/harness.h"
+#include "tools/harness/harness_clock.h"
+#include "tools/harness/harness_files.h"
 
 using namespace harness;
 using namespace pr_impl;
@@ -136,7 +138,7 @@ PrTextFont* makeFont(PrFontSet** fonts, PrTextShaper** shaper) {
     PrTextBuffer path = {};
     prTextBufferAppend(&path, PR_FONTS_DIR "/Tinos.ttf");
     const PrFont* font = nullptr;
-    BlobRef opened = BlobRef::adopt(prFileOpen(prTextBufferView(&path)));
+    BlobRef opened = BlobRef::adopt(prFileOpen(systemFiles(), prTextBufferView(&path)));
     if (opened && prFontCreate(opened, 0, nullptr, &font) == PrStatus_Ok) {
         PrFontFaceDescriptor descriptor = prFontFaceDescriptorDefault();
         prFontSetAdd(*fonts, &descriptor, font);
@@ -145,7 +147,7 @@ PrTextFont* makeFont(PrFontSet** fonts, PrTextShaper** shaper) {
     }
     prTextBufferReset(&path);
     prFontSetSetDefaultFamily(*fonts, prFontFamilyGeneric(PrFontGeneric_Serif));
-    *shaper = prTextHarfBuzzCreate();
+    *shaper = prTextBuiltinCreate();
     PrTextFontDesc defaultFontDesc{.set = *fonts, .style = prFontStyleDefault()};
     return prTextFontCreate(&defaultFontDesc);
 }
@@ -239,7 +241,7 @@ int main(int argc, char** argv) {
     PrTextFont* font = makeFont(&fonts, &shaper);
     PrTextBuffer source = {};
     document(&source, sections);
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(systemClock());
     host.font = font;
     host.shaper = shaper;
     Printed printed{.structure = nullptr};

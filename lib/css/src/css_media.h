@@ -18,6 +18,7 @@
 #include "css/src/css_at_rule.h"
 #include "css/src/css_keyword.h"
 #include "css/src/css_object.h"
+#include "css/src/css_truth.h"
 #include "dom/src/dom_event.h"
 
 PR_ASSUME_NONNULL_BEGIN
@@ -85,6 +86,12 @@ struct CssMediaEnvironment {
     CssMediaReads* PR_NULLABLE reads;
 };
 
+// Adds the features of `from` to `to`.
+void cssMediaReadsAdd(CssMediaReads* to, const CssMediaReads& from);
+
+// Returns true if `reads` holds a feature.
+bool cssMediaReadsAny(const CssMediaReads& reads);
+
 // Returns true if every feature in `reads` has the same value in `a` and in `b`, as a query sees it.
 bool cssMediaReadsAgree(const CssMediaReads& reads, const CssMediaEnvironment& a, const CssMediaEnvironment& b);
 
@@ -140,11 +147,35 @@ bool cssMediaEnvironmentSetUserPreferences(CssMediaEnvironment* environment, con
 void cssMediaEnvironmentSetType(CssMediaEnvironment* environment, PrCssMediaType type);
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Features
+
+// What a feature of a query is evaluated against: a media environment for a media feature, or a query container for a
+// container feature (css-conditional-5/#container-features).
+struct CssFeatureSource {
+    // Returns the value of `feature`, whose number is NaN if the source has no value for it.
+    CssMediaValue (*valueFn)(const void* PR_NULLABLE context, PrCssDescriptor feature);
+
+    // Writes the px of one `unit` of a relative length and returns true, or returns false if the source gives the unit
+    // no length.
+    bool (*lengthFn)(const void* PR_NULLABLE context, PrCssUnit unit, double* px);
+
+    const void* PR_NULLABLE context;
+};
+
+// Evaluates the feature at `index` of `run`: an <mf-plain> or an <mf-range>, or the <mf-name> of a feature in a boolean
+// context (mediaqueries-5/#mq-boolean-context). A feature that the source has no value for is unknown.
+CssTruth cssFeatureEvaluate(CssValueRun run, uint32_t index, const CssFeatureSource& source);
+
+// ---------------------------------------------------------------------------------------------------------------------
 // Evaluation
 
 // Returns true if the list is empty or one of its queries is true in the environment. An unknown query counts as false
 // (mediaqueries-5/#evaluating).
 bool cssMediaListMatches(const CssMediaQueries* list, const CssMediaEnvironment* environment);
+
+// Returns the truth of a <media-condition>, or of a <media-feature> written alone, in the environment
+// (css-values-5/#typedef-if-test). The condition's node, or the feature's, is the first value of `condition`.
+CssTruth cssMediaConditionEvaluate(CssValueRun condition, const CssMediaEnvironment* environment, CssMediaReads* reads);
 
 // Returns true if the media query list in `query` matches the environment, as a media attribute asks
 // (html/#matches-the-environment). Each entry that is not a media query counts as `not all`.

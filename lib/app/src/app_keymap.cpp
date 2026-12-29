@@ -24,6 +24,7 @@ struct Binding {
 
 struct Keymap {
     RawArray<Binding*> bindings;   // in the order that they were made
+    uint64_t generation;
 };
 
 // A word of a chord's text that names a modifier.
@@ -102,6 +103,15 @@ using namespace pr_impl;
 
 // C opaque types
 struct PrAppKeymap : Keymap {};
+
+bool prAppContextClick(PrAppModifierFlags held) {
+#if defined(__APPLE__)
+    return held == PrAppModifierFlag_Control;
+#else
+    (void)held;
+    return false;
+#endif
+}
 
 bool prAppChordParse(PrStringView text, PrAppChord* out) {
     PrAppChord chord{};
@@ -193,6 +203,7 @@ bool prAppKeymapBind(PrAppKeymap* keymap, PrStringView chord, PrStringView comma
     PrAppChord parsed{};
     if (!prAppChordParse(chord, &parsed))
         return false;
+    ++keymap->generation;
     for (uint32_t i = 0; i < keymap->bindings.count; ++i) {
         Binding* binding = keymap->bindings.data[i];
         if (binding->chord.key == parsed.key && binding->chord.modifiers == parsed.modifiers &&
@@ -209,6 +220,10 @@ bool prAppKeymapBind(PrAppKeymap* keymap, PrStringView chord, PrStringView comma
     binding->kind = kind;
     keymap->bindings.push(binding);
     return true;
+}
+
+uint64_t prAppKeymapGeneration(const PrAppKeymap* keymap) {
+    return keymap->generation;
 }
 
 uint32_t prAppKeymapCount(const PrAppKeymap* keymap) {

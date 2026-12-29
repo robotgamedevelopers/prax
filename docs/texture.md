@@ -26,9 +26,9 @@ lib/core (PrBlobSource)   lib/color   lib/gpu   lib/mime   lib/task
 
 - **The containers of GPU textures share the block formats.** `lib/ktx` and `lib/dds` describe and decode their
   blocks with `lib/bc` and `lib/etc2`, which depend on no GPU interface.
-- **Only a format's library reaches the format.** `lib/ktx` makes the sources of KTX 2.0 files, `lib/dds` those of DDS
-  files, and `lib/image` makes the sources of every image that an image codec decodes. `lib/texture` includes no
-  format's header (`lint.py`, `format-dependency`).
+- **Each format's library makes its sources.** `lib/ktx` makes the sources of KTX 2.0 files, `lib/dds` those of DDS
+  files, and `lib/image` makes the sources of every image that an image codec decodes. `lib/texture` reads a file
+  through the formats of the set that its caller gives it.
 - **A library that loads textures takes a format set.** The program builds the set from the formats that it wants
   (`prTextureFormatSetCreate`), or takes the selector's set of every format (`prTextureFormatSetCreateDefault`).
 - **A library that draws takes a cache.** It asks the cache for a source's texture each time it draws the source. It
@@ -132,12 +132,12 @@ readable if the rest fail.
   have doubled, and every byte at the end (`prTextureFormatSetOpen`). A format that needs every byte, as KTX and DDS do,
   waits for them.
 - **An image shows revisions as its bytes arrive.** The source of an image that opened early changes
-  ([Sources that change](#sources-that-change)). Its bytes go to a decoder that keeps its state from one piece to
-  the next (`prImageDecoderAppend`): each byte is decoded once, so the work of an image is proportional to its bytes
-  and its pixels, however small the pieces. A revision is a snapshot of what the decoder holds, taken when a consumer
-  asks after the decoder changed, so revisions follow the consumer's frames, not the arrival of the bytes. A revision
-  is not complete, so the cache answers it as Partial. Once the bytes are complete, the source shows itself, the image
-  of every byte, and never changes again.
+  ([Sources that change](#sources-that-change)). Its bytes go to a decoder of its source that keeps its state from
+  one update to the next (`prImageDecoderUpdate`): each byte is decoded once, so the work of an image is proportional
+  to its bytes and its pixels, however small the pieces. A revision is a snapshot of what the decoder holds, taken
+  when a consumer asks after the decoder changed, so revisions follow the consumer's frames, not the arrival of the
+  bytes. A revision is not complete, so the cache answers it as Partial. Once the bytes are complete, the source shows
+  itself, the image of every byte, and never changes again.
 - **Each revision is a picture of its own.** No texels change under a held region. The cache frees superseded
   revisions as it frees an animation's past frames, and there is at most one revision for each frame that a consumer
   draws.
@@ -210,7 +210,7 @@ The cache chooses the texture from the source, the ask and the device. A consume
 - **Format.** Blocks stay blocks if the device samples them. Basis Universal transcodes to the best format that the
   device has.
 - **Mip levels.** The cache makes mip levels only if the consumer samples them and the version that it realizes has
-  more texels than the consumer shows. The region says how many levels the texture has (`PrTextureRegion::levelCount`),
+  more texels than the consumer shows. The texture's view says how many levels it has (`PrTextureView::levelCount`),
   and the consumer samples accordingly.
 - **Sharing.** Asks that need the same texture share it, so a material and a UI that read one image alike use one
   texture.
@@ -222,13 +222,17 @@ or one of its previews.
 
 - An ask returns `Ready` with the region of that version once it has arrived. A larger version that the cache already
   holds also serves the ask.
-- An ask returns `Partial` if the needed version has not arrived and a smaller one has. The region holds the smaller
-  version. The consumer draws it and asks again when the cache reports an arrival.
+- An ask returns `Partial` if the needed version has not arrived and a smaller one has. The texture holds the smaller
+  version until the needed one arrives, and then holds that.
 - An ask returns `Pending` if nothing of the source has arrived, and `Failed` if the source does not read.
 
-A region (`PrTextureRegion`) holds the whole picture in the texels of the version that was realized. A consumer that
-addresses the picture in the source's texels converts with `prTextureRegionRect`. lib/draw does this when it makes a
-source from a region ([draw.md](draw.md#images)), so a drawing looks the same whichever version it draws.
+Every ask answers with a texture (`PrTexture`), the same for the same source and ask, which the cache keeps current: a
+consumer that keeps it, as a draw list does, draws what it holds when it draws, and need not ask again for it to
+change. Its view (`PrTextureView`) holds the whole picture in the texels of the version that the texture holds. A
+consumer that addresses the picture in the source's texels converts with `prTextureViewRect`. lib/draw does this when
+it draws a Texture source ([draw.md](draw.md#images)), so a drawing looks the same whichever version it draws. A
+texture that the cache moves to another picture without an ask, as one that plays does, animates
+(`PrTextureFlag_Animates`), and a consumer keeps nothing made from its texels from one frame to the next.
 
 ### Order and cancellation
 
@@ -259,9 +263,9 @@ A realization that has started is not cancelled. Its read runs to completion.
 ### Playing
 
 The host gives the cache the time of each frame that it draws (`prTextureCacheSetTime`). A consumer that plays asks
-with `prTextureCachePlay` and the timeline that it plays on. The answer for a source whose picture changes is the region
-of the picture that the source shows at the timeline's time then, marked as playing (`PrTextureRegion::playing`), and
-the source of that picture.
+with `prTextureCachePlay` and the timeline that it plays on. The answer for a source whose picture changes is a texture
+that holds the picture that the source shows at the timeline's time, and follows the timeline from then on: the cache
+moves it to each next picture at the host's frame times and after the source notifies.
 
 - **The consumer owns the timeline.** A widget pauses or seeks its own, and asks with it as it is now. A consumer that
   keeps none passes null and plays on the cache's own timeline of the source, which starts at the first such ask.

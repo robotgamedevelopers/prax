@@ -7,6 +7,7 @@
 #include "pr/atomic.h"
 #include "pr/compress.h"
 #include "pr/file.h"
+#include "pr/file_path.h"
 #include "pr/float.h"
 #include "pr/image.h"
 #include "pr/layout_frame.h"
@@ -37,19 +38,19 @@ namespace {
 // to the system immediately instead of waiting for the allocator's next purge.
 constexpr uint32_t kTrimLines = 4096;
 
-// The duration of each phase of the blink of the cursor and of blinking text, in seconds.
-constexpr double kBlinkSeconds = 0.5;
+// The duration of each phase of the blink of the cursor and of blinking text, in milliseconds.
+constexpr double kBlinkMilliseconds = 500;
 
 // The number of lines of a paste that its confirmation shows, and the most bytes it shows of each.
 constexpr uint32_t kPreviewLines = 4;
 constexpr size_t kPreviewLineBytes = 72;
 
-// The longest that a synchronized update holds the screen back, in seconds, in case the program never ends it.
-constexpr double kSynchronizedSeconds = 1.0;
+// The longest that a synchronized update holds the screen back, in milliseconds, in case the program never ends it.
+constexpr double kSynchronizedMilliseconds = 1000;
 
-// The duration of the bell's flash in seconds, and its starting opacity. The flash is the foreground color over the
-// screen.
-constexpr double kBellSeconds = 0.15;
+// The duration of the bell's flash in milliseconds, and its starting opacity. The flash is the foreground color over
+// the screen.
+constexpr double kBellMilliseconds = 150;
 constexpr float kBellOpacity = 0.25f;
 
 // The gutter left of the screen holds the command marks, so that they cover no cell. These are the gutter's width, the
@@ -214,6 +215,8 @@ struct TerminalShownState {
 
 struct Terminal {
     PrApp* PR_NULLABLE app;             // the application, or null for none
+    const PrClock* clock;               // times the UI thread's waits for the screen
+    PrFileSystem* PR_NULLABLE fs;       // the file system that the program shares, or null for none
 
     // The window that shows the terminal, as the latest frame bound it: its context, its platform window, and the
     // terminal's state on its element there. All are null while no window shows the terminal.
@@ -252,8 +255,13 @@ struct Terminal {
     PrLayoutNode node;
     bool focused;
     bool focusAsked;
-    double blinkStart;
-    double synchronizedSince;           // when the program's synchronized update began, or negative for none
+
+    // The times on the clock of the frames of the window that shows the terminal at which the cursor's blink starts, at
+    // the last focus or input, and at which the phases of blinking text count from, the first frame there, or absent
+    // before them.
+    PrClockTime blinkStart;
+    PrClockTime blinkOrigin;
+    PrClockTime synchronizedSince;      // when the program's synchronized update began, or absent for none
 
     // The target pixel ratio and font revision of the cell metrics. `generation` changes with either, and every drawing
     // depends on it.
@@ -336,9 +344,9 @@ struct Terminal {
     PrTerminalAlertFlags alerts;
     bool attentionAsked;
 
-    // The bell's flash: whether the next drawing starts one, and when the current one began, or negative for none.
+    // The bell's flash: whether the next drawing starts one, and when the current one began, or absent for none.
     bool bellPending;
-    double bellTime;
+    PrClockTime bellTime;
 
     bool inFrame;                       // a frame is declaring the terminal now
 
@@ -400,10 +408,11 @@ void lockWaitAdd(PrTerminalLockInfo* info, double milliseconds, uint64_t bytes) 
 void lockScreen(const Terminal* constTerminal) {
     Terminal* terminal = const_cast<Terminal*>(constTerminal);
     terminal->uiWaiting.fetchAdd(1);
-    PrTimePerf start = prTimePerfNow();
+    PrClockTime start = prClockNow(terminal->clock);
     uint64_t parsed = terminal->parsedBytes.load();
     prMutexLock(&terminal->mutex);
-    lockWaitAdd(&terminal->waits, prTimePerfMilliseconds(start, prTimePerfNow()), terminal->parsedBytes.load() - parsed);
+    double waited = prClockElapsed(terminal->clock, start);
+    lockWaitAdd(&terminal->waits, waited, terminal->parsedBytes.load() - parsed);
     terminal->uiWaiting.fetchSub(1);
 }
 
@@ -895,27 +904,33 @@ PrRawString workingDirectory(const Terminal* terminal) {
     return prRawStringClone(&terminal->directory);
 }
 
-// Returns true if a regular file exists at the absolute `path`.
-bool isFile(PrStringView path) {
+// Returns true if a regular file exists at the absolute `path` of the terminal's file system.
+bool isFile(const Terminal* terminal, PrStringView path) {
     PrFileInfo info{};
-    return prFileInfo(path, &info) && info.kind == PrFileKind_Regular;
+    return terminal->fs != nullptr && prFileInfo(terminal->fs, path, &info) && info.kind == PrFileKind_Regular;
 }
 
 // Writes the absolute path of the file that `path` names to `*out`. A relative path resolves against the program's
 // working directory, and a path that begins with ~/ against the home directory. Returns false, and leaves `*out`
-// unchanged, if no regular file is there.
+// unchanged, if the terminal has no file system or no regular file is there.
 bool resolveFile(const Terminal* terminal, PrStringView path, PrRawString* out) {
-    // A null working directory means the launcher's, which is this process's. An empty base names it too.
+    if (terminal->fs == nullptr)
+        return false;
+    // A null working directory means the launcher's, which is this process's.
     PrRawString base = prRawStringNull();
     if (prStringStartsWith(path, "~/")) {
-        base = prFileUserDirectory(PrFileUserDirectory_Home);
+        base = prFileLocationPath(terminal->fs, PrFileLocation_Home);
         path = prStringFrom(path, 2);
     } else {
         base = workingDirectory(terminal);
+        if (prRawStringIsEmpty(&base)) {
+            prRawStringReset(&base);
+            base = prFileWorkingDirectory(terminal->fs);
+        }
     }
     PrRawString absolute = prFilePathAbsolute(path, prRawStringView(&base));
     prRawStringReset(&base);
-    if (prRawStringIsEmpty(&absolute) || !isFile(prRawStringView(&absolute))) {
+    if (prRawStringIsEmpty(&absolute) || !isFile(terminal, prRawStringView(&absolute))) {
         prRawStringReset(&absolute);
         return false;
     }
@@ -937,7 +952,7 @@ bool linkAt(const Terminal* terminal, TerminalSpan cell, TerminalLink* link) {
         PrStringView uri = prVtermLink(terminal->vterm, hyperlink).uri;
         *link = TerminalLink{.span = cell, .hyperlink = hyperlink, .kind = TerminalLinkKind_Url};
         PrRawString path = prRawStringNull();
-        if (terminal->openFile != nullptr && prUrlToFilePath(uri, &path) && isFile(prRawStringView(&path))) {
+        if (terminal->openFile != nullptr && prUrlToFilePath(uri, &path) && isFile(terminal, prRawStringView(&path))) {
             link->kind = TerminalLinkKind_File;
             link->target = path;
         } else {
@@ -1969,13 +1984,15 @@ bool drawImages(Terminal* terminal, PrDrawList* list, int64_t low, int64_t high)
         const PrTextureSource* image = drawImageOf(terminal, placement.image);
         // The image holds its pixels in memory, so its texture is an upload. A drawing made before the upload arrives
         // lacks the image and is not kept.
-        PrTextureRegion region{};
         PrTextureCache* textures = terminal->ui != nullptr ? prLayoutTreeTextures(prUiTree(terminal->ui)) : nullptr;
         if (image == nullptr)
             continue;
+        const PrTexture* texture = nullptr;
         PrTextureCacheState state = PrTextureCacheState_Pending;
         if (textures != nullptr)
-            state = prDrawListRealize(list, textures, image, prTextureCacheAskEncoded(0), &region);
+            state = prDrawListRealize(list, textures, image, prTextureCacheAskEncoded(0), &texture);
+        // The cache holds the texture until the list does.
+        prTextureRelease(texture);
         complete = complete && state == PrTextureCacheState_Ready;
         if (state != PrTextureCacheState_Ready && state != PrTextureCacheState_Partial)
             continue;
@@ -1992,7 +2009,7 @@ bool drawImages(Terminal* terminal, PrDrawList* list, int64_t low, int64_t high)
         // Edges snap to target pixels, so that placements which tile an image, as programs that place it a cell at a
         // time do, meet without seams where they share a pixel that each would cover in part.
         PrDrawBrush brush =
-            prDrawBrushImage(prDrawSourceRegion(&region, source, 0), destination, PrDrawSampling_Linear);
+            prDrawBrushImage(prDrawSourceTexture(texture, source, 0), destination, PrDrawSampling_Linear);
         prDrawListPushClipRect(list, clip, PrDrawEdges_Snapped);
         prDrawListRect(list, destination, PrDrawPaint{.brush = &brush, .edges = PrDrawEdges_Snapped});
         prDrawListPopClip(list);
@@ -2003,19 +2020,19 @@ bool drawImages(Terminal* terminal, PrDrawList* list, int64_t low, int64_t high)
 // Copies what the frame draws from the screen into the snapshot. That is the view's lines whose revisions changed, the
 // cursor, the modes, the colors, and the image placements, with their drawing images. If a synchronized update holds
 // the screen back, the snapshot keeps the last copy. The caller holds the screen's lock.
-void snapshotTake(Terminal* terminal, double time) {
+void snapshotTake(Terminal* terminal, PrClockTime time) {
     PrVterm* vterm = terminal->vterm;
     TerminalSnapshot& snapshot = terminal->snapshot;
     PrVtermModeFlags modes = prVtermModes(vterm);
     bool synchronized = (modes & PrVtermModeFlag_Synchronized) != 0;
     if (!synchronized) {
-        terminal->synchronizedSince = -1;
-    } else if (terminal->synchronizedSince < 0) {
+        terminal->synchronizedSince = prClockTimeNone();
+    } else if (prClockTimeIsNone(terminal->synchronizedSince)) {
         terminal->synchronizedSince = time;
     }
     if (synchronized)
-        prUiRequestFrameAt(terminal->ui, terminal->synchronizedSince + kSynchronizedSeconds);
-    snapshot.held = synchronized && time - terminal->synchronizedSince < kSynchronizedSeconds;
+        prUiRequestFrameAt(terminal->ui, terminal->synchronizedSince + kSynchronizedMilliseconds);
+    snapshot.held = synchronized && time - terminal->synchronizedSince < kSynchronizedMilliseconds;
     if (snapshot.held && snapshot.valid)
         return;
     snapshot.valid = true;
@@ -2078,7 +2095,7 @@ void snapshotReset(TerminalSnapshot* snapshot) {
 }
 
 // Rebuilds the view's drawing from the snapshot if what it shows changed. Runs without the screen's lock.
-void draw(Terminal* terminal, PrLayoutNode screen, PrVec2 extent, double time) {
+void draw(Terminal* terminal, PrLayoutNode screen, PrVec2 extent, PrClockTime time) {
     const TerminalSnapshot& snapshot = terminal->snapshot;
     PrVtermCursor cursor = snapshot.cursor;
     bool held = snapshot.held;
@@ -2087,9 +2104,9 @@ void draw(Terminal* terminal, PrLayoutNode screen, PrVec2 extent, double time) {
     bool steady = prUiUserPreferences(terminal->ui).reducedMotion;
     bool cursorOn = true;
     if (terminal->focused && cursor.blinking && cursor.visible && !steady) {
-        double phase = (time - terminal->blinkStart) / kBlinkSeconds;
+        double phase = (time - terminal->blinkStart) / kBlinkMilliseconds;
         cursorOn = (uint64_t(prF64Floor(phase)) & 1) == 0;
-        prUiRequestFrameAt(terminal->ui, terminal->blinkStart + (prF64Floor(phase) + 1) * kBlinkSeconds);
+        prUiRequestFrameAt(terminal->ui, terminal->blinkStart + (prF64Floor(phase) + 1) * kBlinkMilliseconds);
     }
 
     // The bell's flash fades out from kBellOpacity. With reduced motion, it holds that opacity until it ends.
@@ -2098,24 +2115,24 @@ void draw(Terminal* terminal, PrLayoutNode screen, PrVec2 extent, double time) {
         terminal->bellTime = time;
     }
     float flash = 0;
-    if (terminal->bellTime >= 0) {
+    if (!prClockTimeIsNone(terminal->bellTime)) {
         double elapsed = time - terminal->bellTime;
-        if (elapsed >= kBellSeconds) {
-            terminal->bellTime = -1;
+        if (elapsed >= kBellMilliseconds) {
+            terminal->bellTime = prClockTimeNone();
         } else if (prUiUserPreferences(terminal->ui).reducedMotion) {
             flash = kBellOpacity;
-            prUiRequestMotionAt(terminal->ui, terminal->node, terminal->bellTime + kBellSeconds);
+            prUiRequestMotionAt(terminal->ui, terminal->node, terminal->bellTime + kBellMilliseconds);
         } else {
-            flash = kBellOpacity * float(1 - elapsed / kBellSeconds);
+            flash = kBellOpacity * float(1 - elapsed / kBellMilliseconds);
             prUiRequestMotion(terminal->ui, terminal->node);
         }
     }
 
     uint32_t topIndex = snapshot.topIndex;
-    // Blinking text hides in every other phase. Phases count from time zero, so that all blinking text blinks together.
-    // The phase matters only if the drawing has blinking text, and then the drawing requests a frame for the next
-    // phase.
-    double phase = prF64Floor(time / kBlinkSeconds);
+    // Blinking text hides in every other phase. Phases count from the first frame, so that all blinking text blinks
+    // together. The phase matters only if the drawing has blinking text, and then the drawing requests a frame for the
+    // next phase.
+    double phase = prF64Floor((time - terminal->blinkOrigin) / kBlinkMilliseconds);
     bool blinkHidden = !steady && (uint64_t(phase) & 1) != 0;
     TerminalShown shown{
         .revision = snapshot.revision,
@@ -2151,7 +2168,7 @@ void draw(Terminal* terminal, PrLayoutNode screen, PrVec2 extent, double time) {
         (!terminal->shown.blinks || terminal->shown.blinkHidden == blinkHidden);
     if (drawn && (same || held)) {
         if (!steady && terminal->shown.blinks)
-            prUiRequestMotionAt(terminal->ui, terminal->node, (phase + 1) * kBlinkSeconds);
+            prUiRequestMotionAt(terminal->ui, terminal->node, terminal->blinkOrigin + (phase + 1) * kBlinkMilliseconds);
         return;
     }
     terminal->shown = shown;
@@ -2198,7 +2215,7 @@ void draw(Terminal* terminal, PrLayoutNode screen, PrVec2 extent, double time) {
         terminal->shown.blinks = terminal->shown.blinks || cached.blinks;
     }
     if (!steady && terminal->shown.blinks)
-        prUiRequestMotionAt(terminal->ui, terminal->node, (phase + 1) * kBlinkSeconds);
+        prUiRequestMotionAt(terminal->ui, terminal->node, terminal->blinkOrigin + (phase + 1) * kBlinkMilliseconds);
 
     // Images draw in three layers by z-index: under the cell backgrounds, between the backgrounds and the text, and
     // over the text. They are recorded in the view's list, not in the rows' drawings, so that a row's cached drawing
@@ -2295,11 +2312,13 @@ struct PrTerminal : Terminal {};
 PrTerminal* prTerminalCreate(const PrTerminalDesc* desc) {
     PrTerminal* terminal = allocZeroed<PrTerminal>();
     terminal->app = desc->app;
-    terminal->synchronizedSince = -1;
+    terminal->clock = desc->clock;
+    terminal->synchronizedSince = prClockTimeNone();
+    terminal->fs = desc->fs;
     terminal->openFile = desc->openFile;
     terminal->openFileContext = desc->openFileContext;
     terminal->notificationTag = desc->notificationTag;
-    terminal->bellTime = -1;
+    terminal->bellTime = prClockTimeNone();
     prMutexInit(&terminal->mutex);
     prConditionInit(&terminal->turn);
 
@@ -2325,9 +2344,9 @@ PrTerminal* prTerminalCreate(const PrTerminalDesc* desc) {
 #endif
         // If the shell has no integration, or the scripts cannot be written, the shell runs without integration.
         PrRawString directory = prRawStringNull();
-        if (desc->shellIntegration == PrTerminalShellIntegration_On)
-            directory = terminalShellDirectory();
-        bool integrated = !prRawStringIsNull(&directory) && terminalShellIntegrate(program,
+        if (desc->shellIntegration == PrTerminalShellIntegration_On && desc->fs != nullptr)
+            directory = terminalShellDirectory(desc->fs);
+        bool integrated = !prRawStringIsNull(&directory) && terminalShellIntegrate(desc->fs, program,
             prRawStringView(&directory), desc->environment, desc->environmentCount, &launch);
         prRawStringReset(&directory);
         if (integrated) {
@@ -2354,7 +2373,7 @@ PrTerminal* prTerminalCreate(const PrTerminalDesc* desc) {
         .extent = {80, 24},
         .scrollback = scrollback,
         .imageBytes = kPrVtermImageBytesDefault,
-        .imageFlags = PrVtermImageFlag_Files,
+        .imageFiles = desc->fs,
         .compressCodec = desc->compress,
         .imageCodec = desc->images,
     };
@@ -2434,17 +2453,24 @@ void prTerminalFrame(PrTerminal* terminal, PrUi* ui, const PrUiPalette* palette,
         PrTerminalBackground background) {
     PR_ASSERT(background <= PrTerminalBackground_Parent);
     // A frame in another window moves the terminal there. It takes that window's pixel ratio, and the frame's palette
-    // if it differs (updateTheme), so that a color that the program set lasts as long as the palette.
+    // if it differs (updateTheme), so that a color that the program set lasts as long as the palette. Its times start
+    // again on the clock of the window's frames.
     if (ui != terminal->ui) {
         leaveWindow(terminal);
         terminal->ui = ui;
         terminal->window = prUiWindow(ui);
         terminal->metricsRatio = 0;
         terminal->attentionAsked = false;
+        terminal->blinkStart = prClockTimeNone();
+        terminal->blinkOrigin = prClockTimeNone();
+        terminal->synchronizedSince = prClockTimeNone();
+        terminal->bellTime = prClockTimeNone();
     }
     terminal->palette = *palette;
     PrLayoutTree* tree = prUiTree(ui);
-    double time = prUiCurrentRound(ui)->time;
+    PrClockTime time = prUiCurrentRound(ui)->time;
+    if (prClockTimeIsNone(terminal->blinkOrigin))
+        terminal->blinkOrigin = time;
     terminal->inFrame = true;
     updateMetrics(terminal);
 

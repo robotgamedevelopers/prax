@@ -136,7 +136,7 @@ struct WaylandApp : AppLinux {
 
     // The last press of a button or a key, which a popup that opens soon after grabs the seat with.
     uint32_t pressSerial;
-    double pressTime;
+    PrClockTime pressTime;
     PrVec2 scroll;
     PrVec2 scrollPixels;
     bool scrollLines;
@@ -153,7 +153,7 @@ struct WaylandApp : AppLinux {
     int32_t repeatRate;
     int32_t repeatDelay;
     uint32_t repeatCode;
-    double repeatNext;
+    PrClockTime repeatNext;
     uint32_t layout;
 };
 
@@ -207,8 +207,8 @@ struct WaylandWindow : AppLinuxWindow {
     // Frames: the frame callback that waits for the compositor, and since when, and the next fallback frame, which
     // times the frames of a window that nothing paces.
     wl_callback* PR_NULLABLE callback;
-    double callbackSince;
-    double fallbackAt;
+    PrClockTime callbackSince;
+    PrClockTime fallbackAt;
 
     // The pointer's mode, and the constraint and the relative pointer that apply it.
     PrAppPointerMode pointerMode;

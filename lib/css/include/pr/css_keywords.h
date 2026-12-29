@@ -15,6 +15,11 @@ PR_ASSUME_NONNULL_BEGIN
 // Keywords match ASCII case-insensitively (css-values-4/#keywords).
 enum {
     PrCssKeyword_MinusInfinity,                // -infinity
+    PrCssKeyword_WebkitBox,                    // -webkit-box
+    PrCssKeyword_WebkitFlex,                   // -webkit-flex
+    PrCssKeyword_WebkitImageSet,               // -webkit-image-set
+    PrCssKeyword_WebkitInlineBox,              // -webkit-inline-box
+    PrCssKeyword_WebkitInlineFlex,             // -webkit-inline-flex
     PrCssKeyword_WebkitLegacy,                 // -webkit-legacy
     PrCssKeyword_A,                            // a
     PrCssKeyword_A3,                           // a3
@@ -116,6 +121,7 @@ enum {
     PrCssKeyword_Blank,                        // blank
     PrCssKeyword_Blink,                        // blink
     PrCssKeyword_Block,                        // block
+    PrCssKeyword_BlockAxis,                    // block-axis
     PrCssKeyword_BlockEnd,                     // block-end
     PrCssKeyword_BlockStart,                   // block-start
     PrCssKeyword_Blue,                         // blue
@@ -320,6 +326,7 @@ enum {
     PrCssKeyword_ElementScoped,                // element-scoped
     PrCssKeyword_Ellipse,                      // ellipse
     PrCssKeyword_Ellipsis,                     // ellipsis
+    PrCssKeyword_Else,                         // else
     PrCssKeyword_Embed,                        // embed
     PrCssKeyword_EmbeddedOpentype,             // embedded-opentype
     PrCssKeyword_Embossed,                     // embossed
@@ -397,7 +404,6 @@ enum {
     PrCssKeyword_Format,                       // format
     PrCssKeyword_Forward,                      // forward
     PrCssKeyword_Forwards,                     // forwards
-    PrCssKeyword_Fragments,                    // fragments
     PrCssKeyword_From,                         // from
     PrCssKeyword_FromFont,                     // from-font
     PrCssKeyword_FromImage,                    // from-image
@@ -490,6 +496,7 @@ enum {
     PrCssKeyword_Initial,                      // initial
     PrCssKeyword_InitialOnly,                  // initial-only
     PrCssKeyword_Inline,                       // inline
+    PrCssKeyword_InlineAxis,                   // inline-axis
     PrCssKeyword_InlineBlock,                  // inline-block
     PrCssKeyword_InlineEnd,                    // inline-end
     PrCssKeyword_InlineFlex,                   // inline-flex
@@ -762,7 +769,6 @@ enum {
     PrCssKeyword_Outside,                      // outside
     PrCssKeyword_OutsideShape,                 // outside-shape
     PrCssKeyword_Over,                         // over
-    PrCssKeyword_Overflow,                     // overflow
     PrCssKeyword_OverlapJoin,                  // overlap-join
     PrCssKeyword_Overlay,                      // overlay
     PrCssKeyword_Overline,                     // overline
@@ -770,7 +776,6 @@ enum {
     PrCssKeyword_PaddingBox,                   // padding-box
     PrCssKeyword_Page,                         // page
     PrCssKeyword_Paged,                        // paged
-    PrCssKeyword_Paginate,                     // paginate
     PrCssKeyword_Paint,                        // paint
     PrCssKeyword_Painted,                      // painted
     PrCssKeyword_Pair,                         // pair

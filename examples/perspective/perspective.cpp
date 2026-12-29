@@ -23,6 +23,8 @@
 #include "pr/draw_filter.h"
 #include "pr/draw_renderer.h"
 #include "pr/draw_select.h"
+#include "pr/file.h"
+#include "pr/file_select.h"
 #include "pr/float.h"
 #include "pr/font_bundle.h"
 #include "pr/gpu.h"
@@ -43,7 +45,7 @@
 #include "pr/layout_unit.h"
 #include "pr/net_select.h"
 #include "pr/print.h"
-#include "pr/resource.h"
+#include "pr/resource_select.h"
 #include "pr/status.h"
 #include "pr/task.h"
 #include "pr/task_select.h"
@@ -66,8 +68,8 @@ constexpr float kEye = 900;
 // The height of a panel, in px.
 constexpr float kPanelHeight = 400;
 
-// How long a panel takes to come to the front or go back, in seconds.
-constexpr double kTurnSeconds = 0.4;
+// How long a panel takes to come to the front or go back, in milliseconds.
+constexpr double kTurnMilliseconds = 400;
 
 // The tweens of a panel, kept on the row under the example's owner, at the key of the panel times Channel_Count plus
 // the channel. The row exists before the panels' records are made, which need the tweened values.
@@ -202,10 +204,13 @@ void paintPicture(void* context, PrVec2 size, PrDrawList* list) {
         return;
     // The painter's drawing is kept, so a drawing without the picture's texture must not be kept: the next round
     // requests another drawing.
-    PrTextureRegion region{};
-    if (p.textures == nullptr ||
-            prTextureCacheRealize(p.textures, p.picture, prTextureCacheAskEncoded(PrTextureCacheFlag_Levels), &region) !=
-            PrTextureCacheState_Ready) {
+    const PrTexture* texture = nullptr;
+    PrTextureCacheState state = PrTextureCacheState_Pending;
+    if (p.textures != nullptr)
+        state = prTextureCacheRealize(p.textures, p.picture, prTextureCacheAskEncoded(PrTextureCacheFlag_Levels), &texture);
+    // The cache holds the texture until the list does.
+    prTextureRelease(texture);
+    if (state != PrTextureCacheState_Ready) {
         p.pictureMissed = true;
         return;
     }
@@ -213,7 +218,7 @@ void paintPicture(void* context, PrVec2 size, PrDrawList* list) {
     float fit = prF32Max(size.x / float(natural.x), size.y / float(natural.y));
     PrVec2 drawn{float(natural.x) * fit, float(natural.y) * fit};
     PrRect at{(size.x - drawn.x) / 2, (size.y - drawn.y) / 2, (size.x + drawn.x) / 2, (size.y + drawn.y) / 2};
-    PrDrawSource source = prDrawSourceRegion(&region, PrRect{0, 0, float(natural.x), float(natural.y)}, 0);
+    PrDrawSource source = prDrawSourceTexture(texture, PrRect{0, 0, float(natural.x), float(natural.y)}, 0);
     PrDrawBrush brush = prDrawBrushImage(source, at, PrDrawSampling_Mipmap);
     prDrawListCornerRect(list, prCornerRectRound(PrRect{0, 0, size.x, size.y}, 6), {.brush = &brush});
 }
@@ -344,7 +349,7 @@ void buildApp(void* context, PrKit* kit, PrLayoutNode root) {
     for (uint32_t i = 0; i < kPanels; ++i) {
         bool front = p.chosen == i;
         auto tween = [&](Channel channel, float target) {
-            return prUiTween(ui, row, &kTweenOwner, i * Channel_Count + channel, target, kTurnSeconds, &easeOut);
+            return prUiTween(ui, row, &kTweenOwner, i * Channel_Count + channel, target, kTurnMilliseconds, 0, &easeOut);
         };
         float depth = tween(Channel_Depth, front ? 100.0f : -60.0f * float(i) - 90.0f);
         float rest = tween(Channel_Turn, front ? 0.0f : 0.18f * float(i) - 0.27f);
@@ -355,8 +360,9 @@ void buildApp(void* context, PrKit* kit, PrLayoutNode root) {
     }
 }
 
-// Opens the picture and the blur that the panels' painters draw with. Returns false if the picture could not be read.
-bool openPanels(Panels& p) {
+// Opens the picture, picture.png of `resources`, and the blur that the panels' painters draw with. Returns false if the
+// picture could not be read.
+bool openPanels(Panels& p, PrResources* resources) {
     PrDrawFilterBuilder* builder = prDrawFilterBuilderCreate();
     PrDrawFilterNode blur{};
     blur.kind = PrDrawFilterKind_Blur;
@@ -367,7 +373,7 @@ bool openPanels(Panels& p) {
     p.frosted = prDrawFilterCreate(builder);
     prDrawFilterBuilderDestroy(builder);
 
-    PrBlob* picture = prResourceOpen("picture.png");
+    const PrBlob* picture = prResourcesOpen(resources, "picture.png");
     if (picture == nullptr)
         return false;
     p.compress = prCompressCodecSetCreateDefault();
@@ -395,6 +401,9 @@ void closePanels(Panels& p) {
 
 // The example in a window: its panels, its UI, the device that it renders on, and its own pipelines.
 struct Window {
+    PrFileSystem* PR_NULLABLE files = nullptr;
+    PrClock* PR_NULLABLE clock = nullptr;
+    PrResources* PR_NULLABLE resources = nullptr;
     Panels panels;
 
     PrFontSet* fonts = nullptr;
@@ -423,7 +432,7 @@ struct Window {
     PrGpuTexture background{};      // the background, rendered first when the example provides it as a texture
 
     float time = 0;                 // the background's time in this frame, in seconds
-    double origin = -1;             // the app's time at the first frame
+    PrClockTime origin{};           // the app's time at the first frame, or absent before it
     float pixelRatio = 1;           // this frame's display's
     float height = 0;               // this frame's viewport's, in logical pixels
 };
@@ -610,9 +619,9 @@ PrAppOutput frame(void* context, PrAppWindow*, const PrAppFrame* f) {
     if (!openDevice(w))
         return PrAppOutput{.wantsFrame = creatingDevice(w)};
     prGpuSwapChainWait(w.swapChain);
-    if (w.origin < 0)
+    if (prClockTimeIsNone(w.origin))
         w.origin = f->time;
-    w.time = float(f->time - w.origin);
+    w.time = float((f->time - w.origin) / 1000);
     w.pixelRatio = f->display.pixelRatio;
     w.height = f->extent.y;
 
@@ -663,24 +672,41 @@ void capture(void* context, PrAppCapturedFn captured, void* capturedContext) {
     }, &w);
 }
 
-// Composes the example: the host, the pool, the panels, the fonts, the UI and the window. The device is created on the
-// pool while the panels, the fonts and the window open. The window renders once the device is ready, and its close
-// stops the application.
+// Composes the example: the file system and the resources, the host, the pool, the panels, the fonts, the UI and the
+// window. The device is created on the pool while the panels, the fonts and the window open. The window renders once
+// the device is ready, and its close stops the application.
 bool start(void* context, PrApp* app) {
     Window& w = *static_cast<Window*>(context);
     w.app = app;
+    // The picture and the fonts are among the program's resources, and the host records automation in the files.
+    w.files = prFileSystemCreate(PrFileBackend_Default);
+    w.clock = prAppClock(app);
+    w.resources = prResourcesCreate(PrResourceBackend_Default);
+    if (w.files == nullptr || w.resources == nullptr) {
+        printError("perspective: the build has no file system, or the program has no resources\n");
+        prAppExit(app, 1);
+        return false;
+    }
     w.commands = prCommandRegistryCreate();
-    w.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default) : nullptr;
+    w.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default, w.clock) : nullptr;
     w.compress = prCompressCodecSetCreateDefault();
-    PrAppHostDesc host{.app = app, .name = "perspective", .commands = w.commands, .net = w.net, .compress = w.compress};
+    PrAppHostDesc host{
+        .app = app,
+        .clock = w.clock,
+        .name = "perspective",
+        .commands = w.commands,
+        .net = w.net,
+        .files = w.files,
+        .compress = w.compress,
+    };
     w.host = prAppHostCreate(&host);
     w.pool = prTaskPoolCreate(PrTaskPoolBackend_Default, 1);
     requestDevice(w);
-    if (!openPanels(w.panels))
+    if (!openPanels(w.panels, w.resources))
         printError("perspective: its resource picture.png could not be read\n");
     w.fonts = prFontSetCreate(nullptr);
     PrFontBundle bundle = PrFontBundle_Complete;
-    if (prFontBundleInstall(w.fonts, &bundle, 1) == 0) {
+    if (prFontBundleInstall(w.fonts, w.resources, &bundle, 1) == 0) {
         printError("perspective: the font bundles among its resources could not be installed\n");
         prAppExit(app, 1);
         return false;
@@ -688,7 +714,7 @@ bool start(void* context, PrApp* app) {
     w.shaper = prTextShaperCreate(PrTextShaperBackend_Default);
     PrLayoutTreeDesc treeDesc{.shaper = w.shaper};
     w.tree = prLayoutTreeCreate(&treeDesc);
-    PrLayoutCompositorDesc compositorDesc{};
+    PrLayoutCompositorDesc compositorDesc{.clock = w.clock, };
     w.compositor = prLayoutCompositorCreate(&compositorDesc);
     PrUiDesc uiDesc{.tree = w.tree, .compositor = w.compositor};
     w.ui = prUiCreate(&uiDesc);
@@ -731,6 +757,8 @@ void shutdown(void* context, PrApp*) {
     prCompressCodecSetDestroy(w.compress);
     prNetDestroy(w.net);
     prCommandRegistryDestroy(w.commands);
+    prResourcesDestroy(w.resources);
+    prFileSystemDestroy(w.files);
 }
 
 } // namespace

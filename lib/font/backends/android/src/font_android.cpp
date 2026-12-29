@@ -39,6 +39,7 @@ struct FamilyLanguage {
 // a weight that it does not give, and the generic family that it is the fallback for instead of its family's other
 // fonts, such as serif. Its face is opened when first needed, under the system's lock.
 struct AndroidFont {
+    PrFileSystem* fs;                   // the file system that `path` is in
     PrRawString path;
     uint32_t index;
     uint32_t weight;
@@ -73,6 +74,7 @@ struct AndroidAlias {
 // The system's fonts. The configuration is read once and does not change, and `lock` serializes the reads of the fonts'
 // files that the answers cache.
 struct AndroidSystem : PrFontSystem {
+    PrFileSystem* fs;                   // the file system that the fonts are files of
     RawArray<AndroidFamily> families;
     RawArray<AndroidAlias> aliases;
     PrMutex lock;
@@ -136,7 +138,7 @@ bool defaultsToFirstFamily(PrFontGeneric generic) {
 const PrFont* PR_NULLABLE fontOf(AndroidFont& font) {
     if (!font.opened) {
         font.opened = true;
-        if (PrBlob* file = prFileOpen(view(font.path))) {
+        if (const PrBlob* file = prFileOpen(font.fs, view(font.path))) {
             const PrFont* opened = nullptr;
             if (prFontCreate(file, font.index, nullptr, &opened) == PrStatus_Ok) {
                 font.font = opened;
@@ -197,13 +199,13 @@ bool setHasFamily(const PrFontSet* set, PrStringView family) {
 // created and added at once, since the set adds a file's every face. A nonzero `weight` is the weight of the face, and
 // limits a variable font's weight axis to it, as an alias with a weight asks.
 bool addFont(PrFontSet* set, const AndroidFont& font, PrStringView family, uint32_t weight) {
-    PrBlob* file = prFileOpen(view(font.path));
+    const PrBlob* file = prFileOpen(font.fs, view(font.path));
     if (file == nullptr)
         return false;
     bool added = false;
     uint32_t faces = prFontCount(prBlobBytes(file));
     if (faces == 1 && weight == 0) {
-        prFontSetAddFileFamily(set, family, view(font.path));
+        prFontSetAddFileFamily(set, font.fs, family, view(font.path));
         added = true;
     } else if (font.index < faces) {
         const PrFont* face = nullptr;
@@ -630,7 +632,8 @@ PrStatus endFont(Reader& r, PrXmlParser* parser) {
     prRawStringReplace(&r.font.path, r.fontsDirectory);
     prRawStringAppend(&r.font.path, file);
     PrFileInfo info;
-    if (prFileInfo(view(r.font.path), &info) && info.kind == PrFileKind_Regular) {
+    if (prFileInfo(r.system->fs, view(r.font.path), &info) && info.kind == PrFileKind_Regular) {
+        r.font.fs = r.system->fs;
         r.family.fonts.push(r.font);
         r.font = AndroidFont{};
     }
@@ -706,14 +709,14 @@ bool isFontFile(PrStringView name) {
         prAsciiEndsWithFold(name, ".otc");
 }
 
-void collectFontFile(void* PR_NULLABLE context, const PrFileEntry* entry) {
+void collectFontFile(void* PR_NULLABLE context, const PrFileDirectoryEntry* entry) {
     if (entry->info.kind == PrFileKind_Regular && isFontFile(entry->name))
         static_cast<RawArray<PrRawString>*>(context)->push(prRawStringCopy(entry->name));
 }
 
 // Adds the face `index` of the file at `path` to the system, in the family that it reads as, which is named and in the
 // fallback chain.
-void addScannedFace(AndroidSystem* system, PrBlob* file, PrStringView path, uint32_t index) {
+void addScannedFace(AndroidSystem* system, const PrBlob* file, PrStringView path, uint32_t index) {
     const PrFont* face = nullptr;
     if (prFontCreate(file, index, nullptr, &face) != PrStatus_Ok)
         return;
@@ -732,6 +735,7 @@ void addScannedFace(AndroidSystem* system, PrBlob* file, PrStringView path, uint
     }
     AndroidFont& font = known->fonts.emplace();
     font = AndroidFont{};
+    font.fs = system->fs;
     font.path = prRawStringCopy(path);
     font.index = index;
     font.opened = true;
@@ -743,7 +747,7 @@ void addScannedFace(AndroidSystem* system, PrBlob* file, PrStringView path, uint
 // each face reads as.
 void scanDirectory(AndroidSystem* system, PrStringView fontsDirectory) {
     RawArray<PrRawString> names;
-    prFileEachEntry(fontsDirectory, collectFontFile, &names);
+    prFileDirectoryEachEntry(system->fs, fontsDirectory, collectFontFile, &names);
     sortItems(names.span(), [](const PrRawString& a, const PrRawString& b) {
         return prAsciiCompareFold(view(a), view(b)) < 0;
     });
@@ -751,7 +755,7 @@ void scanDirectory(AndroidSystem* system, PrStringView fontsDirectory) {
     for (const PrRawString& name : names.span()) {
         prRawStringReplace(&path, fontsDirectory);
         prRawStringAppend(&path, view(name));
-        PrBlob* file = prFileOpen(view(path));
+        const PrBlob* file = prFileOpen(system->fs, view(path));
         if (file == nullptr)
             continue;
         uint32_t faces = prFontCount(prBlobBytes(file));
@@ -765,19 +769,20 @@ void scanDirectory(AndroidSystem* system, PrStringView fontsDirectory) {
 
 } // namespace
 
-PrFontSystem* PR_NULLABLE fontAndroidCreateAt(PrStringView root, FontAndroidRefusal* PR_NULLABLE refusal) {
+PrFontSystem* PR_NULLABLE fontAndroidCreateAt(PrFileSystem* fs, PrStringView root, FontAndroidRefusal* PR_NULLABLE refusal) {
     AndroidSystem* system = allocZeroed<AndroidSystem>();
     system->destroyFn = destroySystem;
     system->addFamilyFn = addFamily;
     system->genericFamilyFn = genericFamily;
     system->addFallbackFn = addFallback;
+    system->fs = fs;
     prMutexInit(&system->lock);
     PrRawString fontsDirectory = prRawStringCopy(root);
     prRawStringAppend(&fontsDirectory, "/fonts/");
     PrRawString configuration = prRawStringCopy(root);
     prRawStringAppend(&configuration, "/etc/fonts.xml");
     PrStatus status = PrStatus_Ok;
-    if (PrBlob* file = prFileOpen(view(configuration))) {
+    if (const PrBlob* file = prFileOpen(fs, view(configuration))) {
         status = readConfiguration(system, prStringFromBytes(prBlobBytes(file)), view(fontsDirectory), refusal);
         prBlobRelease(file);
     } else {
@@ -801,9 +806,9 @@ PrFontSystem* PR_NULLABLE fontAndroidCreateAt(PrStringView root, FontAndroidRefu
 
 using namespace pr_impl;
 
-PrFontSystem* PR_NULLABLE prFontAndroidCreate(void) {
+PrFontSystem* PR_NULLABLE prFontAndroidCreate(PrFileSystem* fs) {
     FontAndroidRefusal refusal{};
-    PrFontSystem* system = fontAndroidCreateAt("/system", &refusal);
+    PrFontSystem* system = fontAndroidCreateAt(fs, "/system", &refusal);
 #if defined(__ANDROID__)
     if (system == nullptr) {
         __android_log_print(ANDROID_LOG_ERROR, "prax", "the system's fonts are refused: %.*s, at line %u, column %u of "

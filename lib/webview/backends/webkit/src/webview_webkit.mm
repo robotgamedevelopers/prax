@@ -5,7 +5,9 @@
 #include "pr/webview_webkit.h"
 
 #include "pr/alloc.h"
+#include "pr/app_mac_keys.h"
 #include "pr/apple_string.h"
+#include "pr/hash.h"
 #include "pr/raw_array.h"
 #include "pr/webview_backend.h"
 
@@ -69,7 +71,45 @@
 @property(nonatomic) PrRect shownFrame;
 @property(nonatomic, copy, nullable) void (^loaded)(BOOL ok);
 @property(nonatomic, copy, nullable) void (^printed)(BOOL ok);
+@property(nonatomic) BOOL pdf;                  // the main frame's response is a PDF, which WebKit's viewer shows
+@property(nonatomic) uint64_t load;             // incremented by each load, so that a wait for an earlier one ends
 - (void)layOut;
+@end
+
+// What the window server composites of a page, which is what a capture reads, and so shows the page whether its window
+// is seen or the page is shown over its host.
+@interface WKWebView (Composited)
+// Returns an image of `points` of the page, in the view's points, at the screen's resolution if `best` and otherwise at
+// one pixel to the point, or null if there is none.
+- (nullable CGImageRef)compositedIn:(NSRect)points best:(BOOL)best;
+
+// Returns a hash of the pixels of the page, or zero if there are none.
+- (uint64_t)compositedHash;
+@end
+
+@implementation WKWebView (Composited)
+- (nullable CGImageRef)compositedIn:(NSRect)points best:(BOOL)best {
+    if (self.window == nil || ![self respondsToSelector:@selector(_windowSnapshotInRect:withOptions:)])
+        return nullptr;
+    NSRect screen = [self.window convertRectToScreen:[self convertRect:points toView:nil]];
+    CGFloat top = NSScreen.screens.count > 0 ? NSScreen.screens[0].frame.size.height : 0;
+    CGRect global =
+        CGRectMake(screen.origin.x, top - screen.origin.y - screen.size.height, screen.size.width, screen.size.height);
+    CGWindowImageOption resolution = best ? kCGWindowImageBestResolution : kCGWindowImageNominalResolution;
+    NSImage* image = [self _windowSnapshotInRect:global withOptions:resolution];
+    return image != nil ? [image CGImageForProposedRect:nullptr context:nil hints:nil] : nullptr;
+}
+- (uint64_t)compositedHash {
+    CGImageRef image = [self compositedIn:self.bounds best:NO];
+    if (image == nullptr)
+        return 0;
+    CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(image));
+    if (data == nullptr)
+        return 0;
+    uint64_t hash = prHashBytes(CFDataGetBytePtr(data), size_t(CFDataGetLength(data)), 1);
+    CFRelease(data);
+    return hash;
+}
 @end
 
 @implementation PrWebKitView
@@ -111,9 +151,48 @@
     if (printed != nil)
         printed(success);
 }
+- (void)webView:(WKWebView*)webView decidePolicyForNavigationResponse:(WKNavigationResponse*)response
+        decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    (void)webView;
+    if (response.isForMainFrame)
+        self.pdf = [response.response.MIMEType isEqualToString:@"application/pdf"];
+    decisionHandler(WKNavigationResponsePolicyAllow);
+}
+// Ends load `load` once what the page shows has stayed the same for kStillSamples samples, each kSampleFrames of the
+// screen's frames apart, or once kMaxSamples samples have been taken. The samples are of the window server's composite,
+// which is what a capture reads. `samples` have been taken, the last of which hashed to `last`, after `still` samples
+// that it matched.
+- (void)finishOnceStill:(uint64_t)load samples:(uint32_t)samples still:(uint32_t)still last:(uint64_t)last {
+    constexpr uint32_t kStillSamples = 4;
+    constexpr uint32_t kMaxSamples = 90;
+    constexpr int kSampleFrames = 2;
+    if (load != self.load || self.loaded == nil)
+        return;
+    uint64_t hash = [self.view compositedHash];
+    still = hash != 0 && hash == last ? still + 1 : 0;
+    if (still + 1 >= kStillSamples || samples + 1 >= kMaxSamples) {
+        [self finish:YES];
+        return;
+    }
+    __weak PrWebKitView* weak = self;
+    PrWebKitFrames* frames = [[PrWebKitFrames alloc] init];
+    frames.left = kSampleFrames;
+    frames.then = ^{
+        [weak finishOnceStill:load samples:samples + 1 still:still last:hash];
+    };
+    NSScreen* screen = self.view.window.screen != nil ? self.view.window.screen : NSScreen.mainScreen;
+    [[screen displayLinkWithTarget:frames selector:@selector(frame:)] addToRunLoop:NSRunLoop.mainRunLoop
+        forMode:NSRunLoopCommonModes];
+}
 - (void)webView:(WKWebView*)webView didFinishNavigation:(WKNavigation*)navigation {
     (void)webView;
     (void)navigation;
+    // WebKit's viewer draws a PDF on its own schedule after the navigation ends, so a PDF has loaded once its drawing
+    // stands still.
+    if (self.pdf) {
+        [self finishOnceStill:self.load samples:0 still:0 last:0];
+        return;
+    }
     [self finish:YES];
 }
 - (void)webView:(WKWebView*)webView didFailNavigation:(WKNavigation*)navigation withError:(NSError*)error {
@@ -199,6 +278,8 @@ void load(PrWebView* view, PrStringView url, PrWebViewDoneFn done, void* PR_NULL
     __weak PrWebKitView* weak = object;
     // A load that replaces a pending one completes the pending one as failed.
     [object finish:NO];
+    object.load += 1;
+    object.pdf = NO;
     object.loaded = ^(BOOL ok) {
         if (weak != nil)
             done(context, ok ? PrStatus_Ok : PrStatus_NotFound);
@@ -255,22 +336,14 @@ void capture(PrWebView* view, PrRect rect, PrUVec2 size, PrWebViewCaptureFn done
         if (strong == nil)
             return;
         WKWebView* page = strong.view;
-        // Convert the rect to the view's points, whether or not the viewport is shown at some scale, and then to the
-        // screen's coordinates from the main screen's top left.
+        // Convert the rect to the view's points, whether or not the viewport is shown at some scale.
         NSSize viewport = strong.viewport;
         NSSize bounds = page.bounds.size;
         CGFloat sx = viewport.width > 0 ? bounds.width / viewport.width : 1;
         CGFloat sy = viewport.height > 0 ? bounds.height / viewport.height : 1;
         NSRect points = NSMakeRect(CGFloat(rect.left) * sx, CGFloat(rect.top) * sy,
             CGFloat(rect.right - rect.left) * sx, CGFloat(rect.bottom - rect.top) * sy);
-        NSRect screen = [page.window convertRectToScreen:[page convertRect:points toView:nil]];
-        CGFloat top = NSScreen.screens.count > 0 ? NSScreen.screens[0].frame.size.height : 0;
-        CGRect global = CGRectMake(screen.origin.x, top - screen.origin.y - screen.size.height, screen.size.width,
-            screen.size.height);
-        NSImage* image = nil;
-        if ([page respondsToSelector:@selector(_windowSnapshotInRect:withOptions:)])
-            image = [page _windowSnapshotInRect:global withOptions:kCGWindowImageBestResolution];
-        CGImageRef cg = image != nil ? [image CGImageForProposedRect:nullptr context:nil hints:nil] : nullptr;
+        CGImageRef cg = [page compositedIn:points best:YES];
         if (cg == nullptr) {
             done(context, PrStatus_NotFound, PrPixelView{});
             return;
@@ -343,6 +416,132 @@ void print(PrWebView* view, PrStringView path, PrVec2 paper, PrWebViewDoneFn don
     // WebKit lays out the pages in its content process, so the print runs with the event loop instead of blocking it.
     [operation runOperationModalForWindow:object.window delegate:object
         didRunSelector:@selector(printOperationDidRun:success:contextInfo:) contextInfo:nullptr];
+}
+
+// Returns the characters that a key types, as AppKit gives them to a view: a printable key's character, lowercase
+// unless Shift is held, or the character of AppKit's function key or control character for a named key, or nil for a
+// key that types none.
+NSString* PR_NULLABLE charactersOf(PrAppKey key, PrAppModifierFlags modifiers) {
+    if (key > 0 && key < 128) {
+        unichar c = unichar(key);
+        if (c >= 'A' && c <= 'Z' && (modifiers & PrAppModifierFlag_Shift) == 0)
+            c = unichar(c - 'A' + 'a');
+        return [NSString stringWithCharacters:&c length:1];
+    }
+    struct Named {
+        PrAppKey key;
+        unichar character;
+    };
+    constexpr Named kNamed[] = {
+        {PrAppKey_Left, NSLeftArrowFunctionKey}, {PrAppKey_Right, NSRightArrowFunctionKey},
+        {PrAppKey_Up, NSUpArrowFunctionKey}, {PrAppKey_Down, NSDownArrowFunctionKey},
+        {PrAppKey_Home, NSHomeFunctionKey}, {PrAppKey_End, NSEndFunctionKey},
+        {PrAppKey_PageUp, NSPageUpFunctionKey}, {PrAppKey_PageDown, NSPageDownFunctionKey},
+        {PrAppKey_Enter, NSCarriageReturnCharacter}, {PrAppKey_Escape, 0x1b},
+        {PrAppKey_Backspace, NSBackspaceCharacter}, {PrAppKey_Delete, NSDeleteFunctionKey},
+        {PrAppKey_Tab, NSTabCharacter}, {PrAppKey_Insert, NSInsertFunctionKey}, {PrAppKey_Help, NSHelpFunctionKey},
+        {PrAppKey_Clear, NSClearLineFunctionKey},
+    };
+    for (const Named& named : kNamed) {
+        if (named.key == key)
+            return [NSString stringWithCharacters:&named.character length:1];
+    }
+    if (key >= PrAppKey_F1 && key <= PrAppKey_F20) {
+        unichar c = unichar(NSF1FunctionKey + (key - PrAppKey_F1));
+        return [NSString stringWithCharacters:&c length:1];
+    }
+    return nil;
+}
+
+NSEventModifierFlags flagsOf(PrAppModifierFlags modifiers) {
+    NSEventModifierFlags flags = 0;
+    if ((modifiers & PrAppModifierFlag_Shift) != 0)
+        flags |= NSEventModifierFlagShift;
+    if ((modifiers & PrAppModifierFlag_Control) != 0)
+        flags |= NSEventModifierFlagControl;
+    if ((modifiers & PrAppModifierFlag_Alt) != 0)
+        flags |= NSEventModifierFlagOption;
+    if ((modifiers & PrAppModifierFlag_Super) != 0)
+        flags |= NSEventModifierFlagCommand;
+    if ((modifiers & PrAppModifierFlag_CapsLock) != 0)
+        flags |= NSEventModifierFlagCapsLock;
+    return flags;
+}
+
+// Returns the native event of `event`, or nil if the backend does not deliver it.
+NSEvent* PR_NULLABLE nativeOf(PrWebKitView* object, const PrAppEvent& event) {
+    WKWebView* page = object.view;
+    if (event.kind == PrAppEventKind_Scroll) {
+        if (event.scroll.unit != PrAppScrollUnit_Pixel || event.scroll.phase != PrAppScrollPhase_None)
+            return nil;
+        // A wheel's delta is positive toward the content's top and left, the opposite of the event's.
+        CGEventRef wheel = CGEventCreateScrollWheelEvent2(nullptr, kCGScrollEventUnitPixel, 2,
+            int32_t(-event.scroll.delta.y), int32_t(-event.scroll.delta.x), 0);
+        if (wheel == nullptr)
+            return nil;
+        // The position goes from the viewport's CSS pixels to the view's points, and then to the screen's coordinates
+        // from the main screen's top left, where a wheel's location is.
+        NSSize viewport = object.viewport;
+        NSSize bounds = page.bounds.size;
+        CGFloat sx = viewport.width > 0 ? bounds.width / viewport.width : 1;
+        CGFloat sy = viewport.height > 0 ? bounds.height / viewport.height : 1;
+        NSPoint points = NSMakePoint(CGFloat(event.scroll.position.x) * sx, CGFloat(event.scroll.position.y) * sy);
+        NSPoint screen = [page.window convertPointToScreen:[page convertPoint:points toView:nil]];
+        CGFloat top = NSScreen.screens.count > 0 ? NSScreen.screens[0].frame.size.height : 0;
+        CGEventSetLocation(wheel, CGPointMake(screen.x, top - screen.y));
+        CGEventSetFlags(wheel, CGEventFlags(flagsOf(event.modifiers)));
+        NSEvent* native = [NSEvent eventWithCGEvent:wheel];
+        CFRelease(wheel);
+        return native;
+    }
+    if (event.kind != PrAppEventKind_KeyDown && event.kind != PrAppEventKind_KeyUp)
+        return nil;
+    uint16_t virtualKey = 0;
+    NSString* characters = charactersOf(event.keyboard.key, event.modifiers);
+    if (characters == nil || !prAppMacVirtualKey(event.keyboard.code, &virtualKey))
+        return nil;
+    PrAppKey key = event.keyboard.key;
+    NSString* unmodified = key > 0 && key < 128 ? charactersOf(key, 0) : characters;
+    NSEventType type = event.kind == PrAppEventKind_KeyDown ? NSEventTypeKeyDown : NSEventTypeKeyUp;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    return [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:flagsOf(event.modifiers) timestamp:now
+        windowNumber:page.window.windowNumber context:nil characters:characters charactersIgnoringModifiers:unmodified
+        isARepeat:NO keyCode:virtualKey];
+}
+
+PrStatus sendInput(PrWebView* view, const PrAppEvent* events, uint32_t count, PrWebViewDoneFn done, void* context) {
+    PrWebKitView* object = objectOf(view);
+    NSMutableArray<NSEvent*>* natives = [NSMutableArray arrayWithCapacity:count];
+    for (uint32_t i = 0; i < count; ++i) {
+        NSEvent* native = nativeOf(object, events[i]);
+        if (native == nil)
+            return PrStatus_NotSupported;
+        [natives addObject:native];
+    }
+    // The page takes each event as its window would hand it on: it sends keys to its focus, as the first responder, and
+    // a wheel to what is under the wheel's location.
+    WKWebView* page = object.view;
+    [page.window makeFirstResponder:page];
+    for (NSEvent* native in natives) {
+        if (native.type == NSEventTypeScrollWheel)
+            [page scrollWheel:native];
+        else if (native.type == NSEventTypeKeyDown)
+            [page keyDown:native];
+        else
+            [page keyUp:native];
+    }
+    // WebKit hands the events to the page's process, and keys come back for their commands, as editing's, before the
+    // page renders what they did.
+    __weak PrWebKitView* weak = object;
+    void (^handled)(void) = ^{
+        if (weak != nil)
+            done(context, PrStatus_Ok);
+    };
+    if ([page respondsToSelector:@selector(_doAfterNextPresentationUpdate:)])
+        [page _doAfterNextPresentationUpdate:handled];
+    else
+        dispatch_async(dispatch_get_main_queue(), handled);
+    return PrStatus_Ok;
 }
 
 uint32_t processes(PrWebView* view, PrWebViewProcess* PR_NULLABLE out, uint32_t capacity) {
@@ -421,6 +620,7 @@ PrStatus prWebViewWebKitCreate(const PrWebViewDesc* desc, PrWebView* PR_NULLABLE
     view->showFn = show;
     view->hideFn = hide;
     view->printFn = print;
+    view->sendInputFn = sendInput;
     view->processesFn = processes;
     view->object = (__bridge_retained void*)object;
     *out = view;

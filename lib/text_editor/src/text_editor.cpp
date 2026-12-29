@@ -22,6 +22,7 @@
 #include "pr/text_estimate.h"
 #include "pr/time.h"
 #include "pr/ui.h"
+#include "pr/ui_command.h"
 #include "pr/ui_text_view.h"
 
 #include "text_editor/src/text_editor_debug.h"
@@ -33,17 +34,12 @@ namespace pr_impl {
 
 namespace {
 
-// The width of the scrollbar, and the smallest length of its thumb, in px.
-constexpr float kScrollbarWidth = 12;
-constexpr float kThumbMinLength = 24;
-
 // The height of a row of text, in px.
 constexpr float kLineHeight = 19;
 
-// The time that a frame gives to better estimates of the heights of lines outside the window, to the syntax of a text
-// that changed, and to loading text, in milliseconds. A parse that runs out of time resumes in the next frame. A piece
-// of loading text parses whole, so that no text shows before its syntax does.
-constexpr double kRefineMilliseconds = 2;
+// The time that a frame gives to the syntax of a text that changed, and to loading text, in milliseconds. A parse that
+// runs out of time resumes in the next frame. A piece of loading text parses whole, so that no text shows before its
+// syntax does.
 constexpr double kParseMilliseconds = 4;
 constexpr double kLoadMilliseconds = 8;
 
@@ -87,7 +83,7 @@ struct TextEditorDocument {
 
     // The text that streams into the document as it loads: the file's blob, or a copy of the text that it was given,
     // and how much of it the buffer holds. The document is loading until the buffer holds all of it.
-    PrBlob* PR_NULLABLE file;
+    const PrBlob* PR_NULLABLE file;
     RawArray<char> source;
     uint32_t loaded;
     bool loading;
@@ -147,7 +143,7 @@ struct KeyCommand {
     const char* title;
     const char* chord;
     PrTextEditCommand command;
-    PrTextEditSelectionMove kind;
+    PrTextSelectionMove kind;
 };
 
 #if defined(__APPLE__)
@@ -157,85 +153,73 @@ struct KeyCommand {
 #endif
 
 constexpr KeyCommand kKeyCommands[] = {
-    {"cursor.left", "Move Left", "Left", PrTextEditCommand_Left, PrTextEditSelectionMove_Collapse},
-    {"cursor.right", "Move Right", "Right", PrTextEditCommand_Right, PrTextEditSelectionMove_Collapse},
-    {"cursor.up", "Move Up", "Up", PrTextEditCommand_Up, PrTextEditSelectionMove_Collapse},
-    {"cursor.down", "Move Down", "Down", PrTextEditCommand_Down, PrTextEditSelectionMove_Collapse},
-    {"select.left", "Select Left", "Shift Left", PrTextEditCommand_Left, PrTextEditSelectionMove_Extend},
-    {"select.right", "Select Right", "Shift Right", PrTextEditCommand_Right, PrTextEditSelectionMove_Extend},
-    {"select.up", "Select Up", "Shift Up", PrTextEditCommand_Up, PrTextEditSelectionMove_Extend},
-    {"select.down", "Select Down", "Shift Down", PrTextEditCommand_Down, PrTextEditSelectionMove_Extend},
+    {"cursor.left", "Move Left", "Left", PrTextEditCommand_Left, PrTextSelectionMove_Collapse},
+    {"cursor.right", "Move Right", "Right", PrTextEditCommand_Right, PrTextSelectionMove_Collapse},
+    {"cursor.up", "Move Up", "Up", PrTextEditCommand_Up, PrTextSelectionMove_Collapse},
+    {"cursor.down", "Move Down", "Down", PrTextEditCommand_Down, PrTextSelectionMove_Collapse},
+    {"select.left", "Select Left", "Shift Left", PrTextEditCommand_Left, PrTextSelectionMove_Extend},
+    {"select.right", "Select Right", "Shift Right", PrTextEditCommand_Right, PrTextSelectionMove_Extend},
+    {"select.up", "Select Up", "Shift Up", PrTextEditCommand_Up, PrTextSelectionMove_Extend},
+    {"select.down", "Select Down", "Shift Down", PrTextEditCommand_Down, PrTextSelectionMove_Extend},
     {
         "cursor.wordLeft", "Move Word Left", TEXT_EDITOR_WORD " Left", PrTextEditCommand_WordLeft,
-        PrTextEditSelectionMove_Collapse,
+        PrTextSelectionMove_Collapse,
     },
     {
         "cursor.wordRight", "Move Word Right", TEXT_EDITOR_WORD " Right", PrTextEditCommand_WordRight,
-        PrTextEditSelectionMove_Collapse,
+        PrTextSelectionMove_Collapse,
     },
     {
         "select.wordLeft", "Select Word Left", TEXT_EDITOR_WORD " Shift Left", PrTextEditCommand_WordLeft,
-        PrTextEditSelectionMove_Extend,
+        PrTextSelectionMove_Extend,
     },
     {
         "select.wordRight", "Select Word Right", TEXT_EDITOR_WORD " Shift Right", PrTextEditCommand_WordRight,
-        PrTextEditSelectionMove_Extend,
+        PrTextSelectionMove_Extend,
     },
     {
         "edit.deleteWordBefore", "Delete Word Before", TEXT_EDITOR_WORD " Backspace",
-        PrTextEditCommand_DeleteWordBefore, PrTextEditSelectionMove_Collapse,
+        PrTextEditCommand_DeleteWordBefore, PrTextSelectionMove_Collapse,
     },
     {
         "edit.deleteWordAfter", "Delete Word After", TEXT_EDITOR_WORD " Delete", PrTextEditCommand_DeleteWordAfter,
-        PrTextEditSelectionMove_Collapse,
+        PrTextSelectionMove_Collapse,
     },
 #if defined(__APPLE__)
-    {"cursor.lineLeft", "Move to Line Start", "Cmd Left", PrTextEditCommand_EdgeLeft, PrTextEditSelectionMove_Collapse},
-    {
-        "cursor.lineRight", "Move to Line End", "Cmd Right", PrTextEditCommand_EdgeRight,
-        PrTextEditSelectionMove_Collapse,
-    },
+    {"cursor.lineLeft", "Move to Line Start", "Cmd Left", PrTextEditCommand_EdgeLeft, PrTextSelectionMove_Collapse},
+    {"cursor.lineRight", "Move to Line End", "Cmd Right", PrTextEditCommand_EdgeRight, PrTextSelectionMove_Collapse},
     {
         "select.lineLeft", "Select to Line Start", "Cmd Shift Left", PrTextEditCommand_EdgeLeft,
-        PrTextEditSelectionMove_Extend,
+        PrTextSelectionMove_Extend,
     },
     {
         "select.lineRight", "Select to Line End", "Cmd Shift Right", PrTextEditCommand_EdgeRight,
-        PrTextEditSelectionMove_Extend,
+        PrTextSelectionMove_Extend,
     },
-    {"cursor.textStart", "Move to Text Start", "Cmd Up", PrTextEditCommand_TextStart, PrTextEditSelectionMove_Collapse},
-    {"cursor.textEnd", "Move to Text End", "Cmd Down", PrTextEditCommand_TextEnd, PrTextEditSelectionMove_Collapse},
+    {"cursor.textStart", "Move to Text Start", "Cmd Up", PrTextEditCommand_TextStart, PrTextSelectionMove_Collapse},
+    {"cursor.textEnd", "Move to Text End", "Cmd Down", PrTextEditCommand_TextEnd, PrTextSelectionMove_Collapse},
     {
         "select.textStart", "Select to Text Start", "Cmd Shift Up", PrTextEditCommand_TextStart,
-        PrTextEditSelectionMove_Extend,
+        PrTextSelectionMove_Extend,
     },
-    {
-        "select.textEnd", "Select to Text End", "Cmd Shift Down", PrTextEditCommand_TextEnd,
-        PrTextEditSelectionMove_Extend,
-    },
+    {"select.textEnd", "Select to Text End", "Cmd Shift Down", PrTextEditCommand_TextEnd, PrTextSelectionMove_Extend},
 #else
-    {
-        "cursor.textStart", "Move to Text Start", "Ctrl Home", PrTextEditCommand_TextStart,
-        PrTextEditSelectionMove_Collapse,
-    },
-    {"cursor.textEnd", "Move to Text End", "Ctrl End", PrTextEditCommand_TextEnd, PrTextEditSelectionMove_Collapse},
+    {"cursor.textStart", "Move to Text Start", "Ctrl Home", PrTextEditCommand_TextStart, PrTextSelectionMove_Collapse},
+    {"cursor.textEnd", "Move to Text End", "Ctrl End", PrTextEditCommand_TextEnd, PrTextSelectionMove_Collapse},
     {
         "select.textStart", "Select to Text Start", "Ctrl Shift Home", PrTextEditCommand_TextStart,
-        PrTextEditSelectionMove_Extend,
+        PrTextSelectionMove_Extend,
     },
-    {
-        "select.textEnd", "Select to Text End", "Ctrl Shift End", PrTextEditCommand_TextEnd,
-        PrTextEditSelectionMove_Extend,
-    },
+    {"select.textEnd", "Select to Text End", "Ctrl Shift End", PrTextEditCommand_TextEnd, PrTextSelectionMove_Extend},
 #endif
-    {"cursor.home", "Move to Line Start", "Home", PrTextEditCommand_LineStart, PrTextEditSelectionMove_Collapse},
-    {"cursor.end", "Move to Line End", "End", PrTextEditCommand_LineEnd, PrTextEditSelectionMove_Collapse},
-    {"select.home", "Select to Line Start", "Shift Home", PrTextEditCommand_LineStart, PrTextEditSelectionMove_Extend},
-    {"select.end", "Select to Line End", "Shift End", PrTextEditCommand_LineEnd, PrTextEditSelectionMove_Extend},
-    {"edit.deleteLeft", "Delete Left", "Backspace", PrTextEditCommand_DeleteBackward, PrTextEditSelectionMove_Collapse},
-    {"edit.deleteRight", "Delete Right", "Delete", PrTextEditCommand_DeleteForward, PrTextEditSelectionMove_Collapse},
-    {"edit.newline", "Insert Line Break", "Enter", PrTextEditCommand_InsertLineBreak, PrTextEditSelectionMove_Collapse},
-    {"edit.selectAll", "Select All", "Cmd A", PrTextEditCommand_SelectAll, PrTextEditSelectionMove_Collapse},
+    {"cursor.home", "Move to Line Start", "Home", PrTextEditCommand_LineStart, PrTextSelectionMove_Collapse},
+    {"cursor.end", "Move to Line End", "End", PrTextEditCommand_LineEnd, PrTextSelectionMove_Collapse},
+    {"select.home", "Select to Line Start", "Shift Home", PrTextEditCommand_LineStart, PrTextSelectionMove_Extend},
+    {"select.end", "Select to Line End", "Shift End", PrTextEditCommand_LineEnd, PrTextSelectionMove_Extend},
+    {"edit.deleteLeft", "Delete Left", "Backspace", PrTextEditCommand_DeleteBackward, PrTextSelectionMove_Collapse},
+    {"edit.deleteRight", "Delete Right", "Delete", PrTextEditCommand_DeleteForward, PrTextSelectionMove_Collapse},
+    {"edit.newline", "Insert Line Break", "Enter", PrTextEditCommand_InsertLineBreak, PrTextSelectionMove_Collapse},
+    {"edit.selectAll", "Select All", "Cmd A", PrTextEditCommand_SelectAll, PrTextSelectionMove_Collapse},
 };
 
 #undef TEXT_EDITOR_WORD
@@ -292,6 +276,8 @@ struct TextEditor {
     PrTextFont* font;
     PrUiPalette palette;            // the colors of the latest frame
     PrApp* PR_NULLABLE app;
+    const PrClock* clock;
+    PrFileSystem* PR_NULLABLE fs;                // null for an editor only of texts of no file
     PrProcessLauncher* PR_NULLABLE launcher;
     PrSyntaxRegistry* PR_NULLABLE languages;
     PrCommandRegistry* commands;
@@ -317,6 +303,11 @@ struct TextEditor {
 
     RawArray<TextEditorServerConfig> configs;
     RawArray<TextEditorServer*> servers;
+
+    // The servers and debugging sessions that were asked to end and have until their time to exit, which each frame
+    // pumps (endSessions).
+    RawArray<TextEditorServer*> endingServers;
+    RawArray<TextEditorDebugSession*> endingDebug;
 
     // By PrSyntaxCategory: the color of its text, or zero alpha for none, in the theme that `dark` says.
     RawArray<PrColor16> categoryColors;
@@ -374,16 +365,16 @@ PrStringView folderOf(PrStringView path) {
     return PrStringView{path.data, end > 1 ? end - 1 : end};
 }
 
-// Returns the workspace of the file at `path`: the nearest folder above it that holds .git, or its own folder. The
-// caller releases it with prRawStringReset.
-PrRawString workspaceOf(PrStringView path) {
+// Returns the workspace of the file at `path` of `fs`: the nearest folder above it that holds .git, or its own folder.
+// The caller releases it with prRawStringReset.
+PrRawString workspaceOf(PrFileSystem* fs, PrStringView path) {
     PrStringView folder = folderOf(path);
     PrRawString probe = prRawStringEmpty();
     for (PrStringView at = folder; at.size != 0;) {
         prRawStringReplace(&probe, at);
         prRawStringAppend(&probe, "/.git");
         PrFileInfo info{};
-        if (prFileInfo(prRawStringView(&probe), &info)) {
+        if (prFileInfo(fs, prRawStringView(&probe), &info)) {
             prRawStringReset(&probe);
             return prRawStringCopy(at);
         }
@@ -415,7 +406,7 @@ void attachServer(TextEditor* editor, TextEditorDocument* document) {
     int32_t config = configOf(editor, document->language->name);
     if (config < 0)
         return;
-    PrRawString root = workspaceOf(prRawStringView(&document->path));
+    PrRawString root = workspaceOf(editor->fs, prRawStringView(&document->path));
     TextEditorServer* server = nullptr;
     for (uint32_t i = 0; i < editor->servers.count && server == nullptr; ++i) {
         TextEditorServer* running = editor->servers.data[i];
@@ -449,7 +440,8 @@ void loadPieces(TextEditorDocument* document, double milliseconds) {
     if (!document->loading)
         return;
     PrStringView source = sourceOf(document);
-    double end = prTimeMonotonicMilliseconds() + milliseconds;
+    const PrClock* clock = document->editor->clock;
+    PrClockTime end = prClockNow(clock) + milliseconds;
     do {
         uint32_t at = document->loaded;
         uint32_t stop = uint32_t(source.size) - at > kLoadPiece ? at + kLoadPiece : uint32_t(source.size);
@@ -461,7 +453,7 @@ void loadPieces(TextEditorDocument* document, double milliseconds) {
             if (lineFeed != window.size) {
                 stop = at + uint32_t(lineFeed) + 1;
             } else {
-                uint32_t start = prTextEditCodePointStart(source, stop);
+                uint32_t start = prTextCodePointStart(source, stop);
                 stop = start > at ? start : stop;
                 if (source.data[stop - 1] == '\r' && source.data[stop] == '\n')
                     ++stop;
@@ -482,7 +474,7 @@ void loadPieces(TextEditorDocument* document, double milliseconds) {
         document->loaded = stop;
         if (document->syntax != nullptr && prSyntaxTreeUpdate(document->syntax, kPrF64Infinity))
             ++document->syntaxChanges;
-    } while (document->loaded < source.size && prTimeMonotonicMilliseconds() < end);
+    } while (document->loaded < source.size && prClockNow(clock) < end);
     if (document->loaded == source.size)
         finishLoad(document);
 }
@@ -924,9 +916,10 @@ TextEditorDocument* PR_NULLABLE documentFromPath(const TextEditor* editor, PrStr
             return editor->documents.data[i];
     }
     // A path from elsewhere, as a language server's URI gives one, may spell a document's file another way.
-    for (uint32_t i = 0; i < editor->documents.count; ++i) {
+    PrFileSystem* fs = editor->fs;
+    for (uint32_t i = 0; fs != nullptr && i < editor->documents.count; ++i) {
         const PrRawString& own = editor->documents.data[i]->path;
-        if (!prRawStringIsEmpty(&own) && prFileSame(prRawStringView(&own), path))
+        if (!prRawStringIsEmpty(&own) && prFileSame(fs, prRawStringView(&own), path))
             return editor->documents.data[i];
     }
     return nullptr;
@@ -945,10 +938,11 @@ PrStatus saveDocument(TextEditorDocument* document) {
                 restored.push('\r');
             restored.push(uint8_t(text.data[i]));
         }
-        ok = prFileWrite(prRawStringView(&document->path), PrByteView{restored.data, restored.count});
+        PrByteView bytes{restored.data, restored.count};
+        ok = prFileWrite(document->editor->fs, prRawStringView(&document->path), bytes);
         restored.reset();
     } else {
-        ok = prFileWrite(prRawStringView(&document->path), prStringBytes(text));
+        ok = prFileWrite(document->editor->fs, prRawStringView(&document->path), prStringBytes(text));
     }
     if (!ok)
         return PrStatus_Io;
@@ -1072,6 +1066,30 @@ void syncBreakpoints(TextEditor* editor) {
     lines.reset();
 }
 
+// Asks the debugging session to end, and keeps it until its adapter exits or its time to passes (endSessions).
+void endDebugging(TextEditor* editor) {
+    textEditorDebugEnd(editor->debug, prClockNow(editor->clock));
+    editor->endingDebug.push(editor->debug);
+    editor->debug = nullptr;
+}
+
+// Frees the servers and debugging sessions that were asked to end once they exit or their time to passes.
+void endSessions(TextEditor* editor) {
+    PrClockTime now = prClockNow(editor->clock);
+    for (uint32_t i = editor->endingServers.count; i-- > 0;) {
+        if (textEditorServerEnded(editor->endingServers.data[i], now)) {
+            textEditorServerDestroy(editor->endingServers.data[i]);
+            editor->endingServers.erase(i, 1);
+        }
+    }
+    for (uint32_t i = editor->endingDebug.count; i-- > 0;) {
+        if (textEditorDebugEnded(editor->endingDebug.data[i], now)) {
+            textEditorDebugDestroy(editor->endingDebug.data[i]);
+            editor->endingDebug.erase(i, 1);
+        }
+    }
+}
+
 bool startDebugging(TextEditor* editor) {
     if (!editor->hasDebugger)
         return false;
@@ -1079,7 +1097,7 @@ bool startDebugging(TextEditor* editor) {
         PrTextEditorDebugState state = textEditorDebugState(editor->debug);
         if (state != PrTextEditorDebugState_Ended && state != PrTextEditorDebugState_Failed)
             return false;
-        textEditorDebugDestroy(editor->debug);
+        endDebugging(editor);
     }
     editor->debug = textEditorDebugCreate(editor->debugger, editor->launcher, editor->app);
     editor->debugStops = 0;
@@ -1090,10 +1108,8 @@ bool startDebugging(TextEditor* editor) {
 }
 
 void stopDebugging(TextEditor* editor) {
-    if (editor->debug == nullptr)
-        return;
-    textEditorDebugDestroy(editor->debug);
-    editor->debug = nullptr;
+    if (editor->debug != nullptr)
+        endDebugging(editor);
 }
 
 // Returns the top frame of the stopped thread, or null if the debuggee runs or the stack has not arrived.
@@ -1350,12 +1366,29 @@ void stepDiagnostic(TextEditor* editor, bool forward) {
 
 // Commands
 
+// Adds a command and binds its chord in `keys`: the editor's own context for keys that move the cursor and edit text,
+// and otherwise the application's context.
 void addCommand(TextEditor* editor, const char* id, const char* title, const char* PR_NULLABLE chord,
-        PrCommandRunFn run, void* context, PrCommandStateFn PR_NULLABLE state = nullptr) {
-    PrCommandDesc desc{.id = id, .title = title, .category = "Editor", .run = run, .state = state, .context = context};
+        PrCommandRunFn run, void* context, PrCommandStateFn PR_NULLABLE state = nullptr, PrStringView keys = "",
+        PrCommandFlags flags = 0) {
+    PrCommandDesc desc{
+        .id = id,
+        .title = title,
+        .category = "Editor",
+        .flags = flags,
+        .run = run,
+        .state = state,
+        .context = context,
+    };
     prCommandRegistryAdd(editor->commands, &desc);
     if (chord != nullptr)
-        prAppKeymapBind(editor->keymap, chord, id, "", PrAppKeyBindingKind_Normal);
+        prAppKeymapBind(editor->keymap, chord, id, keys, PrAppKeyBindingKind_Normal);
+}
+
+// Adds a command whose state says whether what it turns on or chooses is in effect (PrCommandFlag_Checkable).
+void addCheckable(TextEditor* editor, const char* id, const char* title, const char* PR_NULLABLE chord,
+        PrCommandRunFn run, void* context, PrCommandStateFn state) {
+    addCommand(editor, id, title, chord, run, context, state, "", PrCommandFlag_Checkable);
 }
 
 PrCommandStateFlags needsDocument(void* PR_NULLABLE context) {
@@ -1378,42 +1411,42 @@ void registerCommands(TextEditor* e) {
         }, &e->keyContexts[i], [](void* c) -> PrCommandStateFlags {
             // The command's context is its choice, whose editor shows the document that it runs on.
             return static_cast<ChoiceContext*>(c)->editor->shown != nullptr ? 0 : PrCommandStateFlag_Disabled;
-        });
+        }, kPrTextEditorKeyContext);
     }
     addCommand(e, "cursor.pageUp", "Page Up", "PageUp", [](void* c, PrCommandCall*) {
         if (editorOf(c).shown != nullptr)
-            prTextViewRunPage(editorOf(c).shown->view, PrTextViewPage_Up, PrTextEditSelectionMove_Collapse);
-    }, e, needsDocument);
+            prTextViewRunPage(editorOf(c).shown->view, PrTextViewPage_Up, PrTextSelectionMove_Collapse);
+    }, e, needsDocument, kPrTextEditorKeyContext);
     addCommand(e, "cursor.pageDown", "Page Down", "PageDown", [](void* c, PrCommandCall*) {
         if (editorOf(c).shown != nullptr)
-            prTextViewRunPage(editorOf(c).shown->view, PrTextViewPage_Down, PrTextEditSelectionMove_Collapse);
-    }, e, needsDocument);
+            prTextViewRunPage(editorOf(c).shown->view, PrTextViewPage_Down, PrTextSelectionMove_Collapse);
+    }, e, needsDocument, kPrTextEditorKeyContext);
     addCommand(e, "select.pageUp", "Select Page Up", "Shift PageUp", [](void* c, PrCommandCall*) {
         if (editorOf(c).shown != nullptr)
-            prTextViewRunPage(editorOf(c).shown->view, PrTextViewPage_Up, PrTextEditSelectionMove_Extend);
-    }, e, needsDocument);
+            prTextViewRunPage(editorOf(c).shown->view, PrTextViewPage_Up, PrTextSelectionMove_Extend);
+    }, e, needsDocument, kPrTextEditorKeyContext);
     addCommand(e, "select.pageDown", "Select Page Down", "Shift PageDown", [](void* c, PrCommandCall*) {
         if (editorOf(c).shown != nullptr)
-            prTextViewRunPage(editorOf(c).shown->view, PrTextViewPage_Down, PrTextEditSelectionMove_Extend);
-    }, e, needsDocument);
+            prTextViewRunPage(editorOf(c).shown->view, PrTextViewPage_Down, PrTextSelectionMove_Extend);
+    }, e, needsDocument, kPrTextEditorKeyContext);
     addCommand(e, "cursor.addBelow", "Add Cursor Below", "Cmd Alt Down", [](void* c, PrCommandCall*) {
         if (editorOf(c).shown != nullptr)
-            prTextViewAddCaretOnLine(editorOf(c).shown->view, PrTextEditLineStep_Next);
-    }, e, needsDocument);
+            prTextViewAddCaretOnLine(editorOf(c).shown->view, PrTextStep_Next);
+    }, e, needsDocument, kPrTextEditorKeyContext);
     addCommand(e, "cursor.addAbove", "Add Cursor Above", "Cmd Alt Up", [](void* c, PrCommandCall*) {
         if (editorOf(c).shown != nullptr)
-            prTextViewAddCaretOnLine(editorOf(c).shown->view, PrTextEditLineStep_Previous);
-    }, e, needsDocument);
+            prTextViewAddCaretOnLine(editorOf(c).shown->view, PrTextStep_Previous);
+    }, e, needsDocument, kPrTextEditorKeyContext);
     addCommand(e, "cursor.single", "Keep Primary Cursor", "Escape", [](void* c, PrCommandCall*) {
         TextEditor& editor = editorOf(c);
         editor.hoverDocument = nullptr;
         if (editor.shown != nullptr)
             prTextViewKeepPrimary(editor.shown->view);
-    }, e, needsDocument);
+    }, e, needsDocument, kPrTextEditorKeyContext);
     addCommand(e, "edit.tab", "Insert Tab", "Tab", [](void* c, PrCommandCall*) {
         if (editorOf(c).shown != nullptr)
             prTextViewInsert(editorOf(c).shown->view, "\t", PrTextEditMerge_Typing);
-    }, e, needsDocument);
+    }, e, needsDocument, kPrTextEditorKeyContext);
     addCommand(e, "edit.undo", "Undo", "Cmd Z", [](void* c, PrCommandCall*) {
         TextEditorDocument* document = editorOf(c).shown;
         if (document != nullptr && prUndoHistoryUndo(document->history, prTextViewEdit(document->view)))
@@ -1466,13 +1499,13 @@ void registerCommands(TextEditor* e) {
         bool savable = document != nullptr && !prRawStringIsEmpty(&document->path) && !document->loading;
         return savable ? 0 : PrCommandStateFlag_Disabled;
     });
-    addCommand(e, "view.toggleWrap", "Word Wrap", "Alt Z", [](void* c, PrCommandCall*) {
+    addCheckable(e, "view.toggleWrap", "Word Wrap", "Alt Z", [](void* c, PrCommandCall*) {
         TextEditor& editor = editorOf(c);
         editor.options.wrap = !editor.options.wrap;
         if (editor.shown != nullptr)
             prTextViewReveal(editor.shown->view);
     }, e, [](void* c) -> PrCommandStateFlags { return editorOf(c).options.wrap ? PrCommandStateFlag_Checked : 0; });
-    addCommand(e, "view.lineNumbers", "Line Numbers", nullptr, [](void* c, PrCommandCall*) {
+    addCheckable(e, "view.lineNumbers", "Line Numbers", nullptr, [](void* c, PrCommandCall*) {
         TextEditor& editor = editorOf(c);
         editor.options.lineNumbers = !editor.options.lineNumbers;
     }, e, [](void* c) -> PrCommandStateFlags {
@@ -1480,7 +1513,7 @@ void registerCommands(TextEditor* e) {
     });
     for (uint32_t i = 0; i < countOf(kDirections); ++i) {
         e->directionContexts[i] = ChoiceContext{e, i};
-        addCommand(e, kDirections[i].id, kDirections[i].title, nullptr, [](void* c, PrCommandCall*) {
+        addCheckable(e, kDirections[i].id, kDirections[i].title, nullptr, [](void* c, PrCommandCall*) {
             ChoiceContext& choice = *static_cast<ChoiceContext*>(c);
             choice.editor->options.direction = kDirections[choice.index].direction;
             if (choice.editor->shown != nullptr)
@@ -1493,7 +1526,7 @@ void registerCommands(TextEditor* e) {
     }
     for (uint32_t i = 0; i < countOf(kWritingModes); ++i) {
         e->writingModeContexts[i] = ChoiceContext{e, i};
-        addCommand(e, kWritingModes[i].id, kWritingModes[i].title, nullptr, [](void* c, PrCommandCall*) {
+        addCheckable(e, kWritingModes[i].id, kWritingModes[i].title, nullptr, [](void* c, PrCommandCall*) {
             ChoiceContext& choice = *static_cast<ChoiceContext*>(c);
             choice.editor->options.writingMode = kWritingModes[choice.index].mode;
             if (choice.editor->shown != nullptr)
@@ -1578,7 +1611,7 @@ void registerCommands(TextEditor* e) {
         if (young == nullptr || prRawStringIsEmpty(&young->path) || young->loading)
             return;
         // The saved text is a document of no file of its own, of the media type and so the language of the document.
-        PrBlob* file = prFileOpen(prRawStringView(&young->path));
+        const PrBlob* file = prFileOpen(editor.fs, prRawStringView(&young->path));
         if (file == nullptr) {
             setStatus(&editor, "the saved file cannot be read");
             return;
@@ -1669,7 +1702,7 @@ void registerCommands(TextEditor* e) {
     addCommand(e, "merge.previousConflict", "Previous Conflict", "Shift F8", [](void* c, PrCommandCall*) {
         stepConflict(&editorOf(c), false);
     }, e, isMerge);
-    addCommand(e, "merge.toggleBase", "Show Base", nullptr, [](void* c, PrCommandCall*) {
+    addCheckable(e, "merge.toggleBase", "Show Base", nullptr, [](void* c, PrCommandCall*) {
         TextEditor& editor = editorOf(c);
         if (editor.diff != nullptr)
             prTextEditorDiffSetBaseShown(editor.diff->handle, !editor.diff->baseShown);
@@ -1907,58 +1940,6 @@ float gutterSize(TextEditor* editor, const TextEditorDocument* document) {
     return float(digits) * prTextEstimatorAdvance(editor->estimator, '0') + kGutterPadding;
 }
 
-// Declares the scrollbar along the block axis of the text: at the right of horizontal lines, and below vertical ones,
-// where the start of the document is at the side that the lines stack from. A press or a drag puts the thumb's middle
-// under the pointer. The document's size is an estimate outside the window, so the thumb can jump as estimates settle,
-// while the reader's place holds.
-void buildScrollbar(TextEditor* editor, TextEditorDocument* document, PrLayoutNode parent, PrVec2 extent) {
-    PrLayoutTree* tree = prUiTree(editor->ui);
-    const PrUiPalette& palette = editor->palette;
-    PrTextViewInfo info = prTextViewInfo(document->view);
-    bool vertical = editor->options.writingMode != PrLayoutWritingMode_HorizontalTb;
-    bool reversed = editor->options.writingMode == PrLayoutWritingMode_VerticalRl;
-    float size = vertical ? extent.x : extent.y;
-    PrLayoutBoxStyle trackBox = prLayoutBoxStyleDefault();
-    trackBox.display = PrLayoutDisplay_Block;
-    trackBox.position = PrLayoutPosition_Absolute;
-    trackBox.inset[PrRectSide_Right] = prLayoutLengthPx(0);
-    trackBox.inset[vertical ? PrRectSide_Bottom : PrRectSide_Top] = prLayoutLengthPx(0);
-    trackBox.width = prLayoutLengthPx(vertical ? size : kScrollbarWidth);
-    trackBox.height = prLayoutLengthPx(vertical ? kScrollbarWidth : size);
-    PrLayoutNode track = prUiElement(editor->ui, parent, 0, record(tree, trackBox), PrUiFlag_Pressable);
-    if (info.documentSize <= double(size))
-        return;
-    float length = float(double(size) * double(size) / info.documentSize);
-    length = length > kThumbMinLength ? length : kThumbMinLength;
-    length = length < size ? length : size;
-    double range = info.documentSize - double(size);
-    float room = size - length;
-    float start = float(info.offset / range) * room;
-    start = reversed ? room - start : start;
-    // The drag reports viewport px, so its position is converted to the track's coordinates.
-    PrUiDrag drag{};
-    PrVec2 local{};
-    if (prUiDrag(editor->ui, track, 0, 0, &drag) && drag.active && room > 0 &&
-            prUiLocalPoint(editor->ui, track, drag.position, &local)) {
-        double at = double(vertical ? local.x : local.y) - double(length) / 2;
-        at = reversed ? double(room) - at : at;
-        at = at < 0 ? 0 : (at > double(room) ? double(room) : at);
-        prTextViewScrollTo(document->view, at / double(room) * range);
-    }
-    PrLayoutBoxStyle thumbBox = prLayoutBoxStyleDefault();
-    thumbBox.display = PrLayoutDisplay_Block;
-    thumbBox.position = PrLayoutPosition_Absolute;
-    thumbBox.inset[PrRectSide_Left] = prLayoutLengthPx(vertical ? start : 2);
-    thumbBox.inset[PrRectSide_Top] = prLayoutLengthPx(vertical ? 2 : start);
-    thumbBox.width = prLayoutLengthPx(vertical ? length : kScrollbarWidth - 4);
-    thumbBox.height = prLayoutLengthPx(vertical ? kScrollbarWidth - 4 : length);
-    PrLayoutDecorationStyle thumbLook = prLayoutDecorationStyleDefault();
-    PrColor thumbColor = palette.textMuted;
-    thumbColor.a *= 0.5f;
-    thumbLook.background = prColor16FromColor(thumbColor);
-    prLayoutTreeFrameElement(tree, track, 0, record(tree, thumbBox, &thumbLook));
-}
-
 // Declares the hover's popover at `caret`, in viewport px, while the caret stays where the hover was asked for.
 void buildHover(TextEditor* editor, TextEditorDocument* document, PrLayoutNode holder, PrRect caret) {
     if (editor->hoverDocument != document)
@@ -1990,7 +1971,7 @@ void buildHover(TextEditor* editor, TextEditorDocument* document, PrLayoutNode h
             .side = PrAppPopupSide_Below,
             .align = PrAppPopupAlign_Start,
             .adjust = PrAppPopupAdjustFlag_Flip | PrAppPopupAdjustFlag_Slide,
-            .offset = {0, 4},
+            .gap = 4,
         },
         .holdsWheel = true,
     };
@@ -2057,8 +2038,10 @@ PrLayoutNode buildDocument(TextEditor* editor, TextEditorDocument* document, PrL
     portBox.display = PrLayoutDisplay_Block;
     portBox.width = prLayoutLengthPx(extent.x);
     portBox.height = prLayoutLengthPx(extent.y);
-    portBox.overflowX = PrLayoutOverflow_Hidden;
-    portBox.overflowY = PrLayoutOverflow_Hidden;
+    // The port scrolls along the block axis, and along the inline axis while lines do not wrap.
+    PrLayoutOverflow along = wrap ? PrLayoutOverflow_Hidden : PrLayoutOverflow_Auto;
+    portBox.overflowX = vertical ? PrLayoutOverflow_Auto : along;
+    portBox.overflowY = vertical ? along : PrLayoutOverflow_Auto;
     if (side != nullptr) {
         portBox.position = PrLayoutPosition_Absolute;
         portBox.inset[PrRectSide_Left] = prLayoutLengthPx(at.x);
@@ -2068,7 +2051,7 @@ PrLayoutNode buildDocument(TextEditor* editor, TextEditorDocument* document, PrL
     portStyle.groups[PrLayoutGroup_Box] = prLayoutBoxStyleIntern(tree, &portBox);
     portStyle.groups[PrLayoutGroup_Font] = fontGroup;
     PrLayoutNode port = prUiElement(editor->ui, holder, 0, prLayoutStyleIntern(tree, &portStyle),
-        PrUiFlag_Pressable | PrUiFlag_Focusable | PrUiFlag_Wheel);
+        PrUiFlag_Pressable | PrUiFlag_Focusable | PrUiFlag_Scrollable);
     prUiSetCursor(editor->ui, port, PrAppCursor_Text);
     bool shown = document == editor->shown;
     if (shown && editor->focusAsked) {
@@ -2187,6 +2170,8 @@ PrTextEditor* prTextEditorCreate(const PrTextEditorDesc* desc) {
     editor->font = desc->font;
     prTextFontRetain(desc->font);
     editor->app = desc->app;
+    editor->clock = desc->clock;
+    editor->fs = desc->fs;
     editor->launcher = desc->launcher;
     editor->languages = desc->languages;
     editor->commands = desc->commands;
@@ -2222,6 +2207,12 @@ void prTextEditorDestroy(PrTextEditor* PR_NULLABLE editor) {
     for (uint32_t i = 0; i < editor->servers.count; ++i)
         textEditorServerDestroy(editor->servers.data[i]);
     editor->servers.reset();
+    for (uint32_t i = 0; i < editor->endingServers.count; ++i)
+        textEditorServerDestroy(editor->endingServers.data[i]);
+    editor->endingServers.reset();
+    for (uint32_t i = 0; i < editor->endingDebug.count; ++i)
+        textEditorDebugDestroy(editor->endingDebug.data[i]);
+    editor->endingDebug.reset();
     for (uint32_t i = 0; i < editor->configs.count; ++i) {
         TextEditorServerConfig& config = editor->configs.data[i];
         for (uint32_t k = 0; k < config.languages.count; ++k)
@@ -2271,6 +2262,7 @@ void prTextEditorFrame(PrTextEditor* editor, PrLayoutNode parent, PrVec2 extent,
     PrLayoutTree* tree = prUiTree(editor->ui);
     editor->palette = *palette;
     const PrUiPalette& look = editor->palette;
+    endSessions(editor);
     for (uint32_t i = 0; i < editor->servers.count; ++i) {
         TextEditorServer* server = editor->servers.data[i];
         textEditorServerPump(server);
@@ -2296,6 +2288,7 @@ void prTextEditorFrame(PrTextEditor* editor, PrLayoutNode parent, PrVec2 extent,
     holderBox.height = prLayoutLengthPx(extent.y);
     PrLayoutNode holder = prLayoutTreeFrameElement(tree, parent, 0, record(tree, holderBox));
     editor->holder = holder;
+    prUiCommandScope(editor->ui, holder, editor->commands, editor->keymap, kPrTextEditorKeyContext);
     TextEditorDiff* diff = editor->diff;
     // The pane whose text has focus shows its document.
     if (diff != nullptr) {
@@ -2366,21 +2359,16 @@ void prTextEditorFrame(PrTextEditor* editor, PrLayoutNode parent, PrVec2 extent,
         }
     }
 
-    bool vertical = editor->options.writingMode != PrLayoutWritingMode_HorizontalTb;
-    float width = area.x - (vertical ? 0 : kScrollbarWidth);
-    width = width > 0 ? width : 0;
-    float height = area.y - (vertical ? kScrollbarWidth : 0);
-    height = height > 0 ? height : 0;
     // The caret's place is of the last layout, which the view's rows of this frame replace.
     PrRect caret{};
     bool placed = prTextViewCaretRect(document->view, &caret);
     if (diff == nullptr) {
-        editor->port = buildDocument(editor, document, holder, PrVec2{}, PrVec2{width, height}, nullptr);
+        editor->port = buildDocument(editor, document, holder, PrVec2{}, area, nullptr);
     } else {
         // A comparison sets its panes horizontally, without wrap, so that each line of a pane lies beside its own. The
         // panes keep their order, so that each element keeps its document's focus and scroll.
         float dividers = kDiffDivider * float(paneCount - 1);
-        float each = (area.x - kScrollbarWidth - dividers) / float(paneCount);
+        float each = (area.x - dividers) / float(paneCount);
         each = each > 0 ? each : 0;
         for (uint32_t slot = 0; slot < kTextEditorDiffMaxBuffers; ++slot)
             diff->ports[slot] = kPrLayoutNodeNone;
@@ -2394,7 +2382,6 @@ void prTextEditorFrame(PrTextEditor* editor, PrLayoutNode parent, PrVec2 extent,
                 editor->port = port;
         }
     }
-    buildScrollbar(editor, document, holder, area);
     if (placed)
         buildHover(editor, document, holder, caret);
     if (panel > 0)
@@ -2413,7 +2400,7 @@ bool prTextEditorLaidOut(PrTextEditor* editor) {
     bool again = prTextViewLaidOut(document->view);
     TextEditorDiff* diff = editor->diff;
     if (diff == nullptr)
-        return prTextViewRefine(document->view, kRefineMilliseconds) || again || document->loading;
+        return again || document->loading;
     TextEditorDiffSlot panes[kTextEditorDiffMaxBuffers];
     uint32_t paneCount = panesOf(diff, panes);
     for (uint32_t i = 0; i < paneCount; ++i) {
@@ -2490,10 +2477,13 @@ PrStringView prTextEditorStatus(const PrTextEditor* editor) {
 PrStatus prTextEditorDocumentCreate(PrTextEditor* editor, const PrTextEditorDocumentDesc* desc,
         PrTextEditorDocument* PR_NULLABLE* PR_NONNULL out) {
     *out = nullptr;
-    PrBlob* file = nullptr;
+    const PrBlob* file = nullptr;
     bool crlf = false;
     if (!desc->path.isEmpty()) {
-        file = prFileOpen(desc->path);
+        // A document of a file exists only in an editor with a file system.
+        if (editor->fs == nullptr)
+            return PrStatus_NotSupported;
+        file = prFileOpen(editor->fs, desc->path);
         if (file == nullptr)
             return PrStatus_NotFound;
         PrByteView mapping = prBlobBytes(file);
@@ -2538,7 +2528,7 @@ PrStatus prTextEditorDocumentCreate(PrTextEditor* editor, const PrTextEditorDocu
     if (editor->languages != nullptr)
         document->language = prSyntaxRegistryFromMediaType(editor->languages, type);
     if (document->language != nullptr)
-        document->syntax = prSyntaxTreeCreate(document->language, editor->languages, document->buffer);
+        document->syntax = prSyntaxTreeCreate(document->language, editor->languages, document->buffer, editor->clock);
     document->file = file;
     if (desc->path.isEmpty() && desc->text.size != 0)
         document->source.append(desc->text.data, uint32_t(desc->text.size));
@@ -2626,7 +2616,7 @@ PrStringView prTextEditorDocumentPath(const PrTextEditorDocument* document) {
 PrRawString prTextEditorDocumentWorkspace(const PrTextEditorDocument* document) {
     if (prRawStringIsEmpty(&document->path))
         return prRawStringNull();
-    return workspaceOf(prRawStringView(&document->path));
+    return workspaceOf(document->editor->fs, prRawStringView(&document->path));
 }
 
 const PrSyntaxLanguage* PR_NULLABLE prTextEditorDocumentLanguage(const PrTextEditorDocument* document) {

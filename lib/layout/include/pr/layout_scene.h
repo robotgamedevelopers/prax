@@ -64,7 +64,7 @@ typedef struct PrLayoutSceneEffect {
 // A scroll container's offset: an element's, or the viewport's for kPrLayoutNodeNone.
 typedef struct PrLayoutSceneScroll {
     PrLayoutNode node;
-    PrLayoutVec offset;
+    PrLayoutScrollVec offset;
 } PrLayoutSceneScroll;
 
 // Draws the content for embed slot `embed` into `list` while a scene plays, for a content box of `extent`, in
@@ -100,12 +100,15 @@ typedef struct PrLayoutScenePlayOptions {
 // Returns options with no overrides, no scroll offsets and empty embed slots.
 PrLayoutScenePlayOptions prLayoutScenePlayOptionsDefault(void);
 
-// Writes to `out`, up to `capacity`, the overrides that `tracks` give the scene's layers at `time`, one for each layer
-// that a track sets at that time, and returns the number of such layers. The tracks' times are on `time`'s timeline. A
-// transform is sampled with the extent of its layer's reference box, as a compositor samples it, so that playing the
-// scene with the overrides shows what a compositor's frame at `time` shows.
+// Writes to `out`, up to `capacity`, the overrides that `tracks` give the scene's layers at `time`, with the scene's
+// scroll containers at the offsets `scrolls` gives them as playing does (PrLayoutScenePlayOptions::scrolls), one for
+// each layer that a track sets, and returns the number of such layers. The times of tracks that are not scrolled are on
+// `time`'s timeline, and a scrolled track's timeline is at its container's offset; a track whose container the scene
+// does not have sets nothing. A transform is sampled with the extent of its layer's reference box, as a compositor
+// samples it, so that playing the scene with the overrides and offsets shows what a compositor's frame at `time` shows.
 uint32_t prLayoutSceneSampleTracks(const PrLayoutScene* scene, const PrLayoutTrack* PR_NULLABLE tracks,
-    uint32_t trackCount, double time, PrLayoutSceneEffect* PR_NULLABLE out, uint32_t capacity);
+    uint32_t trackCount, double time, const PrLayoutSceneScroll* PR_NULLABLE scrolls, uint32_t scrollCount,
+    PrLayoutSceneEffect* PR_NULLABLE out, uint32_t capacity);
 
 // Plays the scene into `list`, in pixels. A null `options` means the defaults.
 void prLayoutScenePlay(const PrLayoutScene* scene, PrDrawList* list, const PrLayoutScenePlayOptions* PR_NULLABLE options);
@@ -146,11 +149,6 @@ bool prLayoutSceneHasScroll(const PrLayoutScene* scene, PrLayoutNode node);
 // of embedded content, it is the container around the slot.
 PrLayoutNode prLayoutSceneScrollerAt(const PrLayoutScene* scene, PrLayoutVec point,
     const PrLayoutSceneScroll* PR_NULLABLE scrolls, uint32_t count);
-
-// Writes to `out` up to `capacity` of the moves that scroll anchoring made to the tree's offsets since the scene before
-// this one, one for each container, and returns the total count. The scene's boxes are where those moves place them, so
-// a compositor that scrolled a container itself moves its own offset by as much when the scene arrives.
-uint32_t prLayoutSceneScrollAdjustments(const PrLayoutScene* scene, PrLayoutScrollAdjustment* PR_NULLABLE out, uint32_t capacity);
 
 // Writes up to `capacity` of the tree's scroll offsets for the scroll containers of `scene`, a scene of the tree, to
 // `out`, each clamped to its container's range, and returns the total count. A container whose node the tree no longer

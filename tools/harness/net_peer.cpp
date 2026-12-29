@@ -7,6 +7,8 @@
 #include "pr/mem.h"
 #include "pr/string_ops.h"
 
+#include "tools/harness/harness_files.h"
+
 #include <stdlib.h>
 
 using namespace pr;
@@ -106,13 +108,14 @@ bool netPeerOpen(NetPeer* out) {
         ++size;
     }
     prMemCopy(path + size, "/ports", 6);
-    PrBlob* ports = prFileOpen(PrStringView{path, size + 6});
+    const PrBlob* ports = prFileOpen(systemFiles(), PrStringView{path, size + 6});
     if (ports == nullptr)
         return false;
     PrStringView text = prStringFromBytes(prBlobBytes(ports));
     out->tcpEcho = portOf(text, "tcp_echo");
     out->tcpEchoIpv4 = portOf(text, "tcp_echo_ipv4");
     out->tlsEcho = portOf(text, "tls_echo");
+    out->starttls = portOf(text, "starttls");
     out->tlsTruncating = portOf(text, "tls_truncating");
     out->tlsExpired = portOf(text, "tls_expired");
     out->tlsUntrusted = portOf(text, "tls_untrusted");
@@ -124,7 +127,7 @@ bool netPeerOpen(NetPeer* out) {
     out->closed = portOf(text, "closed");
     prBlobRelease(ports);
     prMemCopy(path + size, "/ca.der", 7);
-    out->ca = prFileOpen(PrStringView{path, size + 7});
+    out->ca = prFileOpen(systemFiles(), PrStringView{path, size + 7});
     return out->ca != nullptr;
 }
 

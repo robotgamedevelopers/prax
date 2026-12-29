@@ -43,10 +43,10 @@ const PrFont* adjusted;
 Array<const PrFont*> matchedFonts;      // a reference to each font that a match returned
 PrDrawGlyphDecoder* svgDecoder;         // the drawings' own decoder, created on first use
 
-// Returns the blob of the font file `file`, the resource fonts/<file>, which is empty if the program has no such
-// resource.
+// Returns the blob of the font file `file`, fonts/<file> of the drawings' resources, which is empty if they have no
+// such file.
 BlobRef fontBlob(const char* file) {
-    return BlobRef::adopt(prResourceOpen(format("fonts/{}", file)));
+    return BlobRef::adopt(prResourcesOpen(drawingResources(), format("fonts/{}", file)));
 }
 
 void addFile(PrFontSet* set, const PrFontFaceDescriptor& descriptor, const char* file) {
@@ -82,7 +82,7 @@ PrFontSet* fontsOfFiles() {
 PrFontSet* fontsOfSystem() {
     if (systemSet == nullptr) {
         systemSet = prFontSetCreate(nullptr);
-        fontSystem = prFontSystemCreate(PrFontSystemBackend_Default);
+        fontSystem = prFontSystemCreate(PrFontSystemBackend_Default, drawingFiles());
         prFontSetSetSystem(systemSet, fontSystem);
     }
     return systemSet;
@@ -247,7 +247,7 @@ float drawByFace(PrDrawList* list, const Families& families, const Array<Tinted>
         .direction = direction,
     };
     prTextLayoutSet(layout, &desc);
-    PrTextLine line = prTextLayoutLine(layout, 0);
+    PrTextLayoutLine line = prTextLayoutLine(layout, 0);
     prDrawListPushTransformAffine2(list, prAffine2Translate(PrVec2{origin.x, origin.y - line.baseline}));
     for (uint32_t i = 0; i < prTextLayoutRunCount(layout); ++i) {
         PrFontGlyphRun run = prTextLayoutRun(layout, i);
@@ -687,7 +687,7 @@ void metricsAndBaselines(PrDrawList* list, float width, float, double) {
 // Text in runs with their own styles, each shaped with the rest of the text as context.
 struct Piece {
     const char* text;
-    PrTextPosition position;
+    PrTextVariantPosition position;
 };
 
 float drawPieces(PrDrawList* list, TextStyle style, const Piece* pieces, uint32_t count, PrVec2 origin) {
@@ -732,10 +732,10 @@ void synthesis(PrDrawList* list, float width, float, double) {
         }
         label("sub and superscripts", PrVec2{40, y + 24});
         const Piece pieces[] = {
-            {"H", PrTextPosition_Normal},      {"2", PrTextPosition_Subscript},
-            {"O and E=mc", PrTextPosition_Normal},
-            {"2", PrTextPosition_Superscript}, {" x", PrTextPosition_Normal},
-            {"i+1", PrTextPosition_Subscript},
+            {"H", PrTextVariantPosition_Normal},      {"2", PrTextVariantPosition_Subscript},
+            {"O and E=mc", PrTextVariantPosition_Normal},
+            {"2", PrTextVariantPosition_Superscript}, {" x", PrTextVariantPosition_Normal},
+            {"i+1", PrTextVariantPosition_Subscript},
         };
         for (uint32_t on = 0; on < 2; ++on) {
             TextStyle style = styleOf(file, 26);

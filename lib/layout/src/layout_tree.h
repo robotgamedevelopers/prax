@@ -61,9 +61,10 @@ struct LayoutRunningPage {
     uint32_t page;
 };
 
-// A scroll container that a layout laid out, and the scrollbars that it started from (LayoutTree::resettled).
+// A scroll container that a layout laid out, and the scrollbars that it started from (LayoutTree::resettled). It is
+// named by its handle, since the styler may erase it during the layout (PrLayoutStyler).
 struct LayoutScrollbarStart {
-    LayoutNodeIndex node;
+    PrLayoutNode node;
     PrLayoutScrollFlags start;
 };
 
@@ -76,10 +77,14 @@ struct LayoutTreeNode {
     LayoutNodeIndex next;           // for a freed node, the next freed node
     PrLayoutStyleIndex style;       // the record, held by reference; for Text, kPrLayoutStyleNone means its parent's
     uint64_t key;
+
+    // Text: its entry in the tree's texts. Element: the offset its content is scrolled by, as set or as anchoring moved
+    // it, which for a window of a longer content is the offset less the window's base (LayoutScrollWindow), as far as a
+    // unit reaches. Replaced: its entry in the tree's replaced elements.
     union {
-        uint32_t text;              // Text: its entry in the tree's texts
-        PrLayoutVec scroll;         // Element: the offset its content is scrolled by, as set or as anchoring moved it
-        uint32_t replaced;          // Replaced: its entry in the tree's replaced elements
+        uint32_t text;
+        PrLayoutVec scroll;
+        uint32_t replaced;
     };
 
     // The paint count (LayoutPaintCache::paints) when what recordings read of the node last changed. Recordings read
@@ -89,15 +94,21 @@ struct LayoutTreeNode {
     uint32_t paintChanged;
     uint32_t paintSubtree;
 
-    // Raised when the node is freed, so that its old names name nothing (PrLayoutNode). It wraps at 2^30, which a slot
+    // Raised when the node is freed, so that its old names name nothing (PrLayoutNode). It wraps at 2^29, which a slot
     // would reach only after that many frees.
-    uint32_t generation : 30;
+    uint32_t generation : 29;
 
     // True if it or a box in its subtree has an outline (LayoutStyleTraits::outlined). The outlines phase follows these
     // flags (LayoutPhase_Outlines). A change sets the flag along the ancestors. Nothing clears it, so it may lead to
     // nothing.
     uint32_t leadsOutline : 1;
-    uint32_t _pad : 1;
+
+    // True if it is a box of the viewport's top layer in the last layout (PrLayoutViewport::topLayer), which is no
+    // document's root (layoutIsDocumentRoot).
+    uint32_t topLayer : 1;
+
+    // Element: true if its content is a window of a longer content, which LayoutTree::scrollWindows lists.
+    uint32_t windowed : 1;
 
     PrLayoutNodeKind kind : 4;
     PrLayoutRenderedFlags rendered : 4;
@@ -126,7 +137,7 @@ struct LayoutTreeNode {
     uint8_t children : 3;
 
     // Element: `justifies` is set if its record sets a justify-self other than auto or normal, and `justifiesItems` if
-    // it sets a justify-items other than normal, so that block layout reads neither if neither is set
+    // it sets a justify-items other than normal or plain legacy. Block layout skips reading both when neither is set
     // (LayoutStyleTraits).
     bool justifies : 1;
     bool justifiesItems : 1;
@@ -160,6 +171,17 @@ PR_SIZE_AUDIT(LayoutTreeNode, 56);
 struct LayoutFirstLine {
     LayoutNodeIndex node;
     PrLayoutStyleIndex style;
+};
+
+// A scroll container whose content is a window of a longer content (prLayoutNodeSetVirtualScroll), and its offset, in
+// the longer content's offsets. Along the other axes, `start`, `end` and `base` are zero.
+struct LayoutScrollWindow {
+    LayoutNodeIndex node;
+    PrLayoutScrollFlags axes;
+    PrLayoutScrollVec start;
+    PrLayoutScrollVec end;
+    PrLayoutScrollVec base;
+    PrLayoutScrollVec offset;       // as set, unclamped
 };
 
 // The highlights of a text node (prLayoutNodeSetHighlights), in paint order, and the frame that set them, or 0 if no
@@ -222,18 +244,26 @@ struct LayoutReplaced {
 
 // The kinds of input that a change to a tree reaches. Each stage's work is bounded by the inputs it reads: layout reads
 // Layout inputs, and painting reads Layout and Paint inputs. Effects inputs apply around recordings, so neither stage
-// needs them. Scroll offsets are not an input of either stage, nor of a scene. prLayoutTreeVerify checks the work
-// counters against these rules.
+// needs them, nor Scrolls inputs, which only a scene reads. Scroll offsets are not an input of either stage, nor of a
+// scene. prLayoutTreeVerify checks the work counters against these rules.
 enum {
     LayoutInputFlag_Layout = 1 << 0,    // layout groups, text, children, natural sizes, the viewport's extent
-    LayoutInputFlag_Paint = 1 << 1,     // paint groups, replaced content, and whether a box has a layer
+    LayoutInputFlag_Paint = 1 << 1,     // paint groups, replaced content, whether a box has a layer, scene inputs
     LayoutInputFlag_Effects = 1 << 2,   // a layer's opacity or transform, and whether the caret is hidden
+    LayoutInputFlag_Scrolls = 1 << 3,   // the longer content that a scroll container's content is a window of
 };
 typedef uint8_t LayoutInputFlags;
 
-// A root that the last layout laid out other than the viewport's: its node, the extent of its containing block, the
-// fragment that layoutViewport made for it, and its drawing as of the last paint (prLayoutNodeDraw), or null if no
-// paint has drawn it. The tree holds the fragment and the drawing.
+// A box of the viewport's top layer that the last layout laid out, and the fragment of the viewport that layoutTopLayer
+// made for it, which the tree holds.
+struct LayoutTopLayerBox {
+    LayoutNodeIndex node;
+    const LayoutFragment* PR_NULLABLE fragment;
+};
+
+// An embedded root that the last layout laid out: its node, the extent of its containing block, the fragment that
+// layoutViewport made for it, and its drawing as of the last paint (prLayoutNodeDraw), or null if no paint has drawn
+// it. The tree holds the fragment and the drawing.
 struct LayoutLaidRoot {
     LayoutNodeIndex node;
     PrLayoutVec extent;
@@ -262,6 +292,16 @@ struct LayoutTree {
     LayoutStyles* styles;           // owned by the tree
     LayoutTextures* textures;       // owned by the tree, and changed by paints of a const tree
 
+    // What styles the content of size query containers as layout reaches them (layoutStyleContents), and the number of
+    // changes to the inputs of layout so far (markDirty). A result that a layout keeps across a call to the styler,
+    // other than in the cache, holds only while no change came between.
+    PrLayoutStyler styler;
+    uint64_t edits;
+    uint32_t styling;               // the styler's calls under way, whose marks walk every ancestor (markDirty)
+#if PR_ASSERTIONS
+    bool relocatesEachBox;          // layoutTreeSetRelocatesEachBox
+#endif
+
     // --- Nodes ---
 
     RawArray<LayoutTreeNode> nodes;    // by LayoutNodeIndex; the first is unused
@@ -276,6 +316,7 @@ struct LayoutTree {
     PrLayoutVec viewportScroll;        // as set, or as scroll anchoring moved it
     PrColor16 canvasColor;             // the canvas beneath the viewport's root, straight alpha, as set
     PrLayoutWheelEvents viewportWheelEvents;
+    RawArray<PrLayoutNode> dependentScrolls; // as set (prLayoutTreeSetDependentScrolls)
 
     // The kind of the scrollbars, as set, the room that each takes by PrLayoutScrollbarWidth, and true if the kind
     // changed since the last layout, which lays every box out again.
@@ -323,7 +364,8 @@ struct LayoutTree {
 
     const LayoutFragment* PR_NULLABLE fragment; // the viewport's fragment from the last layout, held by the tree
     PrLayoutVec viewport;                       // the extent the last layout was given
-    RawArray<LayoutLaidRoot> roots;             // the last layout's other roots, in the order it was given them
+    RawArray<LayoutTopLayerBox> topLayer;       // the last layout's top layer over the root, from the bottom
+    RawArray<LayoutLaidRoot> roots;             // the last layout's embedded roots, in the order it was given them
     uint64_t rootDrawings;                      // the number of root drawings that paints made, which numbers each
 
     // How the viewport's root is paginated, with no box function for continuous media, and the last layout's pages.
@@ -354,6 +396,10 @@ struct LayoutTree {
     // by node. Few elements have one.
     RawArray<LayoutFirstLine> firstLines;
     HashIndex firstLineIndex;
+
+    // The scroll containers whose content is a window of a longer content, indexed by node. Few containers are.
+    RawArray<LayoutScrollWindow> scrollWindows;
+    HashIndex scrollWindowIndex;
 
     // The highlights of the text nodes that have them, indexed by node, and the caret. Few nodes have highlights.
     RawArray<LayoutHighlights> highlights;
@@ -394,11 +440,32 @@ struct LayoutTree {
 
     LayoutAnchoring anchoring;
 
-    // The last paint's scene, which the tree holds a reference to, and the viewport's fragment that it painted. A paint
-    // returns the scene again if nothing that a scene reads has changed.
+    // The last paint's scene, which the tree holds a reference to, the viewport's fragment that it painted, and the
+    // fragments of the top layer that it painted, in their order, which the scene's layers keep. A paint returns the
+    // scene again if nothing that a scene reads has changed.
     const PrLayoutScene* PR_NULLABLE scene;
     const LayoutFragment* PR_NULLABLE sceneFragment;
+    RawArray<const LayoutFragment*> sceneTopLayer;
 };
+
+// Brings the descendants of the size query container `node` to `state` through the tree's styler, as layout does before
+// it lays out the container's content (PrLayoutStyler::styleContents). The styler's changes mark the nodes as any
+// change does, except that their walks do not stop at an ancestor already marked: the layout under way may have
+// measured it since.
+//
+// A build with assertions then moves the storage of every table that the styler can grow, so that a reference into one
+// that layout holds across the call reads freed memory, which the address sanitizer reports. Layout holds indices
+// across a call that can reach a container's content.
+void layoutStyleContents(LayoutTree* tree, LayoutNodeIndex node, const PrLayoutQueryState& state);
+
+#if PR_ASSERTIONS
+// Moves the storage of every table that a styler's changes can grow, as layoutStyleContents does after each call.
+void layoutTreeRelocateTables(LayoutTree* tree);
+
+// Sets whether the tree moves those tables as layout reaches each box, as if every box were a container whose styler
+// grew them: a test of any layout path, under the address sanitizer, for references held across a box's layout.
+void layoutTreeSetRelocatesEachBox(PrLayoutTree* tree, bool relocates);
+#endif
 
 // Takes a freed node, or a new one, of `kind`. The node is detached, marked as changed, and has no record. It has an
 // empty text or replaced entry if its kind has one.
@@ -453,12 +520,34 @@ inline const LayoutTreeNode& layoutTreeNode(const LayoutTree* tree, LayoutNodeIn
     return tree->nodes.data[node];
 }
 
+// Returns true if `node` is `ancestor` or one of its descendants.
+inline bool layoutNodeWithin(const LayoutTree* tree, LayoutNodeIndex node, LayoutNodeIndex ancestor) {
+    for (LayoutNodeIndex at = node; at != kPrLayoutNodeNone; at = layoutTreeNode(tree, at).parent) {
+        if (at == ancestor)
+            return true;
+    }
+    return false;
+}
+
 // Returns the root of the node's tree: the node itself or its ancestor that has no parent.
 inline LayoutNodeIndex layoutNodeRoot(const LayoutTree* tree, LayoutNodeIndex node) {
     while (tree->nodes.data[node].parent != kPrLayoutNodeNone)
         node = tree->nodes.data[node].parent;
     return node;
 }
+
+// Returns true if `node` is the root of a document, which the rules for a document's root element apply to: a node with
+// no parent that is not a box of the top layer. Its overflow is its viewport's (css-overflow-3/#overflow-propagation):
+// the viewport's for the viewport's root, and the content of the replaced element that draws it for an embedded root. A
+// box of the top layer is laid out as the root's sibling, and is otherwise a box like any other.
+inline bool layoutIsDocumentRoot(const LayoutTree* tree, LayoutNodeIndex node) {
+    const LayoutTreeNode& n = tree->nodes.data[node];
+    return n.parent == kPrLayoutNodeNone && !n.topLayer;
+}
+
+// Returns true if the viewport scrolls the content of the root `root`: the viewport's root, and a box of the top layer
+// whose position is not fixed.
+bool layoutRootScrolls(const LayoutTree* tree, LayoutNodeIndex root);
 
 // Returns true if `node` names a node of the tree that has not been erased (prLayoutNodeIsValid).
 inline bool layoutNodeIsValid(const LayoutTree* tree, PrLayoutNode node) {
@@ -527,6 +616,18 @@ inline uint32_t layoutFirstLineHash(LayoutNodeIndex node) {
 inline uint32_t layoutHighlightHash(LayoutNodeIndex node) {
     return KeyIndex::hashOf(node);
 }
+
+// Returns the entry of the scroll container `node` if its content is a window of a longer content, or null.
+const LayoutScrollWindow* PR_NULLABLE layoutScrollWindow(const LayoutTree* tree, LayoutNodeIndex node);
+
+// Returns a node's scroll offset as set, as prLayoutNodeScroll does: for a window of a longer content, its offset in
+// that content.
+PrLayoutScrollVec layoutNodeScrollOffset(const LayoutTree* tree, LayoutNodeIndex node);
+
+// Returns the scroll range of the container `node`, whose record is `box`, scrollport `portExtent`, and range over what
+// it lays out `shown`: along the axes of a window of a longer content, the range of that content.
+PrLayoutScrollRange layoutNodeScrollRange(const LayoutTree* tree, LayoutNodeIndex node, const PrLayoutBoxStyle& box,
+    PrLayoutVec portExtent, PrLayoutRect shown);
 
 // Returns the highlights of the text `node`, or null if it has none.
 const LayoutHighlights* PR_NULLABLE layoutTextHighlights(const LayoutTree* tree, LayoutNodeIndex node);

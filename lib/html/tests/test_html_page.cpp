@@ -2,17 +2,23 @@
 //
 // html - https://html.spec.whatwg.org/multipage/document-sequences.html
 
+#include "pr/ascii.h"
 #include "pr/compress.h"
 #include "pr/compress_select.h"
 #include "pr/html_forms.h"
 #include "pr/html_page.h"
+#include "pr/html_performance.h"
 #include "pr/image.h"
 #include "pr/image_select.h"
 #include "pr/string_ops.h"
 
 #include "html/tests/support/html_test_fetch.h"
+#include "tools/harness/harness_clock.h"
+#include "tools/harness/html_host.h"
 
 #include "tools/harness/test.h"
+
+using namespace harness;
 
 namespace pr_impl {
 
@@ -21,12 +27,12 @@ namespace {
 // A host that answers fetches when the test says, as a network does, and records the scripts that it runs and the
 // events that the window sees. A module script's record is the last line of the module that it runs.
 struct LaterHost {
-    TestFetcher fetcher;
+    TestFetcher fetcher{manualClock()};
     TestModules modules;
     String log;
 
     PrHtmlHost host() {
-        PrHtmlHost host = prHtmlHostDefault();
+        PrHtmlHost host = prHtmlHostDefault(manualClock());
         host.context = this;
         host.fetcher = fetcher.fetcher;
         host.execute = [](void* data, PrHtmlPage*, const PrHtmlScript* script) -> PrStatus {
@@ -88,6 +94,44 @@ bool has(PrHtmlPage* page, const char* id) {
     return prDomNodeGetElementById(prDomDocumentAsNode(document), id) != nullptr;
 }
 
+// Returns the event target of the element whose ID is `id`, which must exist.
+PrDomEventTarget* byId(PrHtmlPage* page, const char* id) {
+    PrDomDocument* document = prHtmlWindowDocument(prHtmlPageWindow(page));
+    PrDomElement* element = prDomNodeGetElementById(prDomDocumentAsNode(document), id);
+    REQUIRE(element != nullptr);
+    return prDomElementAsEventTarget(element);
+}
+
+// What a navigation's request asked for.
+struct Requested {
+    String url;
+    String method;
+    String body;
+    String contentType;
+};
+
+// Returns the request of the last fetch that waits for a URL that contains `name`.
+Requested requestedFor(TestFetcher* fetcher, const char* name) {
+    fetcher->waiting();
+    Requested requested;
+    for (PrFetchInterceptRequest* request : fetcher->held) {
+        String url = TestFetcher::urlOf(request);
+        if (prStringFind(url, name) == url.count())
+            continue;
+        const PrFetchRequestDesc& desc = request->desc;
+        requested = Requested{
+            .url = url,
+            .method = desc.method.data != nullptr ? String(desc.method) : String("GET"),
+            .body = String(prStringFromBytes(desc.body)),
+        };
+        for (uint32_t i = 0; i < desc.headerCount; ++i) {
+            if (prAsciiEqualsFold(desc.headers[i].name, "content-type"))
+                requested.contentType = String(desc.headers[i].value);
+        }
+    }
+    return requested;
+}
+
 // Returns the media text of the document's sheet at `index`.
 String sheetMedia(PrHtmlPage* page, uint32_t index) {
     PrDomDocument* document = prHtmlWindowDocument(prHtmlPageWindow(page));
@@ -102,7 +146,7 @@ String sheetMedia(PrHtmlPage* page, uint32_t index) {
 // Loads `source` at `url` in a page whose host decodes images with `images`, and returns the URL of its icon, or
 // "(none)" for the null string.
 String iconUrl(PrImageCodecSet* PR_NULLABLE images, PrStringView source, PrStringView url) {
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.images = images;
     PrHtmlPage* page = prHtmlPageCreate(&host);
     REQUIRE(prHtmlPageLoad(page, source, url, nullptr) == PrStatus_Ok);
@@ -127,7 +171,7 @@ TEST_CASE("the host loads resolved URLs and executes source with its location") 
         uint32_t executed = 0;
         PrHtmlPage* page = nullptr;
     } state;
-    TestFetcher fetcher;
+    TestFetcher fetcher{manualClock()};
     fetcher.answer = [&](PrFetchInterceptRequest* request) {
         const PrFetchRequestDesc* desc = &request->desc;
         CHECK(state.executed == 1);
@@ -141,7 +185,7 @@ TEST_CASE("the host loads resolved URLs and executes source with its location") 
         ++state.loaded;
         fetcher.respondTo(request, "external");
     };
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.context = &state;
     host.fetcher = fetcher.fetcher;
     host.execute = [](void* data, PrHtmlPage* page, const PrHtmlScript* script) -> PrStatus {
@@ -194,11 +238,11 @@ TEST_CASE("a script whose status is not ok fails, and not the load, and a failed
             nullptr,
         };
     } state;
-    TestFetcher fetcher;
+    TestFetcher fetcher{manualClock()};
     fetcher.answer = [&](PrFetchInterceptRequest* request) {
         fetcher.respondTo(request, "A body with a status that is not ok is dropped.", 404);
     };
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.context = &state;
     host.fetcher = fetcher.fetcher;
     host.execute = [](void* data, PrHtmlPage*, const PrHtmlScript*) -> PrStatus {
@@ -224,7 +268,7 @@ TEST_CASE("a script whose status is not ok fails, and not the load, and a failed
 }
 
 TEST_CASE("base URL uses the first href and rejects data and javascript schemes") {
-    PrHtmlPage* page = prHtmlPageCreate(nullptr);
+    PrHtmlPage* page = prHtmlPageCreate(defaultHost());
     const PrStringView kHrefs[] = {"https://[invalid", "data:text/plain,base", "javascript:base"};
     for (PrStringView href : kHrefs) {
         PrRawString html = prRawStringCopy("<base href='");
@@ -242,7 +286,7 @@ TEST_CASE("base URL uses the first href and rejects data and javascript schemes"
 
 TEST_CASE("a script runs by its type, and data blocks and empty scripts do not") {
     struct State { String sources; } state;
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.context = &state;
     host.execute = [](void* data, PrHtmlPage*, const PrHtmlScript* script) -> PrStatus {
         static_cast<State*>(data)->sources.append(script->source);
@@ -470,7 +514,7 @@ TEST_CASE("module execution follows parsing and precedes host settlement and loa
             nullptr,
         };
     } state;
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.context = &state;
     host.parseModule = [](void* data, PrHtmlPage*, const PrHtmlScript* script,
             PrHtmlModuleRequestFn request, void* PR_NULLABLE requestContext) {
@@ -544,7 +588,7 @@ TEST_CASE("a style element fires load for each update of its block, and the wind
         nullptr,
         nullptr,
     };
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.context = &state;
     // The load listener goes on each window that the page opens: the document of another origin than the initial
     // about:blank has a window of its own.
@@ -599,7 +643,7 @@ TEST_CASE("a style element fires load for each update of its block, and the wind
 }
 
 TEST_CASE("a parser failure releases deferred module source without executing it") {
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.execute = [](void*, PrHtmlPage*, const PrHtmlScript* script) -> PrStatus {
         CHECK(script->kind == PrHtmlScriptKind_Classic);
         return PrStatus_InvalidState;
@@ -611,7 +655,7 @@ TEST_CASE("a parser failure releases deferred module source without executing it
 }
 
 TEST_CASE("a media element its window runs may leave for a document that goes first") {
-    PrHtmlPage* page = prHtmlPageCreate(nullptr);
+    PrHtmlPage* page = prHtmlPageCreate(defaultHost());
     CHECK(prHtmlPageLoad(page, "<video id=v></video>", "about:blank", nullptr) == PrStatus_Ok);
     PrDomDocument* document = prHtmlWindowDocument(prHtmlPageWindow(page));
     PrDomElement* video = prDomNodeGetElementById(prDomDocumentAsNode(document), "v");
@@ -625,7 +669,7 @@ TEST_CASE("a media element its window runs may leave for a document that goes fi
 }
 
 TEST_CASE("a page is visible until its host hides it, and its document then fires visibilitychange in a task") {
-    PrHtmlPage* page = prHtmlPageCreate(nullptr);
+    PrHtmlPage* page = prHtmlPageCreate(defaultHost());
     CHECK(prHtmlPageLoad(page, "<p>text</p>", "about:blank", nullptr) == PrStatus_Ok);
     PrDomDocument* document = prHtmlWindowDocument(prHtmlPageWindow(page));
     CHECK(prHtmlDocumentVisibilityState(document) == PrHtmlVisibility_Visible);
@@ -660,7 +704,7 @@ TEST_CASE("a page is visible until its host hides it, and its document then fire
 }
 
 TEST_CASE("a window reports en-US until its host sets the user's languages, and fires languagechange as they change") {
-    PrHtmlPage* page = prHtmlPageCreate(nullptr);
+    PrHtmlPage* page = prHtmlPageCreate(defaultHost());
     CHECK(prHtmlPageLoad(page, "<p>text</p>", "about:blank", nullptr) == PrStatus_Ok);
     PrHtmlWindow* window = prHtmlPageWindow(page);
     CHECK(prHtmlNavigatorLanguages(window) == "en-US");
@@ -687,7 +731,7 @@ TEST_CASE("a window reports en-US until its host sets the user's languages, and 
 }
 
 TEST_CASE("a frame attached before its host sets the user's languages takes them as its parent does") {
-    PrHtmlPage* page = prHtmlPageCreate(nullptr);
+    PrHtmlPage* page = prHtmlPageCreate(defaultHost());
     CHECK(prHtmlPageLoad(page, "<iframe></iframe>", "about:blank", nullptr) == PrStatus_Ok);
     PrHtmlWindow* frame = prHtmlWindowFrame(prHtmlPageWindow(page), 0);
     REQUIRE(frame != nullptr);
@@ -709,7 +753,7 @@ TEST_CASE("a frame attached before its host sets the user's languages takes them
 }
 
 TEST_CASE("a media element keeps its state and track lists without a window, in their initial state") {
-    PrHtmlPage* page = prHtmlPageCreate(nullptr);
+    PrHtmlPage* page = prHtmlPageCreate(defaultHost());
     CHECK(prHtmlPageLoad(page, "<video id=v src=a.mp4></video>", "about:blank", nullptr) == PrStatus_Ok);
     PrDomDocument* document = prHtmlWindowDocument(prHtmlPageWindow(page));
     PrDomElement* video = prDomNodeGetElementById(prDomDocumentAsNode(document), "v");
@@ -734,7 +778,7 @@ TEST_CASE("a media element keeps its state and track lists without a window, in 
 
 TEST_CASE("the host designates and activates elements, and answers the states it alone knows") {
     struct State { const PrDomElement* known = nullptr; } state;
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.context = &state;
     host.elementState =
             [](void* data, PrHtmlPage*, const PrDomElement* element, PrDomHostState wanted) -> PrDomHostState {
@@ -901,6 +945,29 @@ TEST_CASE("a preload link fetches its resource and fires load or error, and fetc
     prHtmlPageDestroy(page);
 }
 
+TEST_CASE("a preload as fetch has no destination and does not navigate, unlike an object's fetch") {
+    LaterHost later;
+    PrHtmlHost host = later.host();
+    PrHtmlPage* page = prHtmlPageCreate(&host);
+    CHECK(prHtmlPageLoad(page, "<link rel=preload href=data.bin as=fetch><object data=object.html></object>",
+        "https://example.test/", nullptr) == PrStatus_Ok);
+    later.settle(page);
+    // Returns the destination and mode of the request for the URL that ends in `name`.
+    auto requestFor = [&](PrStringView name) {
+        for (PrFetchInterceptRequest* request : later.fetcher.held) {
+            if (prStringEndsWith(TestFetcher::urlOf(request), name))
+                return request->desc;
+        }
+        FAIL("no request for " << String(name));
+        return PrFetchRequestDesc{};
+    };
+    CHECK(requestFor("data.bin").destination == PrFetchDestination_Empty);
+    CHECK(requestFor("data.bin").mode != PrFetchMode_Navigate);
+    CHECK(requestFor("object.html").destination == PrFetchDestination_Object);
+    CHECK(requestFor("object.html").mode == PrFetchMode_Navigate);
+    prHtmlPageDestroy(page);
+}
+
 TEST_CASE("an element's crossorigin attribute decides its request's mode and credentials") {
     LaterHost later;
     PrHtmlHost host = later.host();
@@ -936,6 +1003,37 @@ TEST_CASE("an element's crossorigin attribute decides its request's mode and cre
         CHECK_MESSAGE(last->desc.mode == e.mode, e.name);
         CHECK_MESSAGE(last->desc.credentials == e.credentials, e.name);
     }
+    prHtmlPageDestroy(page);
+}
+
+TEST_CASE("a fetch that its CORS check blocks has a resource entry, which shows a network error's response") {
+    LaterHost later;
+    PrHtmlHost host = later.host();
+    PrHtmlPage* page = prHtmlPageCreate(&host);
+    CHECK(prHtmlPageLoad(page, "<img src=https://other.test/blocked.png crossorigin>", "https://example.test/",
+        nullptr) == PrStatus_Ok);
+    // The img fetches again as its crossorigin is set, and its last request is current. The response comes from another
+    // origin, and does not allow the page's.
+    REQUIRE(later.fetcher.waiting() != 0);
+    PrFetchHeader header{"Content-Type", "image/png"};
+    later.fetcher.respondWith(later.fetcher.held.last(), PrFetchInterceptResponse{
+        .status = 200,
+        .type = PrFetchResponseType_Cors,
+        .headers = &header,
+        .headerCount = 1,
+        .body = prStringBytes("image"),
+    });
+    later.settle(page);
+    PrHtmlPerformance* performance = prHtmlWindowPerformance(prHtmlPageWindow(page));
+    PrHtmlPerformanceEntry* entry = nullptr;
+    REQUIRE(prHtmlPerformanceEntries(performance, PrHtmlPerformanceEntryType_Resource, PrStringView{nullptr, 0}, &entry, 1) == 1);
+    CHECK(String(prHtmlPerformanceEntryName(entry)) == "https://other.test/blocked.png");
+    PrHtmlResourceInfo info = prHtmlPerformanceEntryResourceInfo(entry);
+    CHECK(info.initiator == PrFetchInitiator_Img);
+    CHECK(info.responseStatus == 0);
+    CHECK(info.encodedBodySize == 0);
+    CHECK(info.contentType.size == 0);
+    CHECK(prHtmlPerformanceEntryMoment(entry, PrHtmlPerformanceMoment_RequestStart) == 0);
     prHtmlPageDestroy(page);
 }
 
@@ -1097,7 +1195,7 @@ TEST_CASE("a location of another document navigates the page from a task, and a 
     prHtmlPageDestroy(page);
 
     // Without a fetcher, only a fragment navigation is supported.
-    PrHtmlHost bare = prHtmlHostDefault();
+    PrHtmlHost bare = prHtmlHostDefault(manualClock());
     page = prHtmlPageCreate(&bare);
     REQUIRE(prHtmlPageLoad(page, "<p>", "https://example.test/start", nullptr) == PrStatus_Ok);
     CHECK(prHtmlWindowSetLocation(prHtmlPageWindow(page), prHtmlPageWindow(page), PrUrlComponent_Href, "other",
@@ -1153,7 +1251,7 @@ struct PopupHost {
         if (!prHtmlWindowOpeningIsActivated(opening))
             return nullptr;
         host.urls.emplace(prHtmlWindowOpeningUrl(opening));
-        PrHtmlPage* page = prHtmlPageOpen(nullptr, opening);
+        PrHtmlPage* page = prHtmlPageOpen(defaultHost(), opening);
         host.pages.push(page);
         return page;
     }
@@ -1161,7 +1259,7 @@ struct PopupHost {
 
 TEST_CASE("a hyperlink whose target names no browsing context asks the host for one, which a popup blocker refuses") {
     PopupHost opened;
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.context = &opened;
     host.openWindow = PopupHost::open;
     PrHtmlPage* page = prHtmlPageCreate(&host);
@@ -1435,6 +1533,41 @@ TEST_CASE("a script's fetch sends what it asks, and receives the response filter
     CHECK(responses.statuses.last() == PrStatus_Lost);
 }
 
+TEST_CASE("a keepalive request outlives its document and its page, and its fetcher counts it until it ends") {
+    LaterHost later;
+    PrHtmlHost host = later.host();
+    PrHtmlPage* page = prHtmlPageCreate(&host);
+    CHECK(prHtmlPageLoad(page, "<p>", "https://example.test/first", nullptr) == PrStatus_Ok);
+    later.settle(page);
+    PrStatus status = PrStatus_InvalidState;
+    PrFetchResultFn done = [](void* data, const PrFetchResult* result) { *static_cast<PrStatus*>(data) = result->status; };
+    PrFetchClientRequest beacon{.url = "beacon", .method = "POST", .mode = PrFetchMode_NoCors, .keepalive = true};
+    REQUIRE(prHtmlPageFetch(page, &beacon, done, &status) == PrStatus_Ok);
+    later.settle(page);
+    CHECK(prFetchNetworkFetchCount(later.fetcher.fetcher) == 1);
+
+    // The next document drops the request, which the page no longer waits for, and which is sent all the same.
+    CHECK(prHtmlPageLoad(page, "<p>", "https://example.test/second", nullptr) == PrStatus_Ok);
+    later.settle(page);
+    CHECK(status == PrStatus_Lost);
+    CHECK_FALSE(prHtmlPageIsFetching(page));
+    CHECK(later.waitingFor("/beacon") == 1);
+    CHECK(prFetchNetworkFetchCount(later.fetcher.fetcher) == 1);
+    later.answer("/beacon", "");
+    later.settle(page);
+    CHECK(prFetchNetworkFetchCount(later.fetcher.fetcher) == 0);
+
+    // So is a request of a page that is destroyed.
+    REQUIRE(prHtmlPageFetch(page, &beacon, done, &status) == PrStatus_Ok);
+    later.settle(page);
+    prHtmlPageDestroy(page);
+    later.fetcher.waiting();
+    CHECK(prFetchNetworkFetchCount(later.fetcher.fetcher) == 1);
+    later.answer("/beacon", "");
+    later.fetcher.waiting();
+    CHECK(prFetchNetworkFetchCount(later.fetcher.fetcher) == 0);
+}
+
 TEST_CASE("document.open() on an iframe's initial about:blank stops the load of its source") {
     LaterHost later;
     PrHtmlHost host = later.host();
@@ -1552,6 +1685,112 @@ TEST_CASE("a navigation fetches its document, keeps the current one until the re
     prHtmlPageDestroy(page);
 }
 
+TEST_CASE("a form submits its entries in its action's query with GET, and as the body of a POST in its enctype") {
+    LaterHost later;
+    PrHtmlHost host = later.host();
+    PrHtmlPage* page = prHtmlPageCreate(&host);
+    CHECK(prHtmlPageLoad(page, "<meta charset=utf-8><form id=get action=get.html><input name='a b' value='x y'><input name=c value=\xC3\xA9>"
+        "</form><form id=empty action=empty.html></form>"
+        "<form id=text method=POST enctype=TEXT/PLAIN action=text.html><textarea name=t>1\n2</textarea></form>"
+        "<form id=encoded method=post action=encoded.html accept-charset='unknown windows-1252'>"
+        "<input name=e value='\xC3\xA9 \xE3\x81\x82'></form>", "https://example.test/form.html", nullptr) ==
+        PrStatus_Ok);
+    later.settle(page);
+    auto submit = [&](const char* id) {
+        prHtmlFormElementSubmit(prHtmlFormElementQuery(byId(page, id)));
+        later.settle(page);
+    };
+    submit("get");
+    Requested get = requestedFor(&later.fetcher, "get.html");
+    CHECK(get.url == "https://example.test/get.html?a+b=x+y&c=%C3%A9");
+    CHECK(get.method == "GET");
+    // An empty entry list leaves an empty query.
+    submit("empty");
+    CHECK(requestedFor(&later.fetcher, "empty.html").url == "https://example.test/empty.html?");
+    // The line breaks of a pair are CRLF.
+    submit("text");
+    Requested text = requestedFor(&later.fetcher, "text.html");
+    CHECK(text.method == "POST");
+    CHECK(text.contentType == "text/plain");
+    CHECK(text.body == "t=1\r\n2\r\n");
+    // The first label of accept-charset that names a charset is the charset, which writes the code points that it lacks
+    // as character references.
+    submit("encoded");
+    Requested encoded = requestedFor(&later.fetcher, "encoded.html");
+    CHECK(encoded.contentType == "application/x-www-form-urlencoded");
+    CHECK(encoded.body == "e=%E9+%26%2312354%3B");
+    prHtmlPageDestroy(page);
+}
+
+TEST_CASE("a submit button submits its overrides, after submit fires, which a listener can cancel") {
+    LaterHost later;
+    PrHtmlHost host = later.host();
+    PrHtmlPage* page = prHtmlPageCreate(&host);
+    CHECK(prHtmlPageLoad(page, "<form id=form action=form.html><input name=a value=1>"
+        "<button id=go name=b value=2 formaction=button.html formmethod=post formenctype=multipart/form-data></button>"
+        "<button id=plain type=button></button></form><form id=other><input id=input type=submit></form>",
+        "https://example.test/", nullptr) == PrStatus_Ok);
+    later.settle(page);
+    PrHtmlFormElement* form = prHtmlFormElementQuery(byId(page, "form"));
+    PrHtmlElement* go = prHtmlElementQuery(byId(page, "go"));
+    CHECK(prHtmlFormElementRequestSubmit(form, prHtmlElementQuery(byId(page, "plain"))) == PrStatus_WrongType);
+    CHECK(prHtmlFormElementRequestSubmit(form, prHtmlElementQuery(byId(page, "input"))) == PrStatus_NotFound);
+    struct Seen {
+        uint32_t submits;
+        bool fromButton;
+    } seen{};
+    PrDomEventListener listener{
+        [](void* data, PrDomEvent* event) {
+            Seen* seen = static_cast<Seen*>(data);
+            seen->fromButton = prHtmlSubmitEventSubmitter(prHtmlSubmitEventQuery(event)) != nullptr;
+            if (++seen->submits == 1)
+                prDomEventPreventDefault(event);
+        },
+        &seen,
+        1,
+        nullptr,
+        nullptr,
+    };
+    prDomEventTargetAddEventListener(prHtmlFormElementAsEventTarget(form), "submit", &listener, nullptr);
+    // The first submission is canceled, and fetches nothing.
+    CHECK(prHtmlFormElementRequestSubmit(form, nullptr) == PrStatus_Ok);
+    later.settle(page);
+    CHECK(seen.submits == 1);
+    CHECK_FALSE(seen.fromButton);
+    CHECK(later.fetcher.waiting() == 0);
+    prHtmlElementClick(go);
+    later.settle(page);
+    CHECK(seen.submits == 2);
+    CHECK(seen.fromButton);
+    Requested posted = requestedFor(&later.fetcher, "button.html");
+    CHECK(posted.method == "POST");
+    CHECK(prStringStartsWith(posted.contentType, "multipart/form-data; boundary="));
+    CHECK(prStringFind(posted.body, "name=\"a\"\r\n\r\n1\r\n") != posted.body.count());
+    CHECK(prStringFind(posted.body, "name=\"b\"\r\n\r\n2\r\n") != posted.body.count());
+    // submit() fires no submit event.
+    prHtmlFormElementSubmit(form);
+    later.settle(page);
+    CHECK(seen.submits == 2);
+    CHECK(requestedFor(&later.fetcher, "form.html?a=1").method == "GET");
+    prHtmlPageDestroy(page);
+}
+
+TEST_CASE("a form submitted with the dialog method closes its dialog with its submitter's value, and fetches nothing") {
+    LaterHost later;
+    PrHtmlHost host = later.host();
+    PrHtmlPage* page = prHtmlPageCreate(&host);
+    CHECK(prHtmlPageLoad(page, "<dialog id=dialog open><form method=dialog><button id=button value=chosen></button>"
+        "</form></dialog>", "https://example.test/", nullptr) == PrStatus_Ok);
+    later.settle(page);
+    prHtmlElementClick(prHtmlElementQuery(byId(page, "button")));
+    later.settle(page);
+    PrHtmlDialogElement* dialog = prHtmlDialogElementQuery(byId(page, "dialog"));
+    CHECK_FALSE(prHtmlDialogElementOpen(dialog));
+    CHECK(String(prHtmlDialogElementReturnValue(dialog)) == "chosen");
+    CHECK(later.fetcher.waiting() == 0);
+    prHtmlPageDestroy(page);
+}
+
 TEST_CASE("a navigation that fails loads a document that says why, and reports the failure") {
     LaterHost later;
     PrStatus loaded = PrStatus_Ok;
@@ -1623,6 +1862,37 @@ TEST_CASE("an icon link whose type the host cannot decode names no icon") {
     prCompressCodecSetDestroy(compress);
 }
 
+TEST_CASE("an image's request accepts the negotiated formats that the host decodes, and no others") {
+    PrCompressCodecSet* compress = prCompressCodecSetCreateDefault();
+    PrImageCodec* codecs[] = {
+        prImageCodecCreate(PrImageCodecBackend_Builtin, "image/png", compress),
+        prImageCodecCreate(PrImageCodecBackend_Builtin, "image/webp", compress),
+    };
+    REQUIRE(codecs[0] != nullptr);
+    REQUIRE(codecs[1] != nullptr);
+    PrImageCodecSet* images = prImageCodecSetCreate(codecs, 2);
+    TestFetcher fetcher{manualClock()};
+    String accept;
+    fetcher.answer = [&](PrFetchInterceptRequest* request) {
+        const PrFetchRequestDesc& desc = request->desc;
+        for (uint32_t i = 0; i < desc.headerCount; ++i) {
+            if (prAsciiEqualsFold(desc.headers[i].name, "Accept"))
+                accept = desc.headers[i].value;
+        }
+        fetcher.respondTo(request, "", 404, "text/plain");
+    };
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
+    host.fetcher = fetcher.fetcher;
+    host.images = images;
+    PrHtmlPage* page = prHtmlPageCreate(&host);
+    REQUIRE(prHtmlPageLoad(page, "<img src=a>", "https://example.test/", nullptr) == PrStatus_Ok);
+    fetcher.settle(prHtmlPageAgent(page));
+    CHECK(accept == "image/webp,image/apng,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5");
+    prHtmlPageDestroy(page);
+    prImageCodecSetDestroy(images);
+    prCompressCodecSetDestroy(compress);
+}
+
 TEST_CASE("a document without an icon link has the favicon of its HTTP origin, and none elsewhere") {
     CHECK(iconUrl(nullptr, "<p>no icon", "https://example.test:8443/a/b?c") == "https://example.test:8443/favicon.ico");
     CHECK(iconUrl(nullptr, "<p>no icon", "http://example.test/") == "http://example.test/favicon.ico");
@@ -1631,11 +1901,11 @@ TEST_CASE("a document without an icon link has the favicon of its HTTP origin, a
 }
 
 TEST_CASE("an iframe's document has the URL that its source redirected to, with the fragment it asked for") {
-    TestFetcher fetcher;
+    TestFetcher fetcher{manualClock()};
     fetcher.answer = [&](PrFetchInterceptRequest* request) {
         fetcher.respondTo(request, "<p>moved", 200, "text/html", "https://other.test/moved.html");
     };
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.fetcher = fetcher.fetcher;
     PrHtmlPage* page = prHtmlPageCreate(&host);
     REQUIRE(prHtmlPageLoad(page, "<iframe src=start.html#part></iframe>", "https://example.test/", nullptr) ==
@@ -1652,11 +1922,11 @@ TEST_CASE("an iframe's document has the URL that its source redirected to, with 
 }
 
 TEST_CASE("an iframe of another origin navigates the page around it only once the user activated it") {
-    TestFetcher fetcher;
+    TestFetcher fetcher{manualClock()};
     fetcher.answer = [&](PrFetchInterceptRequest* request) {
         fetcher.respondTo(request, "<p>frame", 200, "text/html", "https://other.test/frame.html");
     };
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.fetcher = fetcher.fetcher;
     PrHtmlPage* page = prHtmlPageCreate(&host);
     REQUIRE(prHtmlPageLoad(page, "<iframe src=frame.html></iframe>", "https://example.test/", nullptr) == PrStatus_Ok);
@@ -1675,8 +1945,8 @@ TEST_CASE("an iframe of another origin navigates the page around it only once th
 }
 
 TEST_CASE("a sandboxed iframe navigates the page around it only as its sandbox allows") {
-    TestFetcher fetcher;
-    PrHtmlHost host = prHtmlHostDefault();
+    TestFetcher fetcher{manualClock()};
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.fetcher = fetcher.fetcher;
     PrHtmlPage* page = prHtmlPageCreate(&host);
     REQUIRE(prHtmlPageLoad(page, "<iframe sandbox srcdoc=a></iframe><iframe sandbox=allow-top-navigation srcdoc=b>"
@@ -1702,8 +1972,8 @@ TEST_CASE("a sandboxed iframe navigates the page around it only as its sandbox a
 }
 
 TEST_CASE("the window of a frame whose page navigated away names no parent, and the page is destroyed with it") {
-    TestFetcher fetcher;
-    PrHtmlHost host = prHtmlHostDefault();
+    TestFetcher fetcher{manualClock()};
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.fetcher = fetcher.fetcher;
     PrHtmlPage* page = prHtmlPageCreate(&host);
     REQUIRE(prHtmlPageLoad(page, "<iframe srcdoc=a></iframe><iframe></iframe>", "https://example.test/", nullptr) ==
@@ -1726,8 +1996,8 @@ TEST_CASE("the window of a frame whose page navigated away names no parent, and 
 
 TEST_CASE("a sandboxed iframe opens a new browsing context only if its sandbox allows popups") {
     PopupHost opened;
-    TestFetcher fetcher;
-    PrHtmlHost host = prHtmlHostDefault();
+    TestFetcher fetcher{manualClock()};
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.context = &opened;
     host.fetcher = fetcher.fetcher;
     host.openWindow = PopupHost::open;
@@ -1757,8 +2027,8 @@ TEST_CASE("a sandboxed iframe opens a new browsing context only if its sandbox a
 }
 
 TEST_CASE("document.domain sets a suffix of the host, which makes windows of two origins same origin-domain") {
-    TestFetcher fetcher;
-    PrHtmlHost host = prHtmlHostDefault();
+    TestFetcher fetcher{manualClock()};
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.fetcher = fetcher.fetcher;
     PrHtmlPage* page = prHtmlPageCreate(&host);
     REQUIRE(prHtmlPageLoad(page, "<iframe></iframe>", "https://www.example.test/", nullptr) == PrStatus_Ok);
@@ -1806,7 +2076,7 @@ TEST_CASE("document.domain sets a suffix of the host, which makes windows of two
 }
 
 TEST_CASE("details elements that share a name are open one at a time") {
-    PrHtmlPage* page = prHtmlPageCreate(nullptr);
+    PrHtmlPage* page = prHtmlPageCreate(defaultHost());
     REQUIRE(prHtmlPageLoad(page, "<details id=a name=g open></details><details id=b name=g></details>"
         "<details id=c name=other open></details><details id=d open></details>", "https://example.test/",
         nullptr) == PrStatus_Ok);
@@ -1838,7 +2108,7 @@ TEST_CASE("details elements that share a name are open one at a time") {
 }
 
 TEST_CASE("a click on a details element's summary opens and closes it, and each change fires one toggle") {
-    PrHtmlPage* page = prHtmlPageCreate(nullptr);
+    PrHtmlPage* page = prHtmlPageCreate(defaultHost());
     REQUIRE(prHtmlPageLoad(page, "<details id=d><summary id=s>More</summary><summary id=other>Not</summary>"
         "<p>Body</p></details>", "https://example.test/", nullptr) == PrStatus_Ok);
     PrHtmlWindow* window = prHtmlPageWindow(page);
@@ -1890,7 +2160,7 @@ TEST_CASE("a text type loads as a text document, whose pre holds the text withou
     constexpr PrStringView kTypes[] = {"text/plain", "text/css", "application/json", "text/javascript", "text/vtt"};
     for (PrStringView type : kTypes) {
         CAPTURE(String(type));
-        PrHtmlPage* page = prHtmlPageCreate(nullptr);
+        PrHtmlPage* page = prHtmlPageCreate(defaultHost());
         PrHtmlResponseHeaders headers{.contentType = type};
         REQUIRE(prHtmlPageLoad(page, "<b>a</b> &amp;\n", "https://example.test/a", &headers) == PrStatus_Ok);
         PrRawString html = prRawStringNull();
@@ -1903,14 +2173,14 @@ TEST_CASE("a text type loads as a text document, whose pre holds the text withou
 }
 
 TEST_CASE("a type that the engine does not render leaves the document in place, for a load and for an iframe") {
-    TestFetcher fetcher;
+    TestFetcher fetcher{manualClock()};
     fetcher.answer = [&](PrFetchInterceptRequest* request) {
-        fetcher.respondTo(request, "%PDF-1.4", 200, "application/pdf");
+        fetcher.respondTo(request, "PK\x03\x04", 200, "application/zip");
     };
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.fetcher = fetcher.fetcher;
     PrHtmlPage* page = prHtmlPageCreate(&host);
-    REQUIRE(prHtmlPageLoad(page, "<iframe src=doc.pdf></iframe>", "https://example.test/", nullptr) == PrStatus_Ok);
+    REQUIRE(prHtmlPageLoad(page, "<iframe src=doc.zip></iframe>", "https://example.test/", nullptr) == PrStatus_Ok);
     fetcher.settle(prHtmlPageAgent(page));
     PrHtmlWindow* frame = prHtmlWindowFrame(prHtmlPageWindow(page), 0);
     REQUIRE(frame != nullptr);
@@ -1918,8 +2188,8 @@ TEST_CASE("a type that the engine does not render leaves the document in place, 
     CHECK(prRawStringView(&url) == "about:blank");
     prRawStringReset(&url);
     PrDomDocument* document = prHtmlWindowDocument(prHtmlPageWindow(page));
-    PrHtmlResponseHeaders headers{.contentType = "application/pdf"};
-    CHECK(prHtmlPageLoad(page, "%PDF-1.4", "https://example.test/doc.pdf", &headers) == PrStatus_NotSupported);
+    PrHtmlResponseHeaders headers{.contentType = "application/zip"};
+    CHECK(prHtmlPageLoad(page, "PK\x03\x04", "https://example.test/doc.zip", &headers) == PrStatus_NotSupported);
     CHECK(prHtmlWindowDocument(prHtmlPageWindow(page)) == document);
     prHtmlPageDestroy(page);
 }
@@ -1944,7 +2214,7 @@ TEST_CASE("a navigation's response without a type has the type that its bytes ar
     for (const Case& c : kCases) {
         CAPTURE(String(c.body));
         CAPTURE(String(c.options));
-        TestFetcher fetcher;
+        TestFetcher fetcher{manualClock()};
         fetcher.answer = [&](PrFetchInterceptRequest* request) {
             PrFetchHeader headers[2];
             uint32_t count = 0;
@@ -1959,7 +2229,7 @@ TEST_CASE("a navigation's response without a type has the type that its bytes ar
                 .body = prStringBytes(c.body),
             });
         };
-        PrHtmlHost host = prHtmlHostDefault();
+        PrHtmlHost host = prHtmlHostDefault(manualClock());
         host.fetcher = fetcher.fetcher;
         PrHtmlPage* page = prHtmlPageCreate(&host);
         REQUIRE(prHtmlPageNavigate(page, "https://example.test/resource") == PrStatus_Ok);
@@ -1978,14 +2248,14 @@ TEST_CASE("a navigation's response without a type has the type that its bytes ar
 }
 
 TEST_CASE("an iframe's source without a type has the type that its bytes are sniffed as") {
-    TestFetcher fetcher;
+    TestFetcher fetcher{manualClock()};
     fetcher.answer = [&](PrFetchInterceptRequest* request) {
         if (prStringEndsWith(TestFetcher::urlOf(request), "/text"))
             fetcher.respondTo(request, "plain words");
         else
             fetcher.respondTo(request, "\x01\x02\x03");
     };
-    PrHtmlHost host = prHtmlHostDefault();
+    PrHtmlHost host = prHtmlHostDefault(manualClock());
     host.fetcher = fetcher.fetcher;
     PrHtmlPage* page = prHtmlPageCreate(&host);
     REQUIRE(prHtmlPageLoad(page, "<iframe src=text></iframe><iframe src=binary></iframe>", "https://example.test/",

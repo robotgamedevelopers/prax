@@ -100,9 +100,10 @@ struct FragmentKeptKey {
 };
 
 // A layer that a frame keeps from build to build: the rendering of an area of a settled list (prDrawListIsSettled),
-// which one build of the frame draws and its later builds read. A list's id names its contents and is never reused, so
-// a kept layer is never invalidated. It is evicted after kKeptIdleBuilds builds of the frame without use, or least
-// recently used first once the frame's kept layers hold more than the budget.
+// which one build of the frame draws and its later builds read. A list's id names its commands and is never reused, and
+// a settled list samples no texture that animates, so a kept layer is never invalidated. It is evicted after
+// kKeptIdleBuilds builds of the frame without use, or least recently used first once the frame's kept layers hold more
+// than the budget.
 //
 // A kept layer belongs to the frame that drew it, and no other frame finds it. A frame is prepared again only once the
 // command buffer of its last build was submitted or cancelled, so each build reads only kept layers that a submitted
@@ -211,6 +212,8 @@ struct FragmentFrameStorage {
     RawArray<PrColor16> rampColors;
     RawArray<FragmentTexture> textures;
     RawArray<PrGpuTexture> hostTextures;
+    RawArray<FragmentYcbcr> ycbcrs;
+    RawArray<FragmentPlane> planes;
     RawArray<FragmentLayer> layers;
     RawArray<FragmentAtlas> atlases;
     RawArray<FragmentPass> passes;
@@ -270,6 +273,7 @@ struct FragmentTrimChange {
 // `textures` holds what they read, which one draw binds.
 struct FragmentClassRun {
     FragmentClass instanceClass;
+    bool adds;
     PrIRect bounds;
     uint32_t first;
     uint32_t last;
@@ -425,6 +429,7 @@ struct FragmentInk {
     uint32_t paint;             // the paint record's index plus one, or zero for the color alone
     bool reads;                 // true if its compositing reads the destination
     bool writes;                // true if it replaces the destination with no blending (FragmentInstanceFlag_Writes)
+    bool adds;                  // true if it adds to the destination (FragmentInstanceFlag_Adds)
 };
 
 // Returns the ink of the record and the premultiplied color. The record is added only if the color alone cannot paint

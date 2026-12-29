@@ -79,6 +79,7 @@ bool dispatchError(HtmlJsEngine* engine, PrJsRealm* realm, PrJsValue exception, 
         return true;
     PrHtmlErrorEventInit init = prHtmlErrorEventInitDefault();
     init.event.cancelable = true;
+    init.event.timeStamp = prClockNow(prJsRealmClock(realm));
     init.message = message;
     // The script and the line where the error was made.
     PrStringView filename = {};
@@ -206,6 +207,15 @@ void queueRejectionTask(HtmlJsEngine* engine, HtmlJsRealm* realm, PrHtmlWindow* 
     prHtmlWindowQueueTask(window, rejectionTaskRun, task, rejectionTaskDrop);
 }
 
+// Returns the engine's count of `agent` if a realm of the engine that is open runs on it, which then lives, or null.
+HtmlJsAgent* PR_NULLABLE countedAgent(HtmlJsEngine* engine, const PrDomAgent* PR_NULLABLE agent) {
+    for (uint32_t i = 0; i < engine->agents.count; ++i) {
+        if (engine->agents.data[i].agent == agent)
+            return &engine->agents.data[i];
+    }
+    return nullptr;
+}
+
 // HostPromiseRejectionTracker (html/#the-hostpromiserejectiontracker-implementation): a promise rejected with no
 // handler joins its window's promises about to be notified. One that gets a handler leaves them if it is still there,
 // and if it was notified about as outstanding, fires rejectionhandled in a task.
@@ -223,7 +233,8 @@ void trackRejection(void* PR_NULLABLE context, PrJsRealm* realm, PrJsObject* pro
             prJsWrapperSetInternal(global, kHtmlJsWindowRejected, prJsObjectValue(list));
         }
         prJsCollectionSet(list, prJsObjectValue(promise), reason);
-        engine->rejected = true;
+        if (HtmlJsAgent* counted = countedAgent(engine, owner->agent))
+            counted->rejected = true;
         return;
     }
     // A promise about to be notified leaves the list.
@@ -233,6 +244,7 @@ void trackRejection(void* PR_NULLABLE context, PrJsRealm* realm, PrJsObject* pro
     if (outstanding == nullptr || !prJsCollectionDelete(outstanding, prJsObjectValue(promise)))
         return;
     PrDomEventInit init = prDomEventInitDefault();
+    init.timeStamp = prClockNow(prJsRealmClock(realm));
     PrJsObject* event = rejectionEvent(engine, realm, "rejectionhandled", &init, prJsObjectValue(promise), reason);
     queueRejectionTask(engine, owner, window, prJsObjectValue(event));
 }
@@ -250,6 +262,7 @@ void notifyRejected(HtmlJsEngine* engine, HtmlJsRealm* realm, PrHtmlWindow* wind
     while (prJsCollectionTakeFirst(list, &promise, &reason)) {
         if (prJsPromiseIsHandled(prJsValueObject(promise)))
             continue;
+        init.timeStamp = prClockNow(prJsRealmClock(jsRealm));
         PrJsObject* event = rejectionEvent(engine, jsRealm, "unhandledrejection", &init, promise, reason);
         void* handle = prJsValueHandle(prJsObjectValue(event), &engine->classes[HtmlJsClass_PromiseRejectionEvent]);
         PrHtmlPromiseRejectionEvent* rejection = prHtmlPromiseRejectionEventQuery(static_cast<PrDomEvent*>(handle));
@@ -308,47 +321,126 @@ void queueRejections(HtmlJsEngine* engine, HtmlJsRealm* realm) {
         queueRejectionTask(engine, realm, window, prJsObjectValue(list));
 }
 
-// Tells the engine's windows that its microtasks run, or no longer do, which are then the currently running task.
-void performingMicrotasks(HtmlJsEngine* engine, bool performing) {
-    for (uint32_t i = 0; i < engine->contexts.count; ++i) {
-        HtmlJsContext* browsing = engine->contexts.data[i];
-        for (uint32_t j = 0; j < browsing->realms.count; ++j) {
-            if (PrHtmlWindow* window = htmlJsRealmWindow(browsing->realms.data[j]))
-                prHtmlWindowSetPerformingMicrotasks(window, performing);
+// Runs a job of the engine's heap, and reports the exception that it threw for its realm. A promise's job runs whatever
+// its realm's window has become (html/#hostenqueuepromisejob). The task that another job is has no window to run in
+// once its realm's window closes, and drops.
+void runJob(HtmlJsEngine* engine, PrJsJob* job) {
+    PrJsRealm* realm = prJsJobRealm(job);
+    HtmlJsRealm* owner = realm != nullptr ? htmlJsRealmOf(realm) : nullptr;
+    if (prJsJobKind(job) != PrJsJobKind_Promise && owner != nullptr && owner != engine->own && owner->page == nullptr) {
+        prJsJobDrop(job);
+        return;
+    }
+    prJsJobRun(job);
+    if (realm != nullptr && prJsExceptionPending(engine->heap) && !htmlJsReport(engine, realm))
+        engine->stopped = true;
+}
+
+// A job of a window's realm, as a microtask of the window's agent or a task of the window, which holds the job. The
+// job's realm lives while the job is queued, and with it the engine, until the heap goes.
+void queuedJobRun(void* PR_NULLABLE data) {
+    PrJsJob* job = static_cast<PrJsJob*>(data);
+    PrJsRealm* realm = prJsJobRealm(job);
+    if (realm == nullptr)
+        prJsJobDrop(job);
+    else
+        runJob(htmlJsRealmOf(realm)->engine, job);
+}
+
+void queuedJobDrop(void* PR_NULLABLE data) {
+    prJsJobDrop(static_cast<PrJsJob*>(data));
+}
+
+// The heap's queue of jobs (PrJsEnqueueJobFn). A promise's job is a microtask of the agent that the realm runs on
+// (html/#hostenqueuepromisejob), which is the agent that runs any script that reaches the realm, even once its window
+// closes. Another job is a task of the realm's window on the JavaScript engine task source
+// (html/#hostenqueuegenericjob, html/#hostenqueuefinalizationregistrycleanupjob). The engine's checkpoint runs the
+// others: those of its own realm, and of a realm whose agent no open window of the engine runs on, which may be gone.
+void enqueueJob(void* PR_NULLABLE context, PrJsJob* job) {
+    HtmlJsEngine* engine = static_cast<HtmlJsEngine*>(context);
+    HtmlJsRealm* owner = htmlJsRealmOf(prJsJobRealm(job));
+    if (owner == nullptr)
+        engine->jobs.push(job);
+    else if (prJsJobKind(job) == PrJsJobKind_Promise && countedAgent(engine, owner->agent) != nullptr)
+        prDomAgentQueueMicrotask(owner->agent, queuedJobRun, queuedJobDrop, job);
+    else if (prJsJobKind(job) != PrJsJobKind_Promise && owner->page != nullptr)
+        prHtmlWindowQueueTask(prHtmlPageWindow(owner->page), queuedJobRun, job, queuedJobDrop);
+    else
+        engine->jobs.push(job);
+}
+
+// Runs the jobs of realms on no agent's event loop, and those that they queue, oldest first.
+void runEngineJobs(HtmlJsEngine* engine) {
+    while (engine->jobsHead != engine->jobs.count) {
+        PrJsJob* job = engine->jobs.data[engine->jobsHead++];
+        if (engine->jobsHead == engine->jobs.count) {
+            engine->jobs.clear();
+            engine->jobsHead = 0;
         }
+        runJob(engine, job);
     }
 }
 
-// Performs a microtask checkpoint (html/#perform-a-microtask-checkpoint), and then queues a task for each window that
-// it left rejected promises to notify about. An exception that a job throws is reported for the realm that the job runs
-// in. Returns false if one stopped script.
-bool checkpoint(HtmlJsEngine* engine) {
-    // Script that runs script, as a script element that it inserts does, checkpoints once the outermost one ends
-    // (html/#clean-up-after-running-script), and a checkpoint that a job's callback ends is the one running.
-    if (prJsHeapScriptRunning(engine->heap) || engine->checkpointing || engine->reporting != 0)
-        return true;
-    bool ok = true;
-    if (prJsHeapJobsQueued(engine->heap)) {
+// Ends a checkpoint of no agent, or of `agent`, one of the engine's: runs the jobs of realms on no agent, queues a task
+// for each window of the agent that the checkpoint left rejected promises to notify about, and clears the kept objects
+// (html/#perform-a-microtask-checkpoint).
+void endCheckpoint(HtmlJsEngine* engine, PrDomAgent* PR_NULLABLE agent) {
+    if (!engine->checkpointing) {
         engine->checkpointing = true;
-        performingMicrotasks(engine, true);
-        PrJsRealm* realm = nullptr;
-        while (prJsHeapRunJob(engine->heap, &realm)) {
-            if (prJsExceptionPending(engine->heap))
-                ok = htmlJsReport(engine, realm) && ok;
-        }
-        performingMicrotasks(engine, false);
+        runEngineJobs(engine);
         engine->checkpointing = false;
     }
-    if (engine->rejected) {
-        engine->rejected = false;
+    HtmlJsAgent* counted = countedAgent(engine, agent);
+    if (counted != nullptr && counted->rejected) {
+        counted->rejected = false;
         for (uint32_t i = 0; i < engine->contexts.count; ++i) {
             HtmlJsContext* browsing = engine->contexts.data[i];
-            for (uint32_t j = 0; j < browsing->realms.count; ++j)
-                queueRejections(engine, browsing->realms.data[j]);
+            for (uint32_t j = 0; j < browsing->realms.count; ++j) {
+                if (browsing->realms.data[j]->agent == agent)
+                    queueRejections(engine, browsing->realms.data[j]);
+            }
         }
     }
     prJsHeapClearKeptObjects(engine->heap);
-    return ok;
+}
+
+// The engine's step of its agents' checkpoints (PrDomAgentScript).
+void agentCheckpointed(void* PR_NULLABLE context, PrDomAgent* agent) {
+    endCheckpoint(static_cast<HtmlJsEngine*>(context), agent);
+}
+
+// Whether the engine's script runs on its agents (PrDomAgentScript): their checkpoints wait for it.
+bool scriptRunning(void* PR_NULLABLE context) {
+    return prJsHeapScriptRunning(static_cast<HtmlJsEngine*>(context)->heap);
+}
+
+// Cleans up after running script (html/#clean-up-after-running-script), once the execution context stack is empty:
+// performs a microtask checkpoint of each agent that the engine's realms run on, or with none, runs the jobs of the
+// engine's own realm. An agent on which another engine's script runs has a stack that is not empty, and that engine's
+// cleanup performs its checkpoint. A checkpoint that is running, as one whose microtask ran a callback is, ends itself.
+void checkpoint(HtmlJsEngine* engine) {
+    // An exception's report comes before the cleanup of its script.
+    if (prJsHeapScriptRunning(engine->heap) || engine->reporting != 0)
+        return;
+    // A checkpoint may add or remove agents, as a job that opens or closes a window does, so each pass finds the next
+    // agent among those that the engine counts after the last checkpoint.
+    RawArray<PrDomAgent* PR_NONNULL> done;
+    for (;;) {
+        PrDomAgent* next = nullptr;
+        for (uint32_t i = 0; i < engine->agents.count && next == nullptr; ++i) {
+            PrDomAgent* agent = engine->agents.data[i].agent;
+            if (!done.contains(agent))
+                next = agent;
+        }
+        if (next == nullptr)
+            break;
+        done.push(next);
+        if (!prDomAgentScriptRunning(next))
+            prDomAgentPerformMicrotaskCheckpoint(next);
+    }
+    done.reset();
+    if (engine->agents.count == 0)
+        endCheckpoint(engine, nullptr);
 }
 
 void checkpointHook(void* PR_NULLABLE context) {
@@ -364,7 +456,8 @@ void addAgent(HtmlJsEngine* engine, PrDomAgent* agent) {
         }
     }
     engine->agents.push({.agent = agent, .realms = 1});
-    prDomAgentAddCheckpoint(agent, checkpointHook, engine);
+    PrDomAgentScript script{.running = scriptRunning, .checkpointed = agentCheckpointed, .context = engine};
+    prDomAgentAddScript(agent, &script);
 }
 
 // Stops counting a realm that ran on `agent`, and removes the engine's checkpoint from the agent with its last realm.
@@ -374,7 +467,7 @@ void removeAgent(HtmlJsEngine* engine, PrDomAgent* agent) {
         if (counted.agent != agent)
             continue;
         if (--counted.realms == 0) {
-            prDomAgentRemoveCheckpoint(agent, checkpointHook, engine);
+            prDomAgentRemoveScript(agent, engine);
             engine->agents.erase(i);
         }
         return;
@@ -391,13 +484,10 @@ bool run(HtmlJsEngine* engine, PrJsRealm* realm, PrStringView source, PrStringVi
     return ok;
 }
 
-// The current time that a realm's dates read: its window's (prHtmlWindowCurrentTime), or the system's for a realm
-// without a page.
-double realmClock(void* PR_NULLABLE context) {
-    HtmlJsRealm* realm = static_cast<HtmlJsRealm*>(context);
-    if (realm->page == nullptr)
-        return prTimeSystemToUnixMilliseconds(prTimeSystemNow());
-    return prHtmlWindowCurrentTime(prHtmlPageWindow(realm->page));
+// The clock that a realm's clock reads now: its window's, or the engine's for a realm without a window.
+const PrClock* realmClockNow(const PrClock* clock) {
+    const HtmlJsRealm* realm = static_cast<const HtmlJsRealmClock*>(clock)->realm;
+    return realm->page != nullptr ? prHtmlPageClock(realm->page) : realm->engine->desc.clock;
 }
 
 // The API base URL of a realm's window (html/#api-base-url): its document's base URL. The engine's own realm has none.
@@ -492,14 +582,26 @@ void realmFreed(void* PR_NULLABLE context) {
     realmFree(static_cast<HtmlJsRealm*>(context));
 }
 
+// The times of a realm's global (PrDomJsTimeFromClockFn): its window's, or for a global that is not a window, from the
+// realm's creation.
+double realmTimeFromClock(void* PR_NULLABLE context, PrClockTime time) {
+    HtmlJsRealm* realm = static_cast<HtmlJsRealm*>(context);
+    if (PrHtmlWindow* window = htmlJsRealmWindow(realm))
+        return prHtmlPerformanceTimeFromClock(prHtmlWindowPerformance(window), time);
+    return prHtmlRelativeCoarseTime(realm->created, time);
+}
+
 // Creates a realm with the bindings that every realm has, those of a secure context only if `secure`.
 HtmlJsRealm* realmCreate(HtmlJsEngine* engine, bool secure) {
     HtmlJsRealm* realm = allocZeroed<HtmlJsRealm>();
     realm->engine = engine;
+    realm->clock.destroyFn = [](PrClock*) {};
+    realm->clock.nowFn = [](const PrClock* clock) { return prClockNow(realmClockNow(clock)); };
+    realm->clock.systemNowFn = [](const PrClock* clock) { return prClockSystemNow(realmClockNow(clock)); };
+    realm->clock.realm = realm;
     const PrJsRealmDesc desc = {
         .insecure = !secure,
-        .clockFn = realmClock,
-        .clockContext = realm,
+        .clock = &realm->clock,
         .hostContext = realm,
         .freedFn = realmFreed,
     };
@@ -509,7 +611,8 @@ HtmlJsRealm* realmCreate(HtmlJsEngine* engine, bool secure) {
     realm->console = htmlJsConsoleDefine(realm->realm, printer);
     prCharsetJsBind(realm->realm);
     prUrlJsBind(realm->realm);
-    realm->dom = prDomJsCreate(realm->realm, nullptr);
+    realm->created = prClockNow(&realm->clock);
+    realm->dom = prDomJsCreate(realm->realm, nullptr, realmTimeFromClock, realm);
     PrFetchJsDesc fetch = {.dom = realm->dom, .baseUrl = realmBaseUrl, .formData = htmlJsFormDataBody, .context = realm};
     realm->fetch = prFetchJsCreate(&fetch);
     prWasmJsBind(realm->realm);
@@ -831,7 +934,7 @@ void signalTimeoutInvoke(void* PR_NULLABLE context) {
     PrJsHeap* heap = prJsRealmHeap(timeout->realm);
     uint32_t scope = prJsScopeBegin(heap);
     PrJsValue error = prWebIdlJsDomException(timeout->realm, "TimeoutError", "The signal timed out");
-    prDomAbortSignalSignalAbort(timeout->signal, &error);
+    prDomAbortSignalSignalAbort(timeout->signal, &error, prClockNow(prJsRealmClock(timeout->realm)));
     prJsScopeEnd(heap, scope);
 }
 
@@ -971,7 +1074,7 @@ bool windowCancelAnimationFrame(void* PR_NULLABLE context, PrJsCall* call) {
 // IdleDeadline (requestidlecallback/#the-idledeadline-interface), which holds its window, whose clock it reads.
 struct IdleDeadline {
     PrHtmlWindow* window;
-    double deadline;
+    PrClockTime deadline;
     bool didTimeout;
 };
 
@@ -1011,7 +1114,7 @@ constexpr PrJsMember kIdleDeadlineMembers[] = {
 
 // Calls an idle request's function with an IdleDeadline of the period
 // (requestidlecallback/#invoke-idle-callbacks-algorithm).
-void idleInvoke(void* PR_NULLABLE context, double end, bool didTimeout) {
+void idleInvoke(void* PR_NULLABLE context, PrClockTime end, bool didTimeout) {
     Callback* idle = static_cast<Callback*>(context);
     if (!idle->liveness->alive)
         return;
@@ -1344,6 +1447,14 @@ PrStatus elementSetInnerHtml(PrDomElement* element, PrStringView markup) {
     return prHtmlSetInnerHtml(prDomElementAsNode(element), markup);
 }
 
+PrStatus elementSetHtmlUnsafe(PrDomElement* element, PrStringView markup) {
+    return prHtmlSetHtmlUnsafe(prDomElementAsNode(element), markup);
+}
+
+PrStatus shadowRootSetHtmlUnsafe(PrDomShadowRoot* shadow, PrStringView markup) {
+    return prHtmlSetHtmlUnsafe(prDomShadowRootAsNode(shadow), markup);
+}
+
 PrStatus elementInsertAdjacentHtml(PrDomElement* element, PrStringView where, PrStringView markup) {
     PrDomInsertPosition position = 0;
     PrStatus status = prDomInsertPositionParse(where, &position);
@@ -1410,6 +1521,7 @@ constexpr PrJsMember kElementMembers[] = {
         jsBindSetter<prHtmlSetOuterHtml, ElementTraits, idl::NullToEmptyString>),
     jsOperation("insertAdjacentHTML", 2,
         jsBind<elementInsertAdjacentHtml, JsUndefined, ElementTraits, idl::DomString, idl::DomString>),
+    jsOperation("setHTMLUnsafe", 1, jsBind<elementSetHtmlUnsafe, JsUndefined, ElementTraits, idl::DomString>),
     jsOperation("setPointerCapture", 1, jsBind<prHtmlElementSetPointerCapture, JsUndefined, ElementTraits, idl::Long>),
     jsOperation("releasePointerCapture", 1,
         jsBind<prHtmlElementReleasePointerCapture, JsUndefined, ElementTraits, idl::Long>),
@@ -1419,6 +1531,7 @@ constexpr PrJsMember kElementMembers[] = {
 constexpr PrJsMember kShadowRootMembers[] = {
     jsAttribute("innerHTML", jsBind<shadowRootInnerHtml, idl::DomString, ShadowRootTraits>,
         jsBindSetter<shadowRootSetInnerHtml, ShadowRootTraits, idl::NullToEmptyString>),
+    jsOperation("setHTMLUnsafe", 1, jsBind<shadowRootSetHtmlUnsafe, JsUndefined, ShadowRootTraits, idl::DomString>),
 };
 
 // A DOMParser has no state. It parses on behalf of the document of its realm's window.
@@ -1805,6 +1918,10 @@ const PrJsHostClass* PR_NULLABLE eventClassOf(void* PR_NULLABLE context, PrDomEv
         return &engine->classes[HtmlJsClass_PopStateEvent];
     if (prHtmlHashChangeEventQuery(event) != nullptr)
         return &engine->classes[HtmlJsClass_HashChangeEvent];
+    if (prHtmlPageTransitionEventQuery(event) != nullptr)
+        return &engine->classes[HtmlJsClass_PageTransitionEvent];
+    if (prHtmlBeforeUnloadEventQuery(event) != nullptr)
+        return &engine->classes[HtmlJsClass_BeforeUnloadEvent];
     if (prHtmlSubmitEventQuery(event) != nullptr)
         return &engine->classes[HtmlJsClass_SubmitEvent];
     if (prHtmlFormDataEventQuery(event) != nullptr)
@@ -2127,15 +2244,6 @@ bool compile(void* context, PrHtmlPage*, PrDomEventTarget* target, PrDomElement*
     return ok;
 }
 
-// Queues the job in the realm of the context's current window, unless the context has none, or no engine.
-bool microtask(void* context, PrHtmlPage*, void (*job)(void* data), void (*drop)(void* data), void* data) {
-    HtmlJsContext* browsing = contextOf(context);
-    if (browsing->engine == nullptr || browsing->realms.count == 0)
-        return false;
-    prJsRealmEnqueueJob(browsing->realms.data[browsing->realms.count - 1]->realm, job, drop, data);
-    return true;
-}
-
 PrHtmlHost engineHost(HtmlJsEngine* engine, const PrHtmlHost* host, bool scripting);
 
 // An iframe's browsing context gets the host that the wrapped host gives it, if it gives one, wrapped by the engine in
@@ -2195,9 +2303,15 @@ PrRawString xhrSerializeDocument(void* PR_NULLABLE, PrDomDocument* document) {
     return out;
 }
 
+// The time now on the clock of the window that is a request's client, which its events carry.
+PrClockTime xhrNow(void* PR_NULLABLE context) {
+    return prClockNow(prHtmlWindowClock(static_cast<PrHtmlWindow*>(context)));
+}
+
 PrXhrClient xhrClient(PrHtmlWindow* window) {
     return {
         .context = window,
+        .now = xhrNow,
         .baseUrl = xhrBaseUrl,
         .fetch = xhrFetch,
         .cancelFetch = xhrCancelFetch,
@@ -2266,9 +2380,9 @@ void closed(void* context, PrHtmlPage* page) {
 
 // The host's members that the engine passes on, with the host's own context.
 
-void documentCommitted(void* context, PrHtmlPage* page) {
+void documentCommitted(void* context, PrHtmlPage* page, bool replaces) {
     const PrHtmlHost& host = contextOf(context)->host;
-    host.documentCommitted(host.context, page);
+    host.documentCommitted(host.context, page, replaces);
 }
 
 // The page's window closes, and the engine releases its realm, which runs nothing more and stops counting on its agent.
@@ -2364,16 +2478,6 @@ void loaded(void* context, PrHtmlPage* page, PrStatus status) {
     host.loaded(host.context, page, status);
 }
 
-double now(void* context) {
-    const PrHtmlHost& host = contextOf(context)->host;
-    return host.now(host.context);
-}
-
-double wallNow(void* context) {
-    const PrHtmlHost& host = contextOf(context)->host;
-    return host.wallNow(host.context);
-}
-
 void rendered(void* context, PrHtmlPage* page) {
     const PrHtmlHost& host = contextOf(context)->host;
     host.rendered(host.context, page);
@@ -2393,7 +2497,6 @@ PrHtmlHost engineHost(HtmlJsEngine* engine, const PrHtmlHost* host, bool scripti
     result.parseModule = scripting ? parseModule : nullptr;
     result.compile = scripting ? compile : nullptr;
     result.evaluate = scripting ? evaluate : nullptr;
-    result.microtask = microtask;
     result.windowOpened = windowOpened;
     result.closed = closed;
     result.frame = frame;
@@ -2404,8 +2507,6 @@ PrHtmlHost engineHost(HtmlJsEngine* engine, const PrHtmlHost* host, bool scripti
     result.closeWindow = host->closeWindow != nullptr ? closeWindow : nullptr;
     result.loaded = host->loaded != nullptr ? loaded : nullptr;
     result.elementState = host->elementState != nullptr ? elementState : nullptr;
-    result.now = host->now != nullptr ? now : nullptr;
-    result.wallNow = host->wallNow != nullptr ? wallNow : nullptr;
     result.rendered = host->rendered != nullptr ? rendered : nullptr;
     return result;
 }
@@ -2586,8 +2687,9 @@ struct PrHtmlJsEngine : HtmlJsEngine {};
 PrHtmlJsEngine* prHtmlJsEngineCreate(const PrHtmlJsEngineDesc* desc) {
     PrHtmlJsEngine* engine = allocZeroed<PrHtmlJsEngine>();
     engine->desc = *desc;
-    engine->heap = prJsHeapCreate();
+    engine->heap = prJsHeapCreate(desc->clock);
     prJsHeapSetRejectionTracker(engine->heap, trackRejection, engine);
+    prJsHeapSetEnqueueJobFn(engine->heap, enqueueJob, engine);
     // Each callback that the user agent runs, a listener's or an observer's, ends in a checkpoint
     // (html/#clean-up-after-running-a-callback).
     prJsHeapSetScriptEndFn(engine->heap, checkpointHook, engine);
@@ -2619,6 +2721,8 @@ PrHtmlJsEngine* prHtmlJsEngineCreate(const PrHtmlJsEngineDesc* desc) {
         {HtmlJsClass_ErrorEvent, "ErrorEvent", &kDomJsEventClass},
         {HtmlJsClass_PopStateEvent, "PopStateEvent", &kDomJsEventClass},
         {HtmlJsClass_HashChangeEvent, "HashChangeEvent", &kDomJsEventClass},
+        {HtmlJsClass_PageTransitionEvent, "PageTransitionEvent", &kDomJsEventClass},
+        {HtmlJsClass_BeforeUnloadEvent, "BeforeUnloadEvent", &kDomJsEventClass},
         {HtmlJsClass_SubmitEvent, "SubmitEvent", &kDomJsEventClass},
         {HtmlJsClass_FormDataEvent, "FormDataEvent", &kDomJsEventClass},
         {HtmlJsClass_ToggleEvent, "ToggleEvent", &kDomJsEventClass},
@@ -2652,8 +2756,11 @@ void prHtmlJsEngineDestroy(PrHtmlJsEngine* PR_NULLABLE engine) {
         return;
     engine->liveness->alive = false;
     prJsHeapSetScriptEndFn(engine->heap, nullptr, nullptr);
+    for (uint32_t i = engine->jobsHead; i < engine->jobs.count; ++i)
+        prJsJobDrop(engine->jobs.data[i]);
+    engine->jobs.reset();
     for (uint32_t i = 0; i < engine->agents.count; ++i)
-        prDomAgentRemoveCheckpoint(engine->agents.data[i].agent, checkpointHook, engine);
+        prDomAgentRemoveScript(engine->agents.data[i].agent, engine);
     engine->agents.reset();
     // A fetch that has not been answered lets its promise go with the heap, and is freed once its client answers.
     for (uint32_t i = 0; i < engine->fetches.count; ++i) {
@@ -2708,7 +2815,10 @@ PrHtmlHost prHtmlJsEngineHost(PrHtmlJsEngine* engine, const PrHtmlHost* host, bo
 }
 
 bool prHtmlJsEngineCheckpoint(PrHtmlJsEngine* engine) {
-    return checkpoint(engine);
+    checkpoint(engine);
+    bool ok = !engine->stopped;
+    engine->stopped = false;
+    return ok;
 }
 
 bool prHtmlJsEngineRun(PrHtmlJsEngine* engine, PrJsRealm* realm, PrStringView source, PrStringView url) {

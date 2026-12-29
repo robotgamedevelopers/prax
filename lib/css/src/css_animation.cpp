@@ -12,7 +12,9 @@
 #include "pr/mem.h"
 
 #include "css/src/css_color_value.h"
+#include "css/src/css_cross_fade.h"
 #include "css/src/css_keyword.h"
+#include "css/src/css_match.h"
 #include "css/src/css_math.h"
 #include "css/src/css_shape.h"
 #include "css/src/css_style.h"
@@ -39,10 +41,16 @@ uint32_t functionArguments(CssValueRun run, double* numbers, uint32_t capacity, 
     return count;
 }
 
+// Returns true if `property` is in the property set `set`. PrCssProperty_Count stands for a value of no property, a
+// registered custom property's, which is in no set: no rule of a property applies to it.
+bool inSet(const uint64_t* set, PrCssProperty property) {
+    return property < PrCssProperty_Count && bitsetTest(set, property);
+}
+
 // Returns true if a number of `property` that an animation combines may be negative: if a number that the property's
 // grammar takes has no lower bound of zero or more.
 bool allowsNegative(PrCssProperty property) {
-    return !bitsetTest(kCssPropertyNonNegative, property);
+    return !inSet(kCssPropertyNonNegative, property);
 }
 
 // Returns true if `property` takes an <opacity-value>, which is clamped to [0, 1]
@@ -872,7 +880,8 @@ void addFunctionValue(CssValuePool* out, PrCssKeyword name, const CssValueNode* 
 }
 
 // Appends the functions of `list` as the CSS functions of their primitives (css-transforms-2/#transform-primitives), or
-// none for the empty list. No function of the list translates by a fraction of the reference box.
+// none for the empty list, each in its 2D form if it is 2D. No function of the list translates by a fraction of the
+// reference box.
 void addTransformList(CssValuePool* out, const PrLayoutTransformList& list) {
     if (list.count == 0) {
         cssValuePoolAdd(out, cssKeywordValue(PrCssKeyword_None));
@@ -889,15 +898,23 @@ void addTransformList(CssValuePool* out, const PrLayoutTransformList& list) {
         switch (f.kind) {
             case PrLayoutTransformKind_Translate: {
                 const CssValueNode arguments[] = {px(v[0]), px(v[1]), px(v[2])};
-                addFunctionValue(out, PrCssKeyword_Translate3d, arguments, 3);
+                bool flat = v[2] == 0;
+                addFunctionValue(out, flat ? PrCssKeyword_Translate : PrCssKeyword_Translate3d, arguments, flat ? 2 : 3);
                 break;
             }
             case PrLayoutTransformKind_Scale: {
                 const CssValueNode arguments[] = {number(v[0]), number(v[1]), number(v[2])};
-                addFunctionValue(out, PrCssKeyword_Scale3d, arguments, 3);
+                bool flat = v[2] == 1;
+                addFunctionValue(out, flat ? PrCssKeyword_Scale : PrCssKeyword_Scale3d, arguments, flat ? 2 : 3);
                 break;
             }
             case PrLayoutTransformKind_Rotate: {
+                // A rotation about the z axis is a 2D rotation.
+                if (v[0] == 0 && v[1] == 0 && v[2] > 0) {
+                    const CssValueNode argument = degrees(v[3]);
+                    addFunctionValue(out, PrCssKeyword_Rotate, &argument, 1);
+                    break;
+                }
                 const CssValueNode arguments[] = {number(v[0]), number(v[1]), number(v[2]), degrees(v[3])};
                 addFunctionValue(out, PrCssKeyword_Rotate3d, arguments, 4);
                 break;
@@ -913,6 +930,16 @@ void addTransformList(CssValuePool* out, const PrLayoutTransformList& list) {
                 break;
             }
             default: {
+                // The values are matrix3d()'s arguments, column by column. A 2D matrix is matrix()'s six.
+                bool flat = v[2] == 0 && v[3] == 0 && v[6] == 0 && v[7] == 0 && v[8] == 0 && v[9] == 0 &&
+                    v[10] == 1 && v[11] == 0 && v[14] == 0 && v[15] == 1;
+                if (flat) {
+                    const CssValueNode arguments[] = {
+                        number(v[0]), number(v[1]), number(v[4]), number(v[5]), number(v[12]), number(v[13]),
+                    };
+                    addFunctionValue(out, PrCssKeyword_Matrix, arguments, 6);
+                    break;
+                }
                 CssValueNode arguments[16];
                 for (uint32_t k = 0; k < 16; ++k)
                     arguments[k] = number(v[k]);
@@ -1003,7 +1030,7 @@ uint32_t expandRepeaters(CssValueRun run, CssValuePool* out) {
 // returns true, if `property` animates as a repeatable list and the numbers differ (web-animations-1/#repeatable-list).
 // Returns false, and writes nothing, otherwise.
 bool repeatedLists(PrCssProperty property, CssValueRun a, CssValueRun b, CssValuePool* aOut, CssValuePool* bOut) {
-    if (!bitsetTest(kCssPropertyRepeatableList, property))
+    if (!inSet(kCssPropertyRepeatableList, property))
         return false;
     CssListItems x = cssListItems(a);
     CssListItems y = cssListItems(b);
@@ -1239,7 +1266,7 @@ void addWithoutCommas(CssValuePool* out, CssValueRun run) {
 // of a computed value (addCombined).
 bool reshapes(PrCssProperty property) {
     return takesSides(property) || takesPair(property) || property == PrCssProperty_Clip ||
-        cssTakesBasicShape(property);
+        cssTakesBasicShape(property) || cssOmitsRepetitions(property);
 }
 
 // Returns true if `run` holds a circle() or ellipse() whose radius is an extent keyword. Such a shape animates only
@@ -1274,7 +1301,7 @@ void addFullBasicShape(CssValuePool* out, PrCssProperty property, CssValueRun ru
 
 // Returns `run` in the form that combining reads. If that form differs from `run`, writes it to `scratch`. The form has
 // a value for each side of a property that takesSides, no commas in a clip, every inset and radius of a clip path's
-// inset(), and both radii of a corner.
+// inset(), both radii of a corner, and every repetition of a property whose value may omit some (cssOmitsRepetitions).
 CssValueRun normalized(PrCssProperty property, CssValueRun run, CssValuePool* scratch) {
     if (takesSides(property))
         addFourSides(scratch, run);
@@ -1284,6 +1311,8 @@ CssValueRun normalized(PrCssProperty property, CssValueRun run, CssValuePool* sc
         addFullBasicShape(scratch, property, run);
     else if (takesPair(property))
         addBothOfPair(scratch, run);
+    else if (cssOmitsRepetitions(property))
+        cssAddAllRepetitions(scratch, property, run);
     else
         return run;
     return cssValuePoolRun(scratch, CssValueSpan{0, scratch->values.count});
@@ -1291,7 +1320,8 @@ CssValueRun normalized(PrCssProperty property, CssValueRun run, CssValuePool* sc
 
 // Appends `run`, the result of combining, in the form of a computed value. A property that takesSides is written in its
 // fewest values, and a pair (takesPair) as one value if its two are equal. A clip path's inset() is written in its
-// fewest values, and a radius of its circle() or ellipse() that went below zero is clamped to zero.
+// fewest values, and a radius of its circle() or ellipse() that went below zero is clamped to zero. A value that may
+// omit repetitions omits those that a match would.
 void addCombined(CssValuePool* out, PrCssProperty property, CssValueRun run) {
     if (takesSides(property)) {
         addFewestSides(out, run);
@@ -1299,6 +1329,12 @@ void addCombined(CssValuePool* out, PrCssProperty property, CssValueRun run) {
     }
     if (takesPair(property)) {
         addFewestOfPair(out, run);
+        return;
+    }
+    if (cssOmitsRepetitions(property)) {
+        uint32_t start = out->values.count;
+        cssValuePoolAddRun(out, run);
+        cssOmitRepetitions(property, out, start);
         return;
     }
     if (!cssTakesBasicShape(property)) {
@@ -1439,8 +1475,10 @@ bool combineFilter(CssValuePool* out, CssValueRun a, CssValueRun b, double progr
         CssValueRun y = cssValueSubtree(b, k);
         CssColor cx{};
         CssColor cy{};
-        if (cssResolveColorComponents(x, 0, colors, &cx) && cssResolveColorComponents(y, 0, colors, &cy)) {
-            bool legacy = cssColorsAreLegacy(x.values, 0, x.count) && cssColorsAreLegacy(y.values, 0, y.count);
+        if (cssResolveColorCombining(x, 0, colors, &cx) && cssResolveColorCombining(y, 0, colors, &cy)) {
+            bool dark = cssUsesDarkScheme(colors.style, colors.environment);
+            bool legacy = cssColorsAreLegacy(x.values, 0, x.count, dark, CssLegacyMissing_Modern) &&
+                cssColorsAreLegacy(y.values, 0, y.count, dark, CssLegacyMissing_Modern);
             PrColorSpace space = legacy ? PrColorSpace_Srgb : PrColorSpace_Oklab;
             CssColor mixed{};
             if (sum) {
@@ -1456,9 +1494,9 @@ bool combineFilter(CssValuePool* out, CssValueRun a, CssValueRun b, double progr
                 mixed.alpha = mixed.alpha < 0 ? 0 : mixed.alpha > 1 ? 1 : mixed.alpha;
             }
             if (legacy)
-                cssValuePoolAddLegacyColor(out, mixed);
+                cssValuePoolAddLegacyColor(out, mixed, sum ? CssValueAuxFlag_ColorUnclamped : 0);
             else
-                cssValuePoolAddColorComponents(out, mixed);
+                cssValuePoolAddColorComponents(out, mixed, sum ? CssValueAuxFlag_ColorUnclamped : 0);
             continue;
         }
         if (x.count != 1 || y.count != 1 || x.values[0].kind != y.values[0].kind ||
@@ -1543,7 +1581,7 @@ void addFiltersComposite(CssValuePool* out, CssValueRun underlying, CssValueRun 
 // ---------------------------------------------------------------------------------------------------------------------
 // Images
 
-// Returns true if `property` takes a list of <image>s, or one, whose filter() images interpolate.
+// Returns true if `property` takes a list of <image>s, or one, whose filter() and cross-fade() images interpolate.
 bool isImageList(PrCssProperty property) {
     return property == PrCssProperty_BackgroundImage || property == PrCssProperty_MaskImage ||
         property == PrCssProperty_ListStyleImage || property == PrCssProperty_BorderImageSource ||
@@ -1571,18 +1609,56 @@ bool filterImageOf(CssValueRun image, FilterImage* out) {
     return true;
 }
 
+// Appends cross-fade() at `progress` between the cross-fade()s `from` and `to`, or returns false if they do not
+// interpolate, appending nothing. Their components interpolate independently
+// (css-images-4/#interpolating-image-combinations): two cross-fade()s of the same images, in the same order,
+// interpolate their percentages, each within [0%, 100%]. A percentage that both omit stays omitted if both omit the
+// same arguments' percentages, and otherwise each omitted percentage takes its share first.
+bool addCrossFadeBetween(CssValuePool* PR_NULLABLE out, CssValueRun from, CssValueRun to, double progress) {
+    RawArray<CssCrossFadeArgument> a;
+    RawArray<CssCrossFadeArgument> b;
+    bool interpolates = cssCrossFadeArguments(from, a) && cssCrossFadeArguments(to, b) && a.count == b.count;
+    bool sameOmitted = true;
+    for (uint32_t i = 0; interpolates && i < a.count; ++i) {
+        interpolates = cssValueRunEquals(a.data[i].image, b.data[i].image);
+        sameOmitted = sameOmitted && (a.data[i].percentage < 0) == (b.data[i].percentage < 0);
+    }
+    if (interpolates && out != nullptr) {
+        if (!sameOmitted) {
+            cssCrossFadeResolveOmitted(a);
+            cssCrossFadeResolveOmitted(b);
+        }
+        uint32_t at = cssValuePoolAdd(out, from.values[0]);
+        for (uint32_t i = 0; i < a.count; ++i) {
+            if (i != 0)
+                cssValuePoolAdd(out, cssLiteralValue(','));
+            cssValuePoolAddRun(out, a.data[i].image);
+            if (a.data[i].percentage < 0)
+                continue;
+            double percent = a.data[i].percentage + (b.data[i].percentage - a.data[i].percentage) * progress;
+            cssValuePoolAdd(out, cssNumberValue(PrCssValueKind_Percentage, PrCssUnit_Number, prF64Clamp(percent, 0, 100)));
+        }
+        out->values.data[at].next = out->values.count - at;
+    }
+    a.reset();
+    b.reset();
+    return interpolates;
+}
+
 // Appends the image list at `progress` between `from` and `to`, or returns false if the lists interpolate only
-// discretely, appending nothing. Two filter() images of the same input interpolate by their filter lists
-// (filter-effects-1/#interpolating-filter-image). The lists must be of one length, and each other pair of images must
-// be equal. Any other pair is a generic image, which interpolates as cross-fade() would
-// (css-images-4/#interpolating-images), and the engine draws no cross-fade(), so the pair is discrete.
+// discretely, appending nothing. The lists must be of one length, and each pair of their images must be equal, or
+// interpolate as the functions that they are: two filter() images of the same input by their filter lists
+// (filter-effects-1/#interpolating-filter-image), and two cross-fade()s of the same images by their percentages
+// (addCrossFadeBetween). Any other pair is discrete, as the properties' animation type is
+// (css-backgrounds-3/#background-image, css-lists-3/#image-markers, css-masking-1/#the-mask-image), rather than a
+// cross-fade() of the two (css-images-4/#interpolating-images).
 bool addImagesBetween(CssValuePool* PR_NULLABLE out, CssValueRun from, CssValueRun to, double progress,
         const CssColorContext& colors) {
     CssListItems a = cssListItems(from);
     CssListItems b = cssListItems(to);
     if (a.count != b.count || a.count == 0)
         return false;
-    bool filtered = false;
+    bool interpolated = false;
     for (uint32_t i = 0; i < a.count; ++i) {
         CssValueRun x = cssListItem(from, a, i);
         CssValueRun y = cssListItem(to, b, i);
@@ -1590,13 +1666,14 @@ bool addImagesBetween(CssValuePool* PR_NULLABLE out, CssValueRun from, CssValueR
             continue;
         FilterImage p{};
         FilterImage q{};
-        if (!filterImageOf(x, &p) || !filterImageOf(y, &q) || !cssValueRunEquals(p.input, q.input) ||
-                !addFiltersBetween(nullptr, p.filters, q.filters, 0, colors))
+        bool filters = filterImageOf(x, &p) && filterImageOf(y, &q) && cssValueRunEquals(p.input, q.input) &&
+            addFiltersBetween(nullptr, p.filters, q.filters, 0, colors);
+        if (!filters && !addCrossFadeBetween(nullptr, x, y, 0))
             return false;
-        filtered = true;
+        interpolated = true;
     }
-    if (!filtered || out == nullptr)
-        return filtered;
+    if (!interpolated || out == nullptr)
+        return interpolated;
     for (uint32_t i = 0; i < a.count; ++i) {
         if (i != 0)
             cssValuePoolAdd(out, cssLiteralValue(','));
@@ -1604,15 +1681,17 @@ bool addImagesBetween(CssValuePool* PR_NULLABLE out, CssValueRun from, CssValueR
         CssValueRun y = cssListItem(to, b, i);
         FilterImage p{};
         FilterImage q{};
-        if (cssValueRunEquals(x, y) || !filterImageOf(x, &p) || !filterImageOf(y, &q)) {
+        if (cssValueRunEquals(x, y)) {
             cssValuePoolAddRun(out, x);
-            continue;
+        } else if (filterImageOf(x, &p) && filterImageOf(y, &q)) {
+            uint32_t at = cssValuePoolAdd(out, x.values[0]);
+            cssValuePoolAddRun(out, p.input);
+            cssValuePoolAdd(out, cssLiteralValue(','));
+            addFiltersBetween(out, p.filters, q.filters, progress, colors);
+            out->values.data[at].next = out->values.count - at;
+        } else {
+            addCrossFadeBetween(out, x, y, progress);
         }
-        uint32_t at = cssValuePoolAdd(out, x.values[0]);
-        cssValuePoolAddRun(out, p.input);
-        cssValuePoolAdd(out, cssLiteralValue(','));
-        addFiltersBetween(out, p.filters, q.filters, progress, colors);
-        out->values.data[at].next = out->values.count - at;
     }
     return true;
 }
@@ -1896,7 +1975,7 @@ bool interpolable(PrCssProperty property, CssValueRun from, CssValueRun to, cons
     if (property == PrCssProperty_Visibility)
         return (from.count == 1 && cssValueIsKeyword(from.values, PrCssKeyword_Visible)) ||
             (to.count == 1 && cssValueIsKeyword(to.values, PrCssKeyword_Visible));
-    if (bitsetTest(kCssPropertyDiscrete, property))
+    if (inSet(kCssPropertyDiscrete, property))
         return false;
     if (cssIsCornerShape(property))
         return true;
@@ -1945,10 +2024,12 @@ void interpolate(CssValuePool* out, PrCssProperty property, CssValueRun from, Cs
             return;
         }
     }
-    // Display between none and another value is the other value, and content-visibility between hidden and another
-    // value is the other value (css-display-4/#display-animation, css-contain-2/#content-visibility-animation).
-    if (property == PrCssProperty_Display || property == PrCssProperty_ContentVisibility) {
-        PrCssKeyword hidden = property == PrCssProperty_Display ? PrCssKeyword_None : PrCssKeyword_Hidden;
+    // Display between none and another value is the other value, content-visibility between hidden and another value is
+    // the other value, and so is overlay between none and auto (css-display-4/#display-animation,
+    // css-contain-2/#content-visibility-animation, css-position-4/#overlay).
+    if (property == PrCssProperty_Display || property == PrCssProperty_ContentVisibility ||
+            property == PrCssProperty_Overlay) {
+        PrCssKeyword hidden = property == PrCssProperty_ContentVisibility ? PrCssKeyword_Hidden : PrCssKeyword_None;
         bool fromHidden = from.count == 1 && cssValueIsKeyword(from.values, hidden);
         bool toHidden = to.count == 1 && cssValueIsKeyword(to.values, hidden);
         if (fromHidden != toHidden && progress > 0 && progress < 1) {
@@ -1956,20 +2037,22 @@ void interpolate(CssValuePool* out, PrCssProperty property, CssValueRun from, Cs
             return;
         }
     }
-    if (bitsetTest(kCssPropertyDiscrete, property)) {
+    if (inSet(kCssPropertyDiscrete, property)) {
         cssValuePoolAddRun(out, progress < 0.5 ? from : to);
         return;
     }
     CssColor a{};
     CssColor b{};
-    if (isOneValue(from) && isOneValue(to) && cssResolveColorComponents(from, 0, colors, &a) &&
-            cssResolveColorComponents(to, 0, colors, &b) &&
+    if (isOneValue(from) && isOneValue(to) && cssResolveColorCombining(from, 0, colors, &a) &&
+            cssResolveColorCombining(to, 0, colors, &b) &&
             (cssIsColorProperty(property) || from.values[0].kind == PrCssValueKind_Color ||
                 to.values[0].kind == PrCssValueKind_Color)) {
         // Two legacy colors interpolate in sRGB and stay legacy, and any others in Oklab
         // (css-color-4/#interpolation-space). The result keeps its precision and any component outside its gamut, which
         // serialization rounds and clamps. An extrapolated alpha is clamped to [0, 1].
-        bool legacy = cssColorsAreLegacy(from.values, 0, from.count) && cssColorsAreLegacy(to.values, 0, to.count);
+        bool dark = cssUsesDarkScheme(colors.style, colors.environment);
+        bool legacy = cssColorsAreLegacy(from.values, 0, from.count, dark, CssLegacyMissing_Modern) &&
+            cssColorsAreLegacy(to.values, 0, to.count, dark, CssLegacyMissing_Modern);
         CssColor mixed = cssColorInterpolate(a, b, progress, legacy ? PrColorSpace_Srgb : PrColorSpace_Oklab,
             PrColorHueMethod_Shorter);
         mixed.alpha = mixed.alpha < 0 ? 0 : mixed.alpha > 1 ? 1 : mixed.alpha;
@@ -1980,9 +2063,9 @@ void interpolate(CssValuePool* out, PrCssProperty property, CssValueRun from, Cs
                 cssColorConvert(b, PrColorSpace_Oklab).c[0] > kSdrLightness))
             mixed = cssColorConvert(mixed, PrColorSpace_XyzD65);
         if (legacy)
-            cssValuePoolAddLegacyColor(out, mixed);
+            cssValuePoolAddLegacyColor(out, mixed, 0);
         else
-            cssValuePoolAddColorComponents(out, mixed);
+            cssValuePoolAddColorComponents(out, mixed, 0);
         return;
     }
     bool matrixLike = property == PrCssProperty_Transform && (hasMatrixLike(from) || hasMatrixLike(to));
@@ -2054,7 +2137,7 @@ void combine(CssValuePool* out, PrCssProperty property, CssValueRun underlying, 
         PrCssComposite composite, const CssColorContext& colors) {
     // A dash array does not add, so it composites as it replaces (SVG2/painting.html#StrokeDashing).
     if (composite == PrCssComposite_Replace || property == PrCssProperty_Visibility ||
-            property == PrCssProperty_StrokeDasharray || bitsetTest(kCssPropertyDiscrete, property)) {
+            property == PrCssProperty_StrokeDasharray || inSet(kCssPropertyDiscrete, property)) {
         cssValuePoolAddRun(out, value);
         return;
     }
@@ -2062,10 +2145,11 @@ void combine(CssValuePool* out, PrCssProperty property, CssValueRun underlying, 
     // Colors add premultiplied, with their alpha clamped to [0, 1].
     CssColor a{};
     CssColor b{};
-    if (isOneValue(underlying) && isOneValue(value) && cssResolveColorComponents(underlying, 0, colors, &a) &&
-            cssResolveColorComponents(value, 0, colors, &b)) {
-        bool legacy = cssColorsAreLegacy(underlying.values, 0, underlying.count) &&
-            cssColorsAreLegacy(value.values, 0, value.count);
+    if (isOneValue(underlying) && isOneValue(value) && cssResolveColorCombining(underlying, 0, colors, &a) &&
+            cssResolveColorCombining(value, 0, colors, &b)) {
+        bool dark = cssUsesDarkScheme(colors.style, colors.environment);
+        bool legacy = cssColorsAreLegacy(underlying.values, 0, underlying.count, dark, CssLegacyMissing_Modern) &&
+            cssColorsAreLegacy(value.values, 0, value.count, dark, CssLegacyMissing_Modern);
         PrColorSpace space = legacy ? PrColorSpace_Srgb : PrColorSpace_Oklab;
         CssColor x = cssColorConvert(a, space);
         CssColor y = cssColorConvert(b, space);
@@ -2081,9 +2165,9 @@ void combine(CssValuePool* out, PrCssProperty property, CssValueRun underlying, 
             sum.c[i] = alpha > 0 ? premultiplied / alpha : 0;
         }
         if (legacy)
-            cssValuePoolAddLegacyColor(out, sum);
+            cssValuePoolAddLegacyColor(out, sum, CssValueAuxFlag_ColorUnclamped);
         else
-            cssValuePoolAddColorComponents(out, sum);
+            cssValuePoolAddColorComponents(out, sum, CssValueAuxFlag_ColorUnclamped);
         return;
     }
     if (isIndividualTransform(property)) {
@@ -2188,6 +2272,53 @@ void addPaletteBetween(CssValuePool* out, CssValueRun from, CssValueRun to, doub
     if (!even)
         cssValuePoolAdd(out, cssNumberValue(PrCssValueKind_Percentage, PrCssUnit_Number, progress * 100));
     out->values.data[function].next = out->values.count - function;
+}
+
+// How two values of a property combine, as calc-size()s or otherwise (css-values-5/#interpolate-calc-size).
+enum {
+    SizeCombination_Values,     // as any other values of the property
+    SizeCombination_CalcSizes,  // as calc-size()s
+    SizeCombination_Discrete,   // not at all: calc-size()s whose bases do not agree, or a calc-size() and another value
+};
+typedef uint8_t SizeCombination;
+
+// Appends to `out`, if given, the calc-size() whose calculation is the sum of those of `a` and `b`, weighted by
+// `weights` if given (cssCalcSizeCombine), if they are values of a property that takes calc-size() that combine as
+// calc-size()s: either is a calc-size(), or, if `sizeKeywords`, one is a sizing keyword and the other a
+// <length-percentage> (css-values-5/#interpolate-size). Returns how they combine.
+SizeCombination combineSizes(CssValuePool* PR_NULLABLE out, PrCssProperty property, CssValueRun a, CssValueRun b,
+        const double* PR_NULLABLE weights, bool sizeKeywords) {
+    if (!bitsetTest(kCssPropertyCalcSize, property))
+        return SizeCombination_Values;
+    enum { Other, Keyword, Length, CalcSize };
+    auto kindOf = [](CssValueRun run) -> uint8_t {
+        if (run.count == 0 || run.values[0].next != run.count)
+            return Other;
+        if (cssValueIsFunction(run.values, PrCssKeyword_CalcSize))
+            return CalcSize;
+        if (run.values[0].kind == PrCssValueKind_Keyword)
+            return cssValueIsKeyword(run.values, PrCssKeyword_None) ? Other : Keyword;
+        return isLengthPercentage(run, 0) ? Length : Other;
+    };
+    uint8_t x = kindOf(a);
+    uint8_t y = kindOf(b);
+    bool keywords = sizeKeywords && ((x == Keyword && y == Length) || (x == Length && y == Keyword));
+    if (x != CalcSize && y != CalcSize && !keywords)
+        return SizeCombination_Values;
+    if (x == Other || y == Other)
+        return SizeCombination_Discrete;
+    CssMathScratch scratch{};
+    CssValuePool prepared[2] = {};
+    CssValuePool check{};
+    bool combined = cssCalcSizeOf(&prepared[0], a, &scratch) && cssCalcSizeOf(&prepared[1], b, &scratch) &&
+        cssCalcSizeCombine(out != nullptr ? out : &check,
+            cssValuePoolRun(&prepared[0], CssValueSpan{0, prepared[0].values.count}),
+            cssValuePoolRun(&prepared[1], CssValueSpan{0, prepared[1].values.count}), weights, &scratch);
+    cssValuePoolReset(&check);
+    for (CssValuePool& pool : prepared)
+        cssValuePoolReset(&pool);
+    cssMathScratchReset(&scratch);
+    return combined ? SizeCombination_CalcSizes : SizeCombination_Discrete;
 }
 
 // Gives `pool` the length that text-decoration-inset's auto stands for in a font of `fontSize` px, and points `a` or
@@ -2314,6 +2445,47 @@ void compositeValues(CssValuePool* out, PrCssProperty property, CssValueRun unde
     cssValuePoolReset(&combined);
 }
 
+// Stands for a data type whose values do not interpolate (typedProperty).
+constexpr PrCssProperty kNotInterpolated = PrCssProperty(PrCssProperty_Count + 1);
+
+// Returns the property whose rules the values of the data type `type` interpolate and combine by: transform's for a
+// transform function or list, which interpolate as a transform list does, PrCssProperty_Count for the other types that
+// interpolate, by their numbers or as colors, and kNotInterpolated for a type whose values do not interpolate
+// (css-properties-values-api-1/#animation-behavior-of-custom-properties).
+PrCssProperty typedProperty(CssValueDef type) {
+    switch (type) {
+        case CssValueDef_Angle:
+        case CssValueDef_Color:
+        case CssValueDef_Integer:
+        case CssValueDef_Length:
+        case CssValueDef_LengthPercentage:
+        case CssValueDef_Number:
+        case CssValueDef_Percentage:
+        case CssValueDef_Resolution:
+        case CssValueDef_Time:
+            return PrCssProperty_Count;
+        case CssValueDef_TransformFunction:
+        case CssValueDef_TransformList:
+            return PrCssProperty_Transform;
+        default:
+            return kNotInterpolated;
+    }
+}
+
+// Limits the values of `type` that `out` holds from `start` on to the type's range. A <resolution> is never negative
+// (css-values-4/#resolution-value), and a calculation of one keeps the range that its value is clamped to.
+void limitTyped(CssValuePool* out, CssValueDef type, uint32_t start) {
+    if (type != CssValueDef_Resolution)
+        return;
+    for (uint32_t i = start; i < out->values.count; ++i) {
+        CssValueNode* value = &out->values.data[i];
+        if (value->kind == PrCssValueKind_Dimension && value->number < 0)
+            value->number = 0;
+        else if (value->kind == PrCssValueKind_Math && cssValueMathRange(value) == CssGrammarRange_None)
+            cssValueSetMathRange(value, CssGrammarRange_NonNegative);
+    }
+}
+
 } // namespace
 
 CssListItems cssListItems(CssValueRun run) {
@@ -2404,6 +2576,30 @@ PrLayoutEasing cssEasing(CssValueRun easing) {
     return out;
 }
 
+CssKeyframePair cssKeyframePair(const double* offsets, uint32_t count, double progress) {
+    uint32_t at = 0;
+    if (progress >= 1) {
+        at = count - 2;
+        while (at > 0 && offsets[at] == 1)
+            --at;
+        if (offsets[count - 2] == 1 && offsets[count - 1] == 1 && progress == 1)
+            return CssKeyframePair{count - 1, count - 1, 1, true};
+    } else if (progress >= 0) {
+        while (at + 1 < count && offsets[at + 1] <= progress)
+            ++at;
+        if (at + 1 == count)
+            at = count - 2;
+    }
+    double span = offsets[at + 1] - offsets[at];
+    return CssKeyframePair{at, at + 1, span > 0 ? (progress - offsets[at]) / span : 1, false};
+}
+
+double cssKeyframeEase(CssValueRun easing, CssValueRun fallback, double local) {
+    CssValueRun run = easing.count != 0 ? easing : fallback;
+    PrLayoutEasing eased = run.count != 0 ? cssEasing(run) : prLayoutEasingLinear();
+    return prLayoutEase(&eased, local, false);
+}
+
 PrLayoutTransformList cssTransformFunctions(CssValueRun translate, CssValueRun rotate, CssValueRun scale,
         CssValueRun transform) {
     PrLayoutTransformList out{};
@@ -2437,10 +2633,17 @@ CssInterpolationContext cssStyleInterpolationContext(const CssComputedStyle* sty
     return CssInterpolationContext{
         .colors = cssStyleColorContext(style, environment),
         .fontSize = cssStyleFontSize(style),
+        .sizeKeywords = cssValueRunKeyword(cssComputedValue(style, PrCssProperty_InterpolateSize)) ==
+            PrCssKeyword_AllowKeywords,
     };
 }
 
 bool cssInterpolable(PrCssProperty property, CssValueRun from, CssValueRun to, const CssInterpolationContext& context) {
+    switch (combineSizes(nullptr, property, from, to, nullptr, context.sizeKeywords)) {
+        case SizeCombination_CalcSizes: return !cssValueRunEquals(from, to);
+        case SizeCombination_Discrete:  return false;
+        case SizeCombination_Values:    break;
+    }
     CssValuePool lengths{};
     insetAutoAsLength(property, &from, &to, context.fontSize, &lengths);
     bool result = interpolableValues(property, from, to, context.colors);
@@ -2450,6 +2653,16 @@ bool cssInterpolable(PrCssProperty property, CssValueRun from, CssValueRun to, c
 
 void cssInterpolate(CssValuePool* out, PrCssProperty property, CssValueRun from, CssValueRun to, double progress,
         const CssInterpolationContext& context) {
+    double weights[2] = {1 - progress, progress};
+    switch (combineSizes(out, property, from, to, weights, context.sizeKeywords)) {
+        case SizeCombination_CalcSizes:
+            return;
+        case SizeCombination_Discrete:
+            cssValuePoolAddRun(out, progress < 0.5 ? from : to);
+            return;
+        case SizeCombination_Values:
+            break;
+    }
     CssValuePool lengths{};
     insetAutoAsLength(property, &from, &to, context.fontSize, &lengths);
     interpolateValues(out, property, from, to, progress, context.colors);
@@ -2468,10 +2681,110 @@ PrCssComposite cssCompositeFromValue(CssValueRun item) {
 
 void cssComposite(CssValuePool* out, PrCssProperty property, CssValueRun underlying, CssValueRun value,
         PrCssComposite composite, const CssInterpolationContext& context) {
+    // Calc-size()s add their calculations, which accumulation does too.
+    SizeCombination sizes = SizeCombination_Values;
+    if (composite != PrCssComposite_Replace)
+        sizes = combineSizes(out, property, underlying, value, nullptr, context.sizeKeywords);
+    if (sizes == SizeCombination_CalcSizes)
+        return;
+    if (sizes == SizeCombination_Discrete) {
+        cssValuePoolAddRun(out, value);
+        return;
+    }
     CssValuePool lengths{};
     insetAutoAsLength(property, &underlying, &value, context.fontSize, &lengths);
     compositeValues(out, property, underlying, value, composite, context.colors);
     cssValuePoolReset(&lengths);
+}
+
+void cssAccumulateIterations(CssValuePool* out, PrCssProperty property, CssValueRun value, CssValueRun final,
+        uint64_t iteration, const CssInterpolationContext& context) {
+    // `power` holds `final` accumulated 2^k times, and `sum` the powers of the bits of `iteration` seen so far.
+    CssValuePool pools[3] = {};
+    CssValuePool* power = &pools[0];
+    CssValuePool* sum = &pools[1];
+    CssValuePool* next = &pools[2];
+    auto run = [](const CssValuePool* pool) { return cssValuePoolRun(pool, CssValueSpan{0, pool->values.count}); };
+    auto clear = [](CssValuePool* pool) {
+        pool->values.count = 0;
+        pool->text.count = 0;
+    };
+    cssValuePoolAddRun(power, final);
+    bool any = false;
+    for (uint64_t n = iteration; n != 0; n >>= 1) {
+        if ((n & 1) != 0) {
+            if (any) {
+                clear(next);
+                cssComposite(next, property, run(sum), run(power), PrCssComposite_Accumulate, context);
+                CssValuePool* swap = sum;
+                sum = next;
+                next = swap;
+            } else {
+                cssValuePoolAddRun(sum, run(power));
+                any = true;
+            }
+        }
+        if ((n >> 1) != 0) {
+            clear(next);
+            cssComposite(next, property, run(power), run(power), PrCssComposite_Accumulate, context);
+            CssValuePool* swap = power;
+            power = next;
+            next = swap;
+        }
+    }
+    if (any)
+        cssComposite(out, property, run(sum), value, PrCssComposite_Accumulate, context);
+    else
+        cssValuePoolAddRun(out, value);
+    for (CssValuePool& pool : pools)
+        cssValuePoolReset(&pool);
+}
+
+bool cssTypeInterpolates(CssValueDef type) {
+    return typedProperty(type) != kNotInterpolated;
+}
+
+bool cssInterpolateTyped(CssValuePool* out, CssValueDef type, CssValueRun from, CssValueRun to, double progress,
+        const CssInterpolationContext& context) {
+    PrCssProperty property = typedProperty(type);
+    if (property == kNotInterpolated)
+        return false;
+    if (cssValueRunEquals(from, to)) {
+        cssValuePoolAddRun(out, progress < 0.5 ? from : to);
+        return true;
+    }
+    if (!interpolable(property, from, to, context.colors))
+        return false;
+    uint32_t start = out->values.count;
+    interpolate(out, property, from, to, progress, context.colors);
+    limitTyped(out, type, start);
+    return true;
+}
+
+bool cssCompositeTyped(CssValuePool* out, CssValueDef type, CssValueRun underlying, CssValueRun value,
+        PrCssComposite composite, const CssInterpolationContext& context) {
+    PrCssProperty property = typedProperty(type);
+    if (property == kNotInterpolated)
+        return false;
+    // A transform function stays one function: addition would append it to the underlying function as a list, so it
+    // combines as accumulation does, argument by argument.
+    if (type == CssValueDef_TransformFunction && composite == PrCssComposite_Add)
+        composite = PrCssComposite_Accumulate;
+    uint32_t start = out->values.count;
+    combine(out, property, underlying, value, composite, context.colors);
+    limitTyped(out, type, start);
+    return true;
+}
+
+bool cssAccumulateTyped(CssValuePool* out, CssValueDef type, CssValueRun value, CssValueRun final, uint64_t iteration,
+        const CssInterpolationContext& context) {
+    PrCssProperty property = typedProperty(type);
+    if (property == kNotInterpolated)
+        return false;
+    uint32_t start = out->values.count;
+    cssAccumulateIterations(out, property, value, final, iteration, context);
+    limitTyped(out, type, start);
+    return true;
 }
 
 } // namespace pr_impl

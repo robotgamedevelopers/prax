@@ -32,7 +32,7 @@ PR_SIZE_AUDIT(DomText, 128);
 PR_SIZE_AUDIT(DomComment, 128);
 PR_SIZE_AUDIT(DomProcessingInstruction, 160);
 PR_SIZE_AUDIT(DomDocumentType, 192);
-PR_SIZE_AUDIT(DomDocument, 656);
+PR_SIZE_AUDIT(DomDocument, 704);
 
 // Returns the fragment that a template element holds (html/#the-template-element), or null for any other element.
 inline PrDomNode* PR_NULLABLE domElementContents(const PrDomElement* element) {
@@ -66,9 +66,16 @@ void domDocumentShareOrigin(PrDomDocument* created, PrDomDocument* creator);
 // upgrades.
 PrDomDocument* domDocumentTemplateDocument(PrDomDocument* document);
 
-// Returns the host that queues microtasks for `document`, or null if it has none. An inert document has no browsing
-// context, but observers and slots of the contents of a template run on the event loop of the template's document.
-const DomDocumentHost* PR_NULLABLE domDocumentMicrotaskHost(const PrDomDocument* document);
+// Returns the agent that runs the microtasks of `document` (html/#surrounding-agent), or null if it has none. A
+// document without a browsing context runs on the event loop of the document whose script reaches it: an inert
+// document, of its template's document, and a document that a DOMImplementation or a DOMParser made, of its creator's,
+// while that document has a browsing context.
+PrDomAgent* PR_NULLABLE domDocumentAgent(const PrDomDocument* document);
+
+// Returns the time now on the clock of the document's relevant global (DomDocument::clock), at which the engine creates
+// an event for the document: its own, that of the document whose templates it holds, or that of the document whose
+// DOMImplementation or DOMParser made it. Every document that the engine fires an event at has one.
+PrClockTime domDocumentNow(const PrDomDocument* document);
 
 // Adds or releases a counted reference. A reference to a node keeps its tree alive. A tree other than the document's
 // own tree keeps the document alive. The last release frees the tree.
@@ -206,6 +213,14 @@ void domScriptParserCreated(PrDomElement* element, bool fragment);
 // Returns the state that only some elements have, creating it on first use.
 DomElementState* domElementState(PrDomElement* element);
 
+// Makes `subject` remember `element`, or nothing, as the element that was focused before it showed
+// (html/#previously-focused-element). The memory keeps neither element alive: freeing either forgets it, as no script
+// could focus a freed element. It holds across moves, which a reference that disconnecting cleared would not.
+void domRememberFocus(PrDomElement* subject, PrDomElement* PR_NULLABLE element);
+
+// Returns the element that `subject` remembers as previously focused, or null, and forgets it.
+PrDomElement* PR_NULLABLE domTakeRememberedFocus(PrDomElement* subject);
+
 // Gives the document a tree version that no document has had (PrDomDocument::treeVersion), as a change to its tree, or
 // a node's move into or out of it, makes the caches of its collections stale.
 void domTreeChanged(PrDomDocument* document);
@@ -290,6 +305,12 @@ uint32_t domNodeDepth(const PrDomNode* node);
 // `b`. Both nodes must be in the same tree, and neither may be an attribute.
 bool domNodePrecedes(const PrDomNode* a, const PrDomNode* b);
 
+// Returns true if `a` precedes `b` in shadow-including tree order (dom/#concept-shadow-including-tree-order), where a
+// host's shadow root follows the host and precedes its children. Returns false for the same node, and true if `a` is a
+// shadow-including ancestor of `b`. Both nodes must have the same shadow-including root, and neither may be an
+// attribute.
+bool domNodeShadowIncludingPrecedes(const PrDomNode* a, const PrDomNode* b);
+
 // Returns the document element, which is the first child of `document` that is an element (dom/#document-trees).
 const PrDomElement* PR_NULLABLE domDocumentElement(const PrDomDocument* document);
 inline PrDomElement* PR_NULLABLE domDocumentElement(PrDomDocument* document) {
@@ -352,6 +373,11 @@ void domAutofocusInserted(PrDomElement* element);
 // it, for the caller to run.
 void domAttach(PrDomNode* parent, PrDomNode* child, PrDomNode* PR_NULLABLE before,
     RawArray<PrDomElement* PR_NONNULL>* PR_NULLABLE stepped = nullptr);
+
+// Runs the insertion steps (dom/#concept-node-insert-ext) of the elements that domAttach added to `stepped`, in order,
+// and then the post-connection steps (dom/#concept-node-post-connection-ext) of the scripts among them, and empties
+// `stepped`.
+void domRunConnectionSteps(RawArray<PrDomElement* PR_NONNULL>* stepped);
 
 // Unlinks `child` from its parent and siblings, and keeps its descendants. The child becomes the root of its own tree,
 // which takes the references to it. Neither tree is freed, whatever references it is left with. If `stepped` is given,

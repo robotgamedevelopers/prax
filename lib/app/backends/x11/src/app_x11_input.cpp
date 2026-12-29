@@ -101,7 +101,7 @@ void closePopups(X11App* app, X11Window* PR_NULLABLE except) {
             continue;
         PrAppEvent event{};
         event.kind = PrAppEventKind_CloseRequested;
-        event.time = appLinuxSecondsNow();
+        event.time = appLinuxNow();
         appLinuxDeliver(popups.data[i], event);
     }
     popups.reset();
@@ -173,9 +173,10 @@ bool titleBarPress(X11Window* window, PrVec2 point, const xcb_button_press_event
         window->pressedRegion = kind;
         return true;
     }
-    double now = appLinuxSecondsNow();
-    bool second = now - window->clickTime <= kLinuxDoubleClickSeconds && window->clickButton == 0;
-    window->clickTime = second ? 0 : now;
+    PrClockTime now = appLinuxNow();
+    bool second = window->clickButton == 0 && !prClockTimeIsNone(window->clickTime) &&
+        now - window->clickTime <= kLinuxDoubleClickMilliseconds;
+    window->clickTime = second ? prClockTimeNone() : now;
     window->clickButton = 0;
     if (second) {
         x11SetState(window, window->maximized ? PrAppWindowState_Normal : PrAppWindowState_Maximized);
@@ -207,7 +208,7 @@ bool titleBarRelease(X11Window* window, PrVec2 point) {
         case PrAppTitleBarRegionKind_Close: {
             PrAppEvent event{};
             event.kind = PrAppEventKind_CloseRequested;
-            event.time = appLinuxSecondsNow();
+            event.time = appLinuxNow();
             appLinuxDeliver(window, event);
             break;
         }
@@ -297,7 +298,7 @@ void scrollOf(X11App* app, const xcb_input_button_press_event_t* event) {
     X11Window* window = x11WindowOf(app, event->event);
     if (window == nullptr || window->blocked || (delta.x == 0 && delta.y == 0))
         return;
-    appLinuxScroll(window, delta, PrAppScrollUnit_Line, appLinuxSecondsNow());
+    appLinuxScroll(window, delta, PrAppScrollUnit_Line, appLinuxNow());
 }
 
 } // namespace
@@ -419,7 +420,7 @@ void x11KeyEvent(X11App* app, const xcb_key_press_event_t* event, bool pressed) 
         for (uint32_t i = 0; i < window->keysDown.count; ++i)
             repeat |= window->keysDown.data[i] == code;
     }
-    appLinuxKey(window, code, pressed, repeat, appLinuxSecondsNow());
+    appLinuxKey(window, code, pressed, repeat, appLinuxNow());
 }
 
 void x11ButtonEvent(X11App* app, const xcb_button_press_event_t* event, bool pressed) {
@@ -437,7 +438,7 @@ void x11ButtonEvent(X11App* app, const xcb_button_press_event_t* event, bool pre
         }
         return;
     }
-    double now = appLinuxSecondsNow();
+    PrClockTime now = appLinuxNow();
     PrVec2 point = logicalOf(app, event->event_x, event->event_y);
     uint64_t serial = window->serial;
     if (pressed)
@@ -491,12 +492,12 @@ void x11MotionEvent(X11App* app, const xcb_motion_notify_event_t* event) {
         if (moved.x == 0 && moved.y == 0)
             return;
         xcb_warp_pointer(app->connection, XCB_NONE, window->window, 0, 0, 0, 0, int16_t(center.x), int16_t(center.y));
-        appLinuxPointer(window, PrAppEventKind_PointerMove, window->pointer, 0, appLinuxSecondsNow(),
+        appLinuxPointer(window, PrAppEventKind_PointerMove, window->pointer, 0, appLinuxNow(),
             PrVec2{moved.x / app->scale, moved.y / app->scale});
         return;
     }
     PrVec2 movement = window->pointerInside ? point - window->pointer : PrVec2{0, 0};
-    appLinuxPointer(window, PrAppEventKind_PointerMove, point, 0, appLinuxSecondsNow(), movement);
+    appLinuxPointer(window, PrAppEventKind_PointerMove, point, 0, appLinuxNow(), movement);
 }
 
 void x11CrossingEvent(X11App* app, const xcb_enter_notify_event_t* event, bool entered) {
@@ -504,7 +505,7 @@ void x11CrossingEvent(X11App* app, const xcb_enter_notify_event_t* event, bool e
     // The crossings that a grab makes leave the pointer where it is.
     if (window == nullptr || event->mode != XCB_NOTIFY_MODE_NORMAL || event->detail == XCB_NOTIFY_DETAIL_INFERIOR)
         return;
-    double now = appLinuxSecondsNow();
+    PrClockTime now = appLinuxNow();
     for (uint32_t i = 0; i < app->scrollAxes.count; ++i)
         app->scrollAxes.data[i].known = false;
     if (entered && !window->blocked)
@@ -521,7 +522,7 @@ void x11FocusEvent(X11App* app, const xcb_focus_in_event_t* event, bool focused)
     if (window->active == focused)
         return;
     window->active = focused;
-    double now = appLinuxSecondsNow();
+    PrClockTime now = appLinuxNow();
     uint64_t serial = window->serial;
     if (focused) {
         app->focused = window;

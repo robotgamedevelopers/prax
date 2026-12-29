@@ -27,10 +27,10 @@ struct FileLines {
     }
 };
 
-// Reads the file at `path` into `out`, its lines split at line feeds, each without a CR before its feed. A file that
-// ends with a line break has an empty last line, as an editor's buffer does. Returns false if it cannot be read.
-bool readLines(PrStringView path, FileLines* out) {
-    out->file = BlobRef::adopt(prFileOpen(path));
+// Reads the file at `path` of `fs` into `out`, its lines split at line feeds, each without a CR before its feed. A file
+// that ends with a line break has an empty last line, as an editor's buffer does. Returns false if it cannot be read.
+bool readLines(PrFileSystem* fs, PrStringView path, FileLines* out) {
+    out->file = BlobRef::adopt(prFileOpen(fs, path));
     if (!out->file)
         return false;
     PrStringView all = prStringFromBytes(out->file.bytes());
@@ -62,12 +62,9 @@ PrStringView fileName(PrStringView path) {
 bool parseArguments(Span<const PrStringView> arguments, Invocation* out) {
     Array<PrStringView> paths;
     for (PrStringView argument : arguments) {
-        if (argument == "--trace")
-            out->trace = true;
-        else if (argument.size != 0 && argument.data[0] == '-')
+        if (argument.size != 0 && argument.data[0] == '-')
             return false;
-        else
-            paths.push(argument);
+        paths.push(argument);
     }
     if (paths.count() == 2) {
         out->task = Task_Compare;
@@ -86,9 +83,9 @@ bool parseArguments(Span<const PrStringView> arguments, Invocation* out) {
     return false;
 }
 
-bool mergeFiles(PrStringView base, PrStringView left, PrStringView right, MergedText* out) {
+bool mergeFiles(PrFileSystem* fs, PrStringView base, PrStringView left, PrStringView right, MergedText* out) {
     FileLines files[3];
-    if (!readLines(base, &files[0]) || !readLines(left, &files[1]) || !readLines(right, &files[2]))
+    if (!readLines(fs, base, &files[0]) || !readLines(fs, left, &files[1]) || !readLines(fs, right, &files[2]))
         return false;
     PrTextDiffText texts[] = {files[0].text(), files[1].text(), files[2].text()};
     PrTextDiffMerge* merged = prTextDiffMergeCreate(nullptr);
@@ -111,9 +108,9 @@ bool mergeFiles(PrStringView base, PrStringView left, PrStringView right, Merged
     return true;
 }
 
-int64_t fileConflicts(PrStringView path) {
+int64_t fileConflicts(PrFileSystem* fs, PrStringView path) {
     FileLines file;
-    if (!readLines(path, &file))
+    if (!readLines(fs, path, &file))
         return -1;
     PrTextDiffText text = file.text();
     return prTextDiffConflicts(&text, nullptr, 0);

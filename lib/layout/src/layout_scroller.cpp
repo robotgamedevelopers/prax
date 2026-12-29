@@ -11,13 +11,26 @@ namespace pr_impl {
 
 namespace {
 
-// A smooth scroll of a container: from where, to where, when it started and how long it takes.
+// The edges of a container's range that a smooth scroll is headed to.
+enum {
+    ScrollEdge_Left = 1u << 0,
+    ScrollEdge_Top = 1u << 1,
+    ScrollEdge_Right = 1u << 2,
+    ScrollEdge_Bottom = 1u << 3,
+};
+typedef uint8_t ScrollEdges;
+
+// A smooth scroll of a container: to where, when it started and how long it takes, the offset that it last gave the
+// container, and how much of the way it had eased then. It goes on from where the container is, so that what else moved
+// the container, as scroll anchoring does, moves its target with it.
 struct SmoothScroll {
     PrLayoutScrollLink link;
-    PrLayoutVec from;
-    PrLayoutVec to;
-    double start;
+    PrLayoutScrollVec to;
+    PrClockTime start;
     double duration;
+    PrLayoutScrollVec placed;
+    double eased;
+    ScrollEdges edges;          // the edges that it keeps to as the range changes
 };
 
 // A scroller (PrLayoutScroller): its host, its smooth scrolls, and the wheel sequence with the link that it latched.
@@ -34,7 +47,7 @@ struct LayoutScroller {
     PrLayoutScrollLink held;
     PrLayoutScrollFlags heldAxis;
     float perPx;
-    PrLayoutVec heldFrom;
+    PrLayoutScrollVec heldFrom;
     float heldAlong;
 };
 
@@ -51,27 +64,18 @@ SmoothScroll* PR_NULLABLE scrollOf(LayoutScroller* s, PrLayoutScrollLink link) {
 }
 
 // Returns the offset `progress` of the way from `from` to `to`, rounded to the layout unit.
-PrLayoutVec between(PrLayoutVec from, PrLayoutVec to, double progress) {
-    return PrLayoutVec{
-        PrLayoutUnit{int32_t(prF64Round(from.x.raw + (to.x.raw - from.x.raw) * progress))},
-        PrLayoutUnit{int32_t(prF64Round(from.y.raw + (to.y.raw - from.y.raw) * progress))},
+PrLayoutScrollVec between(PrLayoutScrollVec from, PrLayoutScrollVec to, double progress) {
+    return PrLayoutScrollVec{
+        from.x + int64_t(prF64Round(double(to.x - from.x) * progress)),
+        from.y + int64_t(prF64Round(double(to.y - from.y) * progress)),
     };
-}
-
-PrLayoutUnit clampUnit(PrLayoutUnit unit, PrLayoutUnit least, PrLayoutUnit greatest) {
-    return unit < least ? least : unit > greatest ? greatest : unit;
-}
-
-// Returns `offset` within the range of a container.
-PrLayoutVec clampOffset(PrLayoutVec offset, PrLayoutRect range) {
-    return PrLayoutVec{clampUnit(offset.x, range.left, range.right), clampUnit(offset.y, range.top, range.bottom)};
 }
 
 // Returns where the container `link`, whose offset is `offset`, is heading: the target of its smooth scroll, or its
 // offset.
-PrLayoutVec headingOf(LayoutScroller* s, PrLayoutScrollLink link, PrLayoutVec offset) {
+PrLayoutScrollVec headingOf(LayoutScroller* s, PrLayoutScrollLink link, PrLayoutScrollVec offset) {
     if (s->host.heading != nullptr) {
-        PrLayoutVec heading = offset;
+        PrLayoutScrollVec heading = offset;
         s->host.heading(s->host.context, link, &heading);
         return heading;
     }
@@ -79,14 +83,37 @@ PrLayoutVec headingOf(LayoutScroller* s, PrLayoutScrollLink link, PrLayoutVec of
     return running != nullptr ? running->to : offset;
 }
 
-// Starts a smooth scroll of `link` from `from`, its offset now, to `to`, in place of one that runs, or has the host
-// start it.
-void startSmooth(LayoutScroller* s, PrLayoutScrollLink link, PrLayoutVec from, PrLayoutVec to, double time) {
+// Returns the edges of `range` that a scroll from `from` to `to` heads to, along the axes that it moves along.
+ScrollEdges edgesOf(PrLayoutScrollVec from, PrLayoutScrollVec to, PrLayoutScrollRange range) {
+    ScrollEdges edges = 0;
+    if (to.x != from.x && to.x == range.left)
+        edges |= ScrollEdge_Left;
+    if (to.x != from.x && to.x == range.right)
+        edges |= ScrollEdge_Right;
+    if (to.y != from.y && to.y == range.top)
+        edges |= ScrollEdge_Top;
+    if (to.y != from.y && to.y == range.bottom)
+        edges |= ScrollEdge_Bottom;
+    return edges;
+}
+
+// Starts a smooth scroll of `link` from `from`, its offset now, to `to`, within `range`, in place of one that runs, or
+// has the host start it.
+void startSmooth(LayoutScroller* s, PrLayoutScrollLink link, PrLayoutScrollVec from, PrLayoutScrollVec to,
+        PrLayoutScrollRange range, PrClockTime time) {
     if (s->host.glide != nullptr) {
         s->host.glide(s->host.context, link, to);
         return;
     }
-    SmoothScroll scroll{link, from, to, time, prLayoutSmoothScrollTime(from, to)};
+    SmoothScroll scroll{
+        .link = link,
+        .to = to,
+        .start = time,
+        .duration = prLayoutSmoothScrollTime(from, to),
+        .placed = from,
+        .eased = 0,
+        .edges = edgesOf(from, to, range),
+    };
     if (SmoothScroll* running = scrollOf(s, link))
         *running = scroll;
     else
@@ -105,7 +132,7 @@ void cancelSmooth(LayoutScroller* s, PrLayoutScrollLink link) {
 
 // Scrolls along the chain, as prLayoutScrollerScrollBy describes.
 PrLayoutScrolled scrollAlong(LayoutScroller* s, const PrLayoutScrollLink* chain, uint32_t count, PrLayoutVec delta,
-        PrLayoutScrollerFlags flags, double time) {
+        PrLayoutScrollerFlags flags, PrClockTime time) {
     bool chains = (flags & PrLayoutScrollerFlag_Chains) != 0;
     bool smooth = (flags & PrLayoutScrollerFlag_Smooth) != 0;
     PrLayoutScrolled out{.rest = delta};
@@ -124,20 +151,21 @@ PrLayoutScrolled scrollAlong(LayoutScroller* s, const PrLayoutScrollLink* chain,
                 taken = s->host.take(s->host.context, link, offered);
         } else {
             // A smooth scroll goes on from the target of the one that runs, so that scrolls in quick succession add up.
-            PrLayoutVec from = smooth ? headingOf(s, link, info.offset) : info.offset;
-            PrLayoutVec to = clampOffset(from + offered, info.range);
+            PrLayoutScrollVec from = smooth ? headingOf(s, link, info.offset) : info.offset;
+            PrLayoutScrollVec to = prLayoutScrollClamp(from + prLayoutScrollVecFromVec(offered), info.range);
             if ((info.userAxes & PrLayoutScrollFlag_X) == 0)
                 to.x = from.x;
             if ((info.userAxes & PrLayoutScrollFlag_Y) == 0)
                 to.y = from.y;
             if (to != from) {
                 if (smooth) {
-                    startSmooth(s, link, info.offset, to, time);
+                    startSmooth(s, link, info.offset, to, info.range, time);
                 } else {
                     cancelSmooth(s, link);
                     s->host.move(s->host.context, link, to);
                 }
-                taken = to - from;
+                // What it took is at most what it was offered, which is a vector of units.
+                taken = prLayoutScrollVecToVec(to - from);
             }
         }
         if (taken != PrLayoutVec{}) {
@@ -167,9 +195,10 @@ using namespace pr_impl;
 
 struct PrLayoutScroller : LayoutScroller {};
 
-double prLayoutSmoothScrollTime(PrLayoutVec from, PrLayoutVec to) {
-    double dx = prF64Abs(double(prLayoutUnitToPx(to.x) - prLayoutUnitToPx(from.x)));
-    double dy = prF64Abs(double(prLayoutUnitToPx(to.y) - prLayoutUnitToPx(from.y)));
+double prLayoutSmoothScrollTime(PrLayoutScrollVec from, PrLayoutScrollVec to) {
+    PrDVec2 distance = prLayoutScrollVecToPx(to - from);
+    double dx = prF64Abs(distance.x);
+    double dy = prF64Abs(distance.y);
     double time = prF64Sqrt(dx > dy ? dx : dy) * 1000 / 60;
     return time < kPrLayoutSmoothScrollMaxTime ? time : kPrLayoutSmoothScrollMaxTime;
 }
@@ -188,12 +217,12 @@ void prLayoutScrollerDestroy(PrLayoutScroller* PR_NULLABLE scroller) {
 }
 
 PrLayoutScrolled prLayoutScrollerScrollBy(PrLayoutScroller* scroller, const PrLayoutScrollLink* chain, uint32_t count,
-        PrLayoutVec delta, PrLayoutScrollerFlags flags, double time) {
+        PrLayoutVec delta, PrLayoutScrollerFlags flags, PrClockTime time) {
     return scrollAlong(scroller, chain, count, delta, flags, time);
 }
 
 PrLayoutScrolled prLayoutScrollerWheel(PrLayoutScroller* scroller, const PrLayoutScrollLink* chain, uint32_t count,
-        PrLayoutVec point, PrLayoutVec delta, PrLayoutWheelPhase phase, PrLayoutScrollerFlags flags, double time) {
+        PrLayoutVec point, PrLayoutVec delta, PrLayoutWheelPhase phase, PrLayoutScrollerFlags flags, PrClockTime time) {
     LayoutScroller* s = scroller;
     // A wheel that continues the sequence goes to the link that the sequence latched, and no further: a gesture that
     // brings a container to its end stops there, and the next gesture chains past it.
@@ -217,7 +246,7 @@ PrLayoutScrolled prLayoutScrollerWheel(PrLayoutScroller* scroller, const PrLayou
 }
 
 bool prLayoutScrollerKey(PrLayoutScroller* scroller, const PrLayoutScrollLink* chain, uint32_t count,
-        PrLayoutScrollKey key, PrVec2 direction, PrLayoutUnit line, PrLayoutScrollerFlags flags, double time) {
+        PrLayoutScrollKey key, PrVec2 direction, PrLayoutUnit line, PrLayoutScrollerFlags flags, PrClockTime time) {
     LayoutScroller* s = scroller;
     bool x = direction.x != 0;
     bool back = direction.x + direction.y < 0;
@@ -227,26 +256,26 @@ bool prLayoutScrollerKey(PrLayoutScroller* scroller, const PrLayoutScrollLink* c
         if (!s->host.describe(s->host.context, chain[i], &info) || info.kind != PrLayoutScrollLinkKind_Container)
             continue;
         // The room is measured from where a smooth scroll that runs is heading, which the key's scroll goes on from.
-        PrLayoutVec heading = headingOf(s, chain[i], info.offset);
-        PrLayoutUnit at = x ? heading.x : heading.y;
-        PrLayoutUnit room{};
+        PrLayoutScrollVec heading = headingOf(s, chain[i], info.offset);
+        int64_t at = x ? heading.x : heading.y;
+        int64_t room = 0;
         if ((info.userAxes & axis) != 0) {
-            PrLayoutUnit least = x ? info.range.left : info.range.top;
-            PrLayoutUnit greatest = x ? info.range.right : info.range.bottom;
+            int64_t least = x ? info.range.left : info.range.top;
+            int64_t greatest = x ? info.range.right : info.range.bottom;
             room = back ? at - least : greatest - at;
         }
-        if (room <= PrLayoutUnit{}) {
+        if (room <= 0) {
             if ((info.chainAxes & axis) == 0)
                 return false;
             continue;
         }
-        PrLayoutUnit extent = x ? info.port.x : info.port.y;
-        PrLayoutUnit distance = line;
-        if (key == PrLayoutScrollKey_Page && extent > line + line)
-            distance = extent - line;
+        int64_t extent = (x ? info.port.x : info.port.y).raw;
+        int64_t distance = line.raw;
+        if (key == PrLayoutScrollKey_Page && extent > 2 * distance)
+            distance = extent - line.raw;
         if (key == PrLayoutScrollKey_End || distance > room)
             distance = room;
-        PrLayoutVec to = heading;
+        PrLayoutScrollVec to = heading;
         if (x)
             to.x = back ? at - distance : at + distance;
         else
@@ -257,16 +286,16 @@ bool prLayoutScrollerKey(PrLayoutScroller* scroller, const PrLayoutScrollLink* c
     return false;
 }
 
-void prLayoutScrollerScrollTo(PrLayoutScroller* scroller, PrLayoutScrollLink link, PrLayoutVec offset, bool smooth,
-        double time) {
+void prLayoutScrollerScrollTo(PrLayoutScroller* scroller, PrLayoutScrollLink link, PrLayoutScrollVec offset,
+        bool smooth, PrClockTime time) {
     LayoutScroller* s = scroller;
     PrLayoutScrollLinkInfo info{};
     if (!s->host.describe(s->host.context, link, &info) || info.kind != PrLayoutScrollLinkKind_Container)
         return;
-    PrLayoutVec to = clampOffset(offset, info.range);
+    PrLayoutScrollVec to = prLayoutScrollClamp(offset, info.range);
     if (smooth) {
         if (to != info.offset || scrollOf(s, link) != nullptr || s->host.glide != nullptr)
-            startSmooth(s, link, info.offset, to, time);
+            startSmooth(s, link, info.offset, to, info.range, time);
         return;
     }
     cancelSmooth(s, link);
@@ -274,7 +303,7 @@ void prLayoutScrollerScrollTo(PrLayoutScroller* scroller, PrLayoutScrollLink lin
         s->host.move(s->host.context, link, to);
 }
 
-bool prLayoutScrollerTarget(const PrLayoutScroller* scroller, PrLayoutScrollLink link, PrLayoutVec* out) {
+bool prLayoutScrollerTarget(const PrLayoutScroller* scroller, PrLayoutScrollLink link, PrLayoutScrollVec* out) {
     LayoutScroller* s = const_cast<PrLayoutScroller*>(scroller);
     if (const SmoothScroll* running = scrollOf(s, link)) {
         *out = running->to;
@@ -291,7 +320,7 @@ void prLayoutScrollerCancel(PrLayoutScroller* scroller, PrLayoutScrollLink link)
     cancelSmooth(scroller, link);
 }
 
-bool prLayoutScrollerStep(PrLayoutScroller* scroller, double time, PrLayoutScrollArrivedFn PR_NULLABLE arrived,
+bool prLayoutScrollerStep(PrLayoutScroller* scroller, PrClockTime time, PrLayoutScrollArrivedFn PR_NULLABLE arrived,
         void* PR_NULLABLE context) {
     LayoutScroller* s = scroller;
     // CSS's `ease` (css-easing-2/#cubic-bezier-easing-functions).
@@ -300,25 +329,63 @@ bool prLayoutScrollerStep(PrLayoutScroller* scroller, double time, PrLayoutScrol
     // or stop a smooth scroll.
     struct Stepped {
         PrLayoutScrollLink link;
-        PrLayoutVec offset;
+        PrLayoutScrollVec offset;
+        PrLayoutScrollVec rest;     // what the scroll had yet to move before the step
         bool arrived;
     };
     RawArray<Stepped> stepped;
     uint32_t kept = 0;
     for (uint32_t i = 0; i < s->scrolls.count; ++i) {
         SmoothScroll scroll = s->scrolls.data[i];
+        // What the scroll had yet to move from where it last placed the container.
+        PrLayoutScrollVec rest = scroll.to - scroll.placed;
+        PrLayoutScrollLinkInfo info{};
+        bool there = s->host.describe(s->host.context, scroll.link, &info);
+        if (!there || info.kind != PrLayoutScrollLinkKind_Container) {
+            stepped.push(Stepped{scroll.link, scroll.placed, rest, true});
+            continue;
+        }
+        if (prClockTimeIsNone(scroll.start))
+            scroll.start = time;
+        // What moved the container since the last step moves the target as far, and the edges that the scroll heads to
+        // stay its target as the range changes.
+        scroll.to = scroll.to + (info.offset - scroll.placed);
+        if ((scroll.edges & ScrollEdge_Left) != 0)
+            scroll.to.x = info.range.left;
+        if ((scroll.edges & ScrollEdge_Right) != 0)
+            scroll.to.x = info.range.right;
+        if ((scroll.edges & ScrollEdge_Top) != 0)
+            scroll.to.y = info.range.top;
+        if ((scroll.edges & ScrollEdge_Bottom) != 0)
+            scroll.to.y = info.range.bottom;
+        // The step covers the share of what remains that the easing gives the time since the last.
         double input = scroll.duration > 0 ? (time - scroll.start) / scroll.duration : 1;
         bool done = input >= 1;
-        PrLayoutVec offset = done ? scroll.to : between(scroll.from, scroll.to, prLayoutEase(&ease, input, false));
+        double eased = done ? 1 : prLayoutEase(&ease, input, false);
+        double share = scroll.eased < 1 ? (eased - scroll.eased) / (1 - scroll.eased) : 1;
+        PrLayoutScrollVec offset = prLayoutScrollClamp(between(info.offset, scroll.to, share), info.range);
+        scroll.placed = offset;
+        scroll.eased = eased;
         if (!done)
             s->scrolls.data[kept++] = scroll;
-        stepped.push(Stepped{scroll.link, offset, done});
+        stepped.push(Stepped{scroll.link, offset, rest, done});
     }
     s->scrolls.count = kept;
     for (const Stepped& step : stepped) {
         PrLayoutScrollLinkInfo info{};
-        if (s->host.describe(s->host.context, step.link, &info) && info.offset != step.offset)
-            s->host.move(s->host.context, step.link, clampOffset(step.offset, info.range));
+        bool there = s->host.describe(s->host.context, step.link, &info);
+        // A container that is gone stops its scroll, and one that has since become a taker takes the rest of it. Either
+        // arrives where it stops.
+        if (!there || info.kind != PrLayoutScrollLinkKind_Container) {
+            cancelSmooth(s, step.link);
+            if (there && s->host.take != nullptr && step.rest != PrLayoutScrollVec{})
+                s->host.take(s->host.context, step.link, prLayoutScrollVecToVec(step.rest));
+            if (arrived != nullptr)
+                arrived(context, step.link);
+            continue;
+        }
+        if (info.offset != step.offset)
+            s->host.move(s->host.context, step.link, step.offset);
         if (step.arrived && arrived != nullptr)
             arrived(context, step.link);
     }
@@ -327,7 +394,7 @@ bool prLayoutScrollerStep(PrLayoutScroller* scroller, double time, PrLayoutScrol
 }
 
 bool prLayoutScrollerPressScrollbar(PrLayoutScroller* scroller, PrLayoutScrollLink link, const PrLayoutScrollbarHit* hit,
-        PrVec2 point, double time) {
+        PrVec2 point, PrClockTime time) {
     LayoutScroller* s = scroller;
     s->holding = false;
     PrLayoutScrollLinkInfo info{};
@@ -337,10 +404,10 @@ bool prLayoutScrollerPressScrollbar(PrLayoutScroller* scroller, PrLayoutScrollLi
     float along = x ? point.x : point.y;
     // A press on the track moves the thumb's center to the point, and the drag goes on from there.
     if (hit->part != PrLayoutScrollbarPart_Thumb) {
-        PrVec2 at = prLayoutVecToPx(info.offset);
-        float moved = (along - hit->thumbCenter) * hit->perPx;
-        PrVec2 to = x ? PrVec2{at.x + moved, at.y} : PrVec2{at.x, at.y + moved};
-        prLayoutScrollerScrollTo(scroller, link, prLayoutVecFromPx(to), false, time);
+        PrDVec2 at = prLayoutScrollVecToPx(info.offset);
+        double moved = double(along - hit->thumbCenter) * double(hit->perPx);
+        PrDVec2 to = x ? PrDVec2{at.x + moved, at.y} : PrDVec2{at.x, at.y + moved};
+        prLayoutScrollerScrollTo(scroller, link, prLayoutScrollVecFromPx(to), false, time);
         s->host.describe(s->host.context, link, &info);
     }
     s->holding = true;
@@ -352,15 +419,15 @@ bool prLayoutScrollerPressScrollbar(PrLayoutScroller* scroller, PrLayoutScrollLi
     return true;
 }
 
-void prLayoutScrollerDragScrollbar(PrLayoutScroller* scroller, PrVec2 point, double time) {
+void prLayoutScrollerDragScrollbar(PrLayoutScroller* scroller, PrVec2 point, PrClockTime time) {
     LayoutScroller* s = scroller;
     if (!s->holding)
         return;
     bool x = s->heldAxis == PrLayoutScrollFlag_X;
-    PrVec2 from = prLayoutVecToPx(s->heldFrom);
-    float moved = ((x ? point.x : point.y) - s->heldAlong) * s->perPx;
-    PrVec2 to = x ? PrVec2{from.x + moved, from.y} : PrVec2{from.x, from.y + moved};
-    prLayoutScrollerScrollTo(scroller, s->held, prLayoutVecFromPx(to), false, time);
+    PrDVec2 from = prLayoutScrollVecToPx(s->heldFrom);
+    double moved = double((x ? point.x : point.y) - s->heldAlong) * double(s->perPx);
+    PrDVec2 to = x ? PrDVec2{from.x + moved, from.y} : PrDVec2{from.x, from.y + moved};
+    prLayoutScrollerScrollTo(scroller, s->held, prLayoutScrollVecFromPx(to), false, time);
 }
 
 void prLayoutScrollerReleaseScrollbar(PrLayoutScroller* scroller) {

@@ -13,10 +13,13 @@
 #include "css/tests/css_tests.h"
 #include "dom/src/dom_node.h"
 #include "dom/src/dom_xml.h"
+#include "tools/harness/harness_clock.h"
 
 #include "tools/harness/test.h"
 
 namespace pr_impl {
+
+using namespace harness;
 
 namespace {
 
@@ -281,8 +284,8 @@ TEST_CASE("a style rule's new selectors change its nested rules' specificity in 
     const CssRuleData* one = sheets.one->data->rules.data[0]->children.data[0];
     const CssRuleData* two = sheets.two->data->rules.data[0]->children.data[0];
     CHECK(one != two);
-    CHECK(one->selectors->complex[0].specificity == cssSpecificity(1, 0, 1));
-    CHECK(two->selectors->complex[0].specificity == cssSpecificity(0, 0, 2));
+    CHECK(cssRuleMatchedSelectors(one)->complex[0].specificity == cssSpecificity(1, 0, 1));
+    CHECK(cssRuleMatchedSelectors(two)->complex[0].specificity == cssSpecificity(0, 0, 2));
 }
 
 TEST_CASE("a flow-relative longhand maps to the physical one on its side, axis or corner in each writing mode") {
@@ -329,13 +332,14 @@ TEST_CASE("an xml-stylesheet instruction in the prolog fetches its CSS sheet, wh
     document->url = nullptr;
     REQUIRE(prUrlCreate("https://example.test/dir/a.svg", nullptr, PrCharset_Utf8, &document->url) == PrStatus_Ok);
     document->host = &host;
+    document->clock = manualClock();
     REQUIRE(domXmlParse(document, "<?xml-stylesheet href='blue.css' type='text/css' media='print' title='t'?>"
         "<?xml-stylesheet href='x.xsl' type='text/xsl'?><?xml-stylesheet href='alt.css' "
         "alternate='yes'?><svg xmlns='http://www.w3.org/2000/svg'/><?xml-stylesheet href='late.css'?>",
         {}, nullptr, nullptr) == PrStatus_Ok);
     REQUIRE(fetches.count() == 1);
     CHECK(fetches[0].url == "https://example.test/dir/blue.css");
-    PrBlob* body = prBlobCopy(prStringBytes("rect { fill: blue }"));
+    const PrBlob* body = prBlobCopy(prStringBytes("rect { fill: blue }"));
     DomFetchResult result{.status = PrStatus_Ok, .responseStatus = 200, .body = body};
     fetches[0].done(fetches[0].data, &result);
     prBlobRelease(body);

@@ -28,6 +28,7 @@
 #include "css/src/css_root.h"
 #include "css/src/css_rule.h"
 #include "css/src/css_value.h"
+#include "dom/src/dom_agent.h"
 #include "dom/src/dom_event.h"
 #include "dom/src/dom_node.h"
 #include "dom/src/dom_range.h"
@@ -1470,7 +1471,7 @@ bool addValue(CssValuePool* pool, PrCssProperty property, const SvgAnimateValue&
                 cssValuePoolAdd(pool, cssNumberValue(PrCssValueKind_Number, PrCssUnit_Number, value.numbers.data[0]));
             return true;
         case PrSvgValueType_Color:
-            cssValuePoolAddLegacyColor(pool, value.color);
+            cssValuePoolAddLegacyColor(pool, value.color, 0);
             return true;
         case PrSvgValueType_Path: {
             // d takes path data in path().
@@ -1637,7 +1638,7 @@ void applyChanges(SvgAnimations* a, const SvgOverlay& before, const SvgOverlay& 
         declare(a, after, declared.data[i]);
     changeClasses(a, before, after);
     for (uint32_t i = 0; i < animated.count; ++i) {
-        if (declared.find(animated.data[i]) == kArrayMissing)
+        if (!declared.contains(animated.data[i]))
             cssElementAnimated(animated.data[i]);
     }
     for (uint32_t i = 0; i < attributes.count; ++i) {
@@ -1845,6 +1846,7 @@ void driverSendEvents(void* PR_NULLABLE context) {
     for (uint32_t i = 0; i < events.count; ++i) {
         const SvgQueuedEvent& e = events.data[i];
         PrSvgTimeEventInit init = prSvgTimeEventInitDefault();
+        init.event.timeStamp = domDocumentNow(e.target->document);
         init.detail = e.detail;
         PrDomEvent* event = prSvgTimeEventAsEvent(prSvgTimeEventCreate(e.type, &init));
         event->trusted = true;
@@ -1972,9 +1974,10 @@ void requestScan(SvgAnimations* a) {
             a->scanQueued = false;
         domNodeRelease(document);
     };
-    if (host->queueMicrotask(host->context, scanTask, dropped, a->document))
-        return;
-    host->queueTask(host->context, scanTask, a->document, dropped);
+    if (host->agent != nullptr)
+        domAgentQueueMicrotask(host->agent, scanTask, dropped, a->document);
+    else
+        host->queueTask(host->context, scanTask, a->document, dropped);
 }
 
 // Returns the value that the animations give the attribute of `element`, or of its original if it is an instance in a

@@ -2,6 +2,7 @@
 
 #include "pr/html_forms.h"
 #include "pr/html_page.h"
+#include "pr/html_print.h"
 #include "pr/html_view.h"
 
 PrStatus prTestHtmlCApi(PrStringView source);
@@ -13,7 +14,8 @@ static PrStatus runScript(void* context, PrHtmlPage* page, const PrHtmlScript* s
 }
 
 PrStatus prTestHtmlCApi(PrStringView source) {
-    PrHtmlHost scripting = prHtmlHostDefault();
+    PrClock* clock = prClockManualCreate(0, (PrTimeSystem){0});
+    PrHtmlHost scripting = prHtmlHostDefault(clock);
     scripting.execute = runScript;
     PrHtmlPage* page = prHtmlPageCreate(&scripting);
     PrHtmlWindow* window = prHtmlPageWindow(page);
@@ -46,5 +48,6 @@ PrStatus prTestHtmlCApi(PrStringView source) {
     PrHtmlResponseHeaders headers = {.contentType = PR_SV("text/html"), .contentLanguage = PR_SV("en")};
     PrStatus status = prHtmlPageLoad(page, source, PR_SV("about:blank"), &headers);
     prHtmlPageDestroy(page);
+    prClockDestroy(clock);
     return status;
 }

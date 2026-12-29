@@ -4,11 +4,16 @@
 
 #include "pr/array.h"
 #include "pr/file.h"
+#include "pr/font_bundle.h"
 #include "pr/font_select.h"
 #include "pr/font_set.h"
 #include "pr/string_ops.h"
 #include "pr/text_buffer.h"
 
+#include "tools/harness/harness_files.h"
+#include "tools/harness/harness_resources.h"
+
+using namespace harness;
 using namespace pr;
 
 namespace suite {
@@ -44,7 +49,7 @@ bool split(PrStringView text, char separator, PrStringView* first, PrStringView*
 // Returns the font system that the font sets of every suite query, or null if there is none. It is created once and
 // lives for the process.
 PrFontSystem* PR_NULLABLE systemFonts() {
-    static PrFontSystem* PR_NULLABLE system = prFontSystemCreate(PrFontSystemBackend_Default);
+    static PrFontSystem* PR_NULLABLE system = prFontSystemCreate(PrFontSystemBackend_Default, systemFiles());
     return system;
 }
 
@@ -79,7 +84,7 @@ bool readLine(SuiteRender* out, PrStringView line, PrStringView root) {
         prTextBufferAppend(&file, value);
         PrFontFaceDescriptor descriptor = prFontFaceDescriptorDefault();
         const PrFont* font = nullptr;
-        PrBlob* opened = prFileOpen(prTextBufferView(&file));
+        const PrBlob* opened = prFileOpen(systemFiles(), prTextBufferView(&file));
         prTextBufferReset(&file);
         PrStatus status = opened != nullptr ? prFontCreate(opened, 0, nullptr, &font) : PrStatus_NotFound;
         prBlobRelease(opened);
@@ -87,6 +92,29 @@ bool readLine(SuiteRender* out, PrStringView line, PrStringView root) {
             return false;
         prFontSetAdd(fonts, &descriptor, font);
         prFontRelease(font);
+        return true;
+    }
+    if (setting == "bundle") {
+        Array<PrFontBundle> bundles;
+        PrStringView rest = value;
+        while (rest.size != 0) {
+            PrStringView name = rest;
+            if (!split(rest, ' ', &name, &rest))
+                rest = PrStringView{};
+            if (name == "Complete")
+                bundles.push(PrFontBundle_Complete);
+            else if (name == "Standard14")
+                bundles.push(PrFontBundle_Standard14);
+            else if (name == "NotoMono")
+                bundles.push(PrFontBundle_NotoMono);
+            else if (name == "Plex")
+                bundles.push(PrFontBundle_Plex);
+            else if (name == "NerdFontSymbols")
+                bundles.push(PrFontBundle_NerdFontSymbols);
+            else
+                return false;
+        }
+        prFontBundleInstall(fonts, programResources(), bundles.data(), bundles.count());
         return true;
     }
     if (setting == "alias") {
@@ -117,12 +145,16 @@ bool readLine(SuiteRender* out, PrStringView line, PrStringView root) {
         out->svgImage = true;
         return true;
     }
+    if (setting == "references" && value == "over background") {
+        out->referencesOverBackground = true;
+        return true;
+    }
     return false;
 }
 
 // Reads the settings file at `path` into `out`.
 bool readFile(SuiteRender* out, PrStringView path, PrStringView root) {
-    PrBlob* blob = prFileOpen(path);
+    const PrBlob* blob = prFileOpen(systemFiles(), path);
     if (blob == nullptr)
         return false;
     PrByteView mapping = prBlobBytes(blob);

@@ -21,7 +21,11 @@
 #include "pr/syntax_treesitter_python.h"
 #include "pr/syntax_treesitter_xml.h"
 
+#include "tools/harness/harness_clock.h"
+
 #include "tools/harness/test.h"
+
+using namespace harness;
 
 extern "C" int prTestSyntaxTreeSitterCApi(void);
 
@@ -55,7 +59,7 @@ struct Parsed {
     Parsed(const PrSyntaxLanguage* language, PrStringView text) {
         buffer = prTextEditBufferCreate(text);
         view = prTextEditViewCreate(buffer);
-        tree = prSyntaxTreeCreate(language, registry, buffer);
+        tree = prSyntaxTreeCreate(language, registry, buffer, manualClock());
         prSyntaxTreeUpdate(tree, kPrF64Infinity);
     }
 
@@ -227,7 +231,9 @@ TEST_CASE("a parse that runs out of time resumes at the next update, and the spa
         program.append(kProgram);
     PrSyntaxRegistry* registry = prSyntaxRegistryCreate();
     PrTextEditBuffer* buffer = prTextEditBufferCreate(program);
-    PrSyntaxTree* tree = prSyntaxTreeCreate(prSyntaxTreeSitterC(), registry, buffer);
+    // Each look at the clock moves it, so a parse spends its budget after the same work on every machine.
+    TickingClock clock(0.01);
+    PrSyntaxTree* tree = prSyntaxTreeCreate(prSyntaxTreeSitterC(), registry, buffer, &clock);
     CHECK_FALSE(prSyntaxTreeUpdate(tree, 0.5));
     CHECK(prSyntaxTreeIsPending(tree));
     CHECK(prSyntaxTreeSpans(tree, 0, 100, nullptr, 0) == 0);
@@ -254,7 +260,9 @@ TEST_CASE("an edit while a parse is halted starts the parse again from the edite
         program.append(kProgram);
     PrSyntaxRegistry* registry = prSyntaxRegistryCreate();
     PrTextEditBuffer* buffer = prTextEditBufferCreate(program);
-    PrSyntaxTree* tree = prSyntaxTreeCreate(prSyntaxTreeSitterC(), registry, buffer);
+    // Each look at the clock moves it, so a parse spends its budget after the same work on every machine.
+    TickingClock clock(0.01);
+    PrSyntaxTree* tree = prSyntaxTreeCreate(prSyntaxTreeSitterC(), registry, buffer, &clock);
     CHECK_FALSE(prSyntaxTreeUpdate(tree, 0.5));
     REQUIRE(prSyntaxTreeIsPending(tree));
     // The program's first line becomes a comment.
@@ -447,7 +455,7 @@ TEST_CASE("each built-in language is the language of a format that the classifie
         bool injected = false;
         for (PrStringView only : kInjected)
             injected = injected || language->name == only;
-        CHECK(injected == (reached.find(language) == kArrayMissing));
+        CHECK(injected == (!reached.contains(language)));
     }
     prSyntaxRegistryDestroy(registry);
 }
@@ -500,13 +508,15 @@ TEST_CASE("JavaScript's regular expressions inject their grammar, and JSON with 
 
 TEST_CASE("Neovim's predicates test a capture's text with Lua's patterns, and its node's parent and ancestors") {
     const char kHighlights[] = "(identifier) @variable\n"
+        "((identifier) @short (#lua-match? @short \"^[%S]$\"))\n"
         "((identifier) @constant (#lua-match? @constant \"^[A-Z][A-Z_%d]*$\"))\n"
         "((identifier) @parameter (#has-parent? @parameter parameter_declaration))\n"
         "((identifier) @returned (#has-ancestor? @returned return_statement) (#not-lua-match? @returned \"^%u\"))\n";
     PrSyntaxTreeSitterDesc desc{.name = "c", .grammar = tree_sitter_c(), .highlights = kHighlights};
     const PrSyntaxLanguage* language = prSyntaxTreeSitterLanguageCreate(&desc);
     Parsed h(language, "int f(int count) { return LIMIT_2 + count; }\n");
-    CHECK(h.at("f(") == "variable");
+    // A complemented class may be in a set.
+    CHECK(h.at("f(") == "short");
     CHECK(h.at("count)") == "parameter");
     CHECK(h.at("LIMIT_2") == "constant");
     CHECK(h.at("count;") == "returned");

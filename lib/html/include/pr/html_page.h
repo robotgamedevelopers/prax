@@ -160,12 +160,6 @@ typedef struct PrHtmlHost {
     // javascript: URLs.
     bool (*PR_NULLABLE evaluate)(void* PR_NULLABLE context, PrHtmlPage* page, PrStringView source, PrRawString* out);
 
-    // Queues `run`, called with `data`, as a microtask (html/#queue-a-microtask). The host runs it along with its
-    // script engine's jobs, or calls `drop` with `data` in its place if the engine goes first. Returns false, leaving
-    // `data` with the caller, if the host cannot queue it. If null, no microtasks run.
-    bool (*PR_NULLABLE microtask)(void* PR_NULLABLE context, PrHtmlPage* page, void (*PR_NONNULL run)(void* data),
-        void (*PR_NONNULL drop)(void* data), void* data);
-
     // Sets `child` to the host of a page that is about to be created for an iframe of `parent`. `child` starts as the
     // default host. Null gives each such page the default host, which runs no scripts.
     void (*PR_NULLABLE frame)(void* PR_NULLABLE context, PrHtmlPage* parent, struct PrHtmlHost* child);
@@ -192,8 +186,10 @@ typedef struct PrHtmlHost {
     void (*PR_NULLABLE windowOpened)(void* PR_NULLABLE context, PrHtmlPage* page);
 
     // Called when a document commits, once its window's time origin is set and before any of its content runs. A host
-    // that steps a clock of its own advances it here, since a document's scripts run after its time origin.
-    void (*PR_NULLABLE documentCommitted)(void* PR_NULLABLE context, PrHtmlPage* page);
+    // that steps a clock of its own advances it here, since a document's scripts run after its time origin. `replaces`
+    // is true if the document takes the place of one that the page's browsing context showed, other than its initial
+    // about:blank: a navigation of a frame or of the page after the first.
+    void (*PR_NULLABLE documentCommitted)(void* PR_NULLABLE context, PrHtmlPage* page, bool replaces);
 
     // Called before the page's window closes: before the window of a document that a navigation commits takes its
     // place, and before the page is destroyed. A closed window runs nothing, and lives while references to it remain
@@ -214,7 +210,8 @@ typedef struct PrHtmlHost {
         const PrDomElement* element, PrDomHostState wanted);
 
     // The agent whose event loop runs the page, and whose threads run its rendering. It must outlive the page. If null,
-    // a top-level page gets a new agent, and an iframe's page uses the agent of its parent.
+    // a top-level page gets a new agent. An iframe's page always uses the agent of its parent, whose rendering updates
+    // render the iframe's documents with the parent's.
     PrDomAgent* PR_NULLABLE agent;
 
     // The text font and shaper that the page renders its documents' text with (PrCssPresentationDesc). The shaper and
@@ -266,15 +263,13 @@ typedef struct PrHtmlHost {
     // in its top-level page's history and ignores this member.
     PrHtmlSessionHistory* PR_NULLABLE sessionHistory;
 
-    // The monotonic clock, in milliseconds, that the window's timers, animation frames and animations run on. It never
-    // goes back. If null, the system's clock is used. A host that steps a clock of its own runs the event loop
-    // deterministically.
-    double (*PR_NULLABLE now)(void* PR_NULLABLE context);
-
-    // The wall clock that the window's dates read, in milliseconds since 1970 (prHtmlWindowCurrentTime). If null, it is
-    // the wall time of the window's time origin plus the time since then on `now`. A host that steps `now` gives a wall
-    // clock that also moves while a script runs, so that a script that waits on dates in a loop ends.
-    double (*PR_NULLABLE wallNow)(void* PR_NULLABLE context);
+    // The clock that the window's timers, animation frames and animations run on, by its monotonic time, and that its
+    // dates read, by its system time (prHtmlWindowCurrentTime). It must outlive the page. If null, it is the agent's
+    // (prDomAgentCreate), and a host that gives no agent gives a clock. A host that steps a clock of its own runs the
+    // event loop deterministically, and gives a system time that also moves while a script runs, so that a script that
+    // waits on dates in a loop ends. An iframe's page always uses the clock of its parent, whose rendering updates time
+    // the iframe's documents with the parent's.
+    const PrClock* PR_NULLABLE clock;
 
     // Which animation frames the event loop runs. An iframe's page uses the value from its own host.
     PrHtmlAnimationFrames animationFrames;
@@ -283,29 +278,27 @@ typedef struct PrHtmlHost {
     // the User-Agent string of the fetcher. An iframe's host starts with the mode of its parent's host.
     PrHtmlNavigatorCompatibilityMode navigatorCompatibilityMode;
 
-    // Called at the end of each rendering update (html/#update-the-rendering). If set, the update first brings the
-    // document's presentation fully up to date, including layout, so that the host can check it
-    // (prCssPresentationVerify). This is the same work that a geometry read does. If null, nothing is called, and the
-    // update computes only styles.
+    // Called at the end of each rendering update that renders the page's document (html/#update-the-rendering), with
+    // its presentation settled for the frame, as a host that shows the document shows it. A host can check it then
+    // (prCssPresentationVerify). If null, nothing is called.
     void (*PR_NULLABLE rendered)(void* PR_NULLABLE context, PrHtmlPage* page);
 } PrHtmlHost;
 
-// Returns the default host, with every member null. Its navigator compatibility mode is
-// PrHtmlNavigatorCompatibilityMode_Gecko, which names no vendor. It runs no scripts.
-static inline PrHtmlHost prHtmlHostDefault(void) {
-    PrHtmlHost value = {.navigatorCompatibilityMode = PrHtmlNavigatorCompatibilityMode_Gecko};
+// Returns the default host on `clock` (PrHtmlHost::clock), with every other member null. Its navigator compatibility
+// mode is PrHtmlNavigatorCompatibilityMode_Gecko, which names no vendor. It runs no scripts.
+static inline PrHtmlHost prHtmlHostDefault(const PrClock* PR_NULLABLE clock) {
+    PrHtmlHost value = {.clock = clock, .navigatorCompatibilityMode = PrHtmlNavigatorCompatibilityMode_Gecko};
     return value;
 }
 
 // Creates the Window and its initial Document without executing scripts. The page owns the Window, everything that the
-// Window owns, and the pages of its iframes. The page holds a reference to its document, and copies `host`. A null host
-// disables scripting.
-PrHtmlPage* prHtmlPageCreate(const PrHtmlHost* PR_NULLABLE host);
+// Window owns, and the pages of its iframes. The page holds a reference to its document, and copies `host`.
+PrHtmlPage* prHtmlPageCreate(const PrHtmlHost* host);
 
 // Creates the page of the new top-level browsing context that `opening` requests, as prHtmlPageCreate does. Call it
 // only from within PrHtmlHost::openWindow. Unless the context has no opener, its initial about:blank has the opener's
 // origin. The page runs on the agent of the page that opened it, and `host`'s agent is ignored.
-PrHtmlPage* prHtmlPageOpen(const PrHtmlHost* PR_NULLABLE host, const PrHtmlWindowOpening* opening);
+PrHtmlPage* prHtmlPageOpen(const PrHtmlHost* host, const PrHtmlWindowOpening* opening);
 
 // Destroys the page and its Window. First destroys the runtime of the Window's scripts, and every object that refers to
 // the Window, such as an event targeted at it. The document lives on while references to it remain. The scripts that
@@ -331,22 +324,30 @@ PrHtmlPage* PR_NULLABLE prHtmlWindowPage(PrHtmlWindow* window);
 // that the page created.
 PrDomAgent* prHtmlPageAgent(PrHtmlPage* page);
 
+// Returns the clock that the page's windows run on (PrHtmlHost::clock).
+const PrClock* prHtmlPageClock(const PrHtmlPage* page);
+
 // Parses `source` into a new Document at `url`, runs its scripts, and fires the Window's load event. `headers` are the
 // response's headers, or null for none. The XML parser parses an XML MIME type (mimesniff/#xml-mime-type). Another
 // image type, or a video or audio type, makes a media document (html/#read-media). Its one element fetches the resource
 // at `url`, and `source` is not read. Markdown (text/markdown) makes an HTML document whose body holds what
-// prHtmlSetMarkdown gives, with lib/markdown's default options, and the document runs no script. A JavaScript or JSON
-// type, text/css, text/plain or text/vtt makes a text document (html/#read-text), whose body holds `source` as the text
-// of a pre element. The HTML parser parses text/html, or a response without a Content-Type. The engine does not render
-// any other type, such as application/pdf. For those, the call returns NotSupported and leaves the current Document in
-// place, as a navigation to such a resource does (html/#navigate-non-Document). The first language of the
-// Content-Language header is the document's default language if no pragma sets one (html/#pragma-set-default-language).
-// If an XML document is not well-formed, its content is replaced with a parsererror element that describes the error,
-// in the same way as for DOMParser.
+// prHtmlSetMarkdown gives, with the extensions that the type's variant names (RFC 7763), and whose title and html
+// element's lang are the Markdown's title and language (prMarkdownAppendTitle, prMarkdownLanguage). The document runs
+// no script. A JavaScript or JSON type, text/css, text/plain or text/vtt makes a text document (html/#read-text), whose
+// body holds `source` as the text of a pre element. The HTML parser parses text/html, or a response without a
+// Content-Type. A PDF (application/pdf or text/pdf) makes the PDF viewer's document (html/#navigate-ua-inline): an HTML
+// document of an opaque origin whose pages show the PDF that `source` holds, which it reads with the host's codecs and
+// fonts, or which says that the PDF does not read. The engine does not render any other type. For those, the call
+// returns NotSupported and leaves the current Document in place, as a navigation to such a resource does
+// (html/#navigate-non-Document). The first language of the Content-Language header is the document's default language
+// if no pragma sets one (html/#pragma-set-default-language). If an XML document is not well-formed, its content is
+// replaced with a parsererror element that describes the error, in the same way as for DOMParser.
 //
 // The parse waits in tasks for each script that blocks it and is fetched, and the end of the load waits for whatever
-// delays it, as for a streamed load. A document that fetches nothing loads within this call. If the URL parser rejects
-// `url`, returns its status and leaves the current Document in place. Returns InvalidState during another load.
+// delays it, as for a streamed load. A document that fetches nothing loads within this call. Outside a task and outside
+// the agent's script (prDomAgentScriptRunning), the call ends in a microtask checkpoint of the page's agent, as the
+// task that would parse the response does. If the URL parser rejects `url`, returns its status and leaves the current
+// Document in place. Returns InvalidState during another load.
 PrStatus prHtmlPageLoad(PrHtmlPage* page, PrStringView source, PrStringView url,
     const PrHtmlResponseHeaders* PR_NULLABLE headers);
 
@@ -354,7 +355,8 @@ PrStatus prHtmlPageLoad(PrHtmlPage* page, PrStringView source, PrStringView url,
 // (html/#navigate-html). prHtmlPageAppendLoad delivers each piece, and prHtmlPageEndLoad marks the end of the source.
 // Tasks of the event loop parse what has arrived, one slice at a time. Rendering opportunities come between those
 // tasks, so the document renders as it arrives. The parse stops (html/#the-end) in the task that parses the end of the
-// source. A media document is made at once, and ignores the pieces. Returns the same statuses as prHtmlPageLoad.
+// source. A media document is made at once, and ignores the pieces. A PDF viewer's document is made once the last piece
+// has arrived. Returns the same statuses as prHtmlPageLoad.
 PrStatus prHtmlPageBeginLoad(PrHtmlPage* page, PrStringView url, const PrHtmlResponseHeaders* PR_NULLABLE headers);
 void prHtmlPageAppendLoad(PrHtmlPage* page, PrStringView bytes);
 void prHtmlPageEndLoad(PrHtmlPage* page);
@@ -397,6 +399,12 @@ bool prHtmlPageIsNavigating(const PrHtmlPage* page);
 // Returns true while the page waits for the response to a fetch that it started (PrHtmlHost::fetcher), or for the whole
 // of its navigation's document (prHtmlPageNavigate).
 bool prHtmlPageIsFetching(const PrHtmlPage* page);
+
+// Returns true if the next rendering opportunity of the event loop of the page's top-level window would update the
+// rendering (html/#update-the-rendering): a document of its frame tree changed since the last update, or has an
+// animation, a frame request or other work for one, or its view has something to show. A host whose page answers false
+// shows the documents as they are.
+bool prHtmlPageRendersNext(const PrHtmlPage* page);
 
 // Returns the number of fetches that the page waits for (prHtmlPageIsFetching), counting its navigation's document as
 // one.
@@ -488,13 +496,9 @@ PrCssPresentation* PR_NULLABLE prHtmlPagePresentation(PrHtmlPage* page);
 // its boxes: the content of the outermost svg elements of a page's presentation. Returns true if anything was laid out.
 bool prHtmlPresentationUpdate(PrCssPresentation* presentation, PrLayoutVec extent);
 
-// Starts a job of the agent's layout thread for a presentation, as prCssPresentationStart does, with what the browsing
-// context draws in its boxes brought up to date first.
-void prHtmlPresentationStart(PrCssPresentation* presentation, PrLayoutVec extent);
-
 // Returns the time on the host's clock at which the Window's timeline starts (hr-time-3/#sec-time-origin). The
-// timeline's time, which the presentation's animations run on, is the clock's time minus this value.
-double prHtmlPageTimeOrigin(PrHtmlPage* page);
+// timeline's time, which the presentation's animations run on, is the milliseconds from this time.
+PrClockTime prHtmlPageTimeOrigin(PrHtmlPage* page);
 
 // Returns the URL of the icon that represents the window's document (html/#rel-icon), which a host fetches and shows
 // beside the page's title. It is the last link in tree order whose rel holds icon, skipping a link whose type the

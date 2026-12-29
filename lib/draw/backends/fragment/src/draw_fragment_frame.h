@@ -184,13 +184,13 @@ inline PrIRect fragmentInstancePixels(const FragmentInstance& i, PrVec2 offset, 
 constexpr float kFragmentOpaqueMinPixels = 16384;
 
 // Returns true if the instance of Solid coverage replaces every pixel that it shades with its color: its quad lies on
-// whole pixels within its clip's rectangle, its color's alpha is one, and the clip has no shape or mask. Such an
-// instance with no paint record draws the same with blending off. It takes only instances of kFragmentOpaqueMinPixels
-// or more.
+// whole pixels within its clip's rectangle, its color's alpha is one, the clip has no shape or mask, and it draws
+// source-over rather than adding. Such an instance with no paint record draws the same with blending off. It takes only
+// instances of kFragmentOpaqueMinPixels or more.
 inline bool fragmentInstanceIsOpaque(const FragmentInstance& i, const FragmentClip* PR_NULLABLE clip) {
     const PrAffine2& t = i.transform;
-    if ((i.flags & FragmentInstanceFlag_Coverage) != FragmentCoverage_Solid || PrColor(i.color).a < 1 || t.a != 1 ||
-            t.b != 0 || t.c != 0 || t.d != 1)
+    if ((i.flags & FragmentInstanceFlag_Coverage) != FragmentCoverage_Solid || (i.flags & FragmentInstanceFlag_Adds) != 0 ||
+            PrColor(i.color).a < 1 || t.a != 1 || t.b != 0 || t.c != 0 || t.d != 1)
         return false;
     PrRect box{i.bounds.left + t.e, i.bounds.top + t.f, i.bounds.right + t.e, i.bounds.bottom + t.f};
     if (!prRectIsOnPixels(box) || prRectWidth(box) * prRectHeight(box) < kFragmentOpaqueMinPixels)
@@ -241,6 +241,12 @@ inline FragmentClass fragmentInstanceClass(const FragmentInstance& i) {
     return (i.flags & FragmentInstanceFlag_Class) >> kFragmentClassShift;
 }
 
+// Returns which pipeline draws the instance among those of the classes: its class, past FragmentClass_Count if it adds.
+inline uint32_t fragmentInstanceBlend(const FragmentInstance& i) {
+    return fragmentInstanceClass(i) + ((i.flags & FragmentInstanceFlag_Adds) != 0 ? FragmentClass_Count : 0);
+}
+static_assert(2 * FragmentClass_Count <= 32, "a mask of 32 bits holds each instance's fragmentInstanceBlend");
+
 // What a texture request does.
 enum {
     FragmentTextureOp_Create,     // creates a texture of the texels' size, holding them
@@ -263,6 +269,23 @@ struct FragmentTextureRequest {
     PrPixelView texels;                     // Create: the size and the texels; Update: the region's texels
 };
 
+// A texture of Y'CbCr of the host's that the frame reads where its paints cannot sample the planes. The driver resolves
+// it into an RGB texture of its own as it prepares the frame, which entry `entry` of the frame's table reads, and frees
+// that texture once the frame's work no longer reads it. An entry of kArrayMissing is one that no paint reads resolved.
+struct FragmentYcbcr {
+    PrTextureView texture;                  // of a planar format
+    PrUVec2 extent;
+    uint32_t entry;                         // the index in the frame's textures
+};
+
+// A plane of a texture of Y'CbCr of the host's that a paint samples. Entry `entry` of the frame's table names the
+// texture as a host texture, and the driver reads the texture of plane `plane` there instead (prGpuTexturePlane).
+struct FragmentPlane {
+    PrGpuTexture texture;
+    uint32_t plane;
+    uint32_t entry;                         // the index in the frame's textures
+};
+
 // The data that preparing builds for the driver. The driver carries out the requests first. It then runs the passes in
 // order: the passes into layers while preparing, and the passes into the target while rendering. A frame stays valid
 // until the PrDrawFrame that holds it is destroyed. The requests' texels stay valid until the next prepare.
@@ -274,6 +297,10 @@ struct FragmentFrame {
     uint32_t textureCount;
     const PrGpuTexture* PR_NULLABLE hostTextures;  // the host's textures that the frame reads
     uint32_t hostTextureCount;
+    const FragmentYcbcr* PR_NULLABLE ycbcrs;       // the host's textures of Y'CbCr that the frame resolves
+    uint32_t ycbcrCount;
+    const FragmentPlane* PR_NULLABLE planes;       // the planes of the host's textures that the frame samples
+    uint32_t planeCount;
 
     // The gradients' ramps. A ramp's table holds its colors at the kFragmentRampResolution + 1 even steps of the
     // parameter from 0 to 1, premultiplied, which a shader interpolates between within a step. A ramp's cells hold, for

@@ -6,7 +6,6 @@ pr_library(draw INCLUDE include
     src/draw_display.cpp
     src/draw_filter.cpp
     src/draw_glyph.cpp
-    src/draw_host_texture.cpp
     src/identity.cpp
     src/draw_list.cpp
     src/draw_lower.cpp
@@ -48,10 +47,12 @@ pr_backend(draw fragment SHARED atlas INCLUDE backends/fragment/include SOURCES
     backends/fragment/src/draw_fragment_group.cpp
     backends/fragment/src/draw_fragment_kept.cpp
     backends/fragment/src/draw_fragment_reference.cpp
-    backends/fragment/src/draw_fragment_walk.cpp LINK prax::color prax::geom prax::image prax::path PUBLIC prax::gpu)
+    backends/fragment/src/draw_fragment_walk.cpp LINK prax::color prax::geom prax::image prax::path prax::texture
+    PUBLIC prax::gpu)
 
 # Writers. A writer rasterizes what its format cannot express with the renderer that its caller provides.
-pr_backend(draw pdf SHARED writer INCLUDE backends/pdf/include SOURCES backends/pdf/src/draw_pdf.cpp LINK prax::font)
+pr_backend(draw pdf SHARED writer INCLUDE backends/pdf/include SOURCES backends/pdf/src/draw_pdf.cpp LINK prax::color prax::font
+    prax::pdf)
 pr_backend(draw svg SHARED writer INCLUDE backends/svg/include SOURCES backends/svg/src/draw_svg.cpp)
 
 # Build steps of backends other than compiling their sources.
@@ -77,7 +78,6 @@ if (PR_DEVELOP)
     pr_module_tests(draw
         tests/test_compare.cpp
         tests/test_draw_c.c
-        tests/test_draw_host_texture.cpp
         tests/test_draw_list.cpp
         tests/test_draw_lower.cpp
         tests/test_draw_projection.cpp
@@ -103,7 +103,7 @@ if (PR_DEVELOP)
         target_link_libraries(draw_tests PRIVATE prax::draw_fragment)
     endif()
     if (TARGET pr_draw_pdf)
-        target_link_libraries(draw_tests PRIVATE prax::draw_pdf)
+        target_link_libraries(draw_tests PRIVATE prax::draw_pdf prax::pdf)
     endif()
     if (TARGET pr_draw_svg)
         target_link_libraries(draw_tests PRIVATE prax::draw_svg)
@@ -174,5 +174,7 @@ if (PR_DEVELOP)
         endif()
         target_compile_definitions(draw_page_tests PRIVATE PR_FONTS_DIR="/fonts")
         target_link_libraries(draw_page_tests PRIVATE draw_compare prax::color prax::image prax::compress)
+        target_link_libraries(draw_page_tests PRIVATE prax::file test_files)
     endif()
+    target_link_libraries(draw_tests PRIVATE prax::file harness_files test_files)
 endif()

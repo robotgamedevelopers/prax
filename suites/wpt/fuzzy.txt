@@ -3,6 +3,13 @@
 # indented reason: why the engine's render differs from the reference by more than the test allows, and why that is not
 # an error. An override holds for every backend and pixel ratio.
 
+css/compositing/mix-blend-mode/mix-blend-mode-rotated-clip.html maxDifference=0-48;totalPixels=0-236
+    The rotated box is a stacking context that a blending descendant isolates, so its contents draw into a group,
+    rotated as they draw. Inside the group, the lime box's clip is antialiased along its diagonal edges, and the red
+    box overlays the partly covered lime there, which leaves part of the red where the group composites onto the page.
+    Overlay of red onto lime is lime, so the reference is lime throughout, and 236 pixels along the clip's edges differ
+    by up to 48. A renderer that draws the group unrotated, where the clip is axis-aligned, and rotates its result
+    covers no pixel of the clip in part.
 css/css-backgrounds/subpixel-repeat-no-repeat-mix.html maxDifference=0-24;totalPixels=0-40
     The test draws a 146-by-1 image in tiles of 116.8 by 0.8 px, and the reference in tiles of 117 by 1 px, so both
     minify it and sample its mip levels. Mipmap sampling is anisotropic, and its level comes from the footprint's minor
@@ -22,3 +29,10 @@ css/css-masking/clip-path/clip-path-inline-007.html maxDifference=0-64;totalPixe
     after in-flow content (w3c/csswg-drafts#14513). Where the clip path's curved edge crosses the outline, the
     outline's red blends with the glyph's green, while the reference shows only green. The engine's coverage of the
     curve differs in 364 pixels by up to 64, past the test's own allowance of 332 pixels by up to 62.
+css/css-text/white-space/text-wrap-balance-line-clamp-005.html maxDifference=0-79;totalPixels=0-2
+    The test clips its content to its padding box, and the reference, the same lines, does not clip. The padding box
+    starts at 20.59 px, and its clip rounds to 21, as every edge rounds to the nearest pixel, while glyphs stay where
+    layout placed them along the line (docs/layout.md). The first glyph of the third line inks the pixel column from 20
+    to 21 inside the padding box, over the border's inner pixel: the reference paints it there, and the test's clip
+    cuts it, so two pixels of that column differ by up to 79. A clip that rounds outward, or glyphs placed on whole
+    pixels, would draw them alike.

@@ -38,7 +38,7 @@ typedef uint32_t SceneLayerIndex;
 struct LayoutSceneLayer {
     PrLayoutNode node;
     SceneLayerIndex end;            // past the last layer of its subtree
-    SceneLayerIndex parent;         // the layer it is in, or kPaintScrollNone for the root's
+    SceneLayerIndex parent;         // the layer it is in, or kPaintScrollNone for the root's and a top layer box's
     uint32_t segmentsBefore;
     uint32_t order;                 // its order among the layers and slots that its parent's recording names
     uint32_t placement;             // the container it is in, or kPaintScrollNone for none, past the viewport
@@ -126,14 +126,22 @@ struct LayoutSceneRegion {
 // offset, negated, which follows from the offset of its scroll container.
 struct LayoutSceneContainer {
     PrLayoutNode node;              // kPrLayoutNodeNone for the viewport
+    uint32_t piece;                 // the piece of its box (LayoutContainerAt)
     uint32_t parent;                // the container it is in, in its layer or around it, or kPaintScrollNone
     SceneLayerIndex layer;          // the layer whose recording holds it, or kPaintScrollNone for the viewport
     uint32_t segment;               // the first of its layer's segments that holds its content
     uint32_t order;                 // its order among the layers and slots that its layer's recording names
     PrLayoutRect clip;
-    PrLayoutRect range;
+
+    // A scroll container's range of offsets, and the range of them over what it lays out. Along the axes `windowed`,
+    // its content is a window of a longer content, which `range` reaches over, whose origin is at `base` in the longer
+    // content (prLayoutNodeSetVirtualScroll). Along other axes, the ranges are the same and `base` is zero.
+    PrLayoutScrollRange range;
+    PrLayoutRect shown;
+    PrLayoutScrollVec base;
+    PrLayoutScrollFlags windowed;
+
     PrLayoutVec portExtent;
-    PrLayoutRect content;
     PrLayoutScrollFlags userAxes;
     PrLayoutScrollFlags chainAxes;
     LayoutContainerKind kind;       // no query names a box that only clips, or a sticky box
@@ -174,10 +182,11 @@ struct LayoutScenePage {
     PrLayoutVec offset;
 };
 
-// A scene. The viewport's scroll is its first scroll container, which holds the root's layer.
+// A scene. The viewport's scroll is its first scroll container, which holds the root's layer. The layers of the boxes
+// of the top layer follow the root's subtree, each in the viewport's scroll or past the viewport (prLayoutTreeLayout).
 struct LayoutScene {
     mutable Atomic<uint32_t> references; // changes behind const, as an immutable scene's holders come and go
-    RawArray<LayoutSceneLayer> layers;   // the root's first, each layer before its subtree
+    RawArray<LayoutSceneLayer> layers;   // the root's first, each layer before its subtree, then the top layer's
     RawArray<LayoutSceneTransform> transforms;
     RawArray<LayoutResolvedEffects> effects; // the resolved clip paths, masks, filters and blending of layers
     RawArray<LayoutSceneContainer> scrolls;
@@ -201,6 +210,9 @@ struct LayoutScene {
     // Whether a wheel anywhere over the viewport waits, as the tree's value was set (prLayoutTreeViewportWheelEvents).
     PrLayoutWheelEvents viewportWheelEvents;
 
+    // The scroll containers that no compositor scrolls, as the tree's were set (prLayoutTreeSetDependentScrolls).
+    RawArray<PrLayoutNode> dependentScrolls;
+
     // Whether the scrollbars show only while their container is active (prLayoutTreeScrollbarsWhileActive).
     bool scrollbarsWhileActive;
 
@@ -216,10 +228,6 @@ struct LayoutScene {
 
     float pixelRatio;              // the tree's target pixels per px, to which playing rounds scroll offsets
     bool caretHidden;              // true if the slots of the carets play nothing
-
-    // The moves that scroll anchoring made to the tree's offsets since the scene before this one
-    // (prLayoutSceneScrollAdjustments).
-    RawArray<PrLayoutScrollAdjustment> adjustments;
 
     // The root's background layers over the canvas, from the bottom up, and what they were drawn from: the root's
     // decoration, the root's border box `canvasBorder`, and the viewport's extent `canvasViewport`. A new scene reuses
@@ -257,22 +265,27 @@ void layoutScenePlay(const LayoutScene* scene, PrDrawList* list, const PrLayoutS
 // Frees the scene and releases its recordings.
 void layoutSceneDestroy(LayoutScene* scene);
 
-// Appends to `out` the effects that `tracks` give the scene's layers at `time`, one for each layer that a track sets at
-// that time, and returns the number of tracks that set a value. A transform is sampled with the extent of its layer's
-// reference box.
+// Appends to `out` the effects that `tracks` give the scene's layers at `time`, with its scroll containers at
+// `scrolls`, one for each layer that a track sets, and returns the number of tracks that set a value. A scrolled
+// track's timeline is at its container's offset, as layoutSceneScrollOffsets gives it, and a track whose container the
+// scene does not have sets nothing. A transform is sampled with the extent of its layer's reference box. `offsets` is
+// scratch that the call overwrites, which a caller that samples each frame keeps.
 uint32_t layoutSceneSampleTracks(const LayoutScene* scene, const PrLayoutTrack* PR_NULLABLE tracks, uint32_t count,
-    double time, RawArray<PrLayoutSceneEffect>& out);
+    double time, const PrLayoutSceneScroll* PR_NULLABLE scrolls, uint32_t scrollCount, RawArray<PrLayoutVec>& offsets,
+    RawArray<PrLayoutSceneEffect>& out);
 
 // Returns the scroll container of the scene that presents `node`, or kPaintScrollNone.
 uint32_t layoutSceneNodeScroll(const LayoutScene* scene, PrLayoutNode node);
 
-// Sets `out`, indexed by the scene's containers, to the offset at which each container is played. A scroll container's
-// offset is taken from `scrolls` and clamped to its range, or is zero if `scrolls` gives none. If `pixelRatio` is not
-// zero, the offset is then rounded to whole target pixels at that ratio, half up. A sticky box's offset follows from
-// its scroll container's, and a box that only clips has none. The cost is proportional to the number of containers if
-// `scrolls` follows the scene's order, as a tree's offsets do (prLayoutSceneScrolls), and to their product otherwise.
+// Sets `out`, indexed by the scene's containers, to the offset at which each container is played, and `positions`, if
+// given, to each scroll container's scroll offset. A scroll container's offset is taken from `scrolls` and clamped to
+// its range, or is zero if `scrolls` gives none. If `pixelRatio` is not zero, the offset is then rounded to whole
+// target pixels at that ratio, half up. A window of a longer content plays at its offset less its base, within the
+// range of what it lays out. A sticky box's offset follows from its scroll container's, and a box that only clips has
+// none. The cost is proportional to the number of containers if `scrolls` follows the scene's order, as a tree's
+// offsets do (prLayoutSceneScrolls), and to their product otherwise.
 void layoutSceneScrollOffsets(const LayoutScene* scene, const PrLayoutSceneScroll* PR_NULLABLE scrolls, uint32_t count,
-    float pixelRatio, RawArray<PrLayoutVec>& out);
+    float pixelRatio, RawArray<PrLayoutVec>& out, RawArray<PrLayoutScrollVec>* PR_NULLABLE positions = nullptr);
 
 // What a user's scroll at a point of a scene meets first: the container of the topmost segment, within the bounds of
 // what it draws, scrollport or slot at the point (ScrollFinder). If the scroll meets a slot, it also holds the slot and
@@ -299,6 +312,10 @@ LayoutScrollHit layoutSceneScrollAt(const LayoutScene* scene, PrLayoutVec point,
 // around it in the scene, across its layers, or the viewport for a container that none holds, such as a fixed box's.
 // Returns kPaintScrollNone past the viewport.
 uint32_t layoutSceneScrollNext(const LayoutScene* scene, uint32_t scroll);
+
+// Returns true if the container `scroll` of the scene is one that no compositor scrolls
+// (prLayoutTreeSetDependentScrolls).
+bool layoutSceneScrollDepends(const LayoutScene* scene, uint32_t scroll);
 
 } // namespace pr_impl
 

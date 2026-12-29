@@ -11,6 +11,7 @@
 #include "pr/unicode_grapheme.h"
 
 #include "layout/src/layout_cache.h"
+#include "layout/src/layout_clamp.h"
 #include "layout/src/layout_effects.h"
 #include "layout/src/layout_shaping.h"
 #include "layout/src/layout_sticky.h"
@@ -24,27 +25,69 @@ namespace {
 // ---------------------------------------------------------------------------------------------------------------------
 // Hit areas
 
-// Drops the cached hit areas.
-void clearHitBounds(LayoutQueries& queries) {
-    for (uint32_t i = 0; i < queries.hitBounds.count; ++i)
-        layoutFragmentRelease(queries.hitBounds.data[i].fragment);
-    queries.hitBounds.clear();
-    queries.hitIndex.clear();
+// Drops the cached areas of `entries`, which `index` finds by fragment.
+template <typename Entry>
+void clearAreas(RawArray<Entry>& entries, HashIndex& index) {
+    for (uint32_t i = 0; i < entries.count; ++i)
+        layoutFragmentRelease(entries.data[i].fragment);
+    entries.clear();
+    index.clear();
 }
 
-PrLayoutRect placedHitBounds(const LayoutTree* tree, const LayoutFragment* fragment, PrLayoutVec offset);
+// Drops the cached area of `fragment` from `entries`, which `index` finds by fragment, if it has one.
+template <typename Entry>
+void retireArea(RawArray<Entry>& entries, HashIndex& index, const LayoutFragment* fragment) {
+    uint32_t hash = prHashPointer(fragment, 0);
+    uint32_t at = index.find(hash, [&](uint32_t k) { return entries.data[k].fragment == fragment; });
+    if (at == kHashMissing)
+        return;
+    layoutFragmentRelease(fragment);
+    index.erase(hash, at);
+    uint32_t last = entries.count - 1;
+    if (at != last) {
+        const Entry& moved = entries.data[last];
+        index.relocate(prHashPointer(moved.fragment, 0), last, at);
+        entries.data[at] = moved;
+    }
+    entries.pop();
+}
 
-// Returns the area in which a fragment's subtree can be hit, from its top-left corner: its own box, and the areas that
-// its descendants reach, through the transforms of those that paint whole. A box that clips limits its content to
-// itself in the axes it clips. The area is cached while the effects of its nodes are the ones it was found for, and
-// while the tree holds the fragment, which is immutable.
-PrLayoutRect hitBounds(const LayoutTree* tree, const LayoutFragment* fragment) {
-    PrLayoutRect bounds = layoutRectAt(kLayoutVecZero, fragment->extent);
+// Drops the cached hit areas.
+void clearHitBounds(LayoutQueries& queries) {
+    clearAreas(queries.hitBounds, queries.hitIndex);
+}
+
+LayoutHitArea placedHitArea(const LayoutTree* tree, const LayoutFragment* fragment, PrLayoutVec offset);
+
+// Returns `bounds` cut by the clips of `fragment`, whose own box is `own`: in each axis that it clips, at its overflow
+// clip edge, which may reach past the box, if `axes`, and to its clip rectangle if it has one. The box stays in its own
+// bounds.
+PrLayoutRect hitClipped(const LayoutTree* tree, const LayoutFragment* fragment, PrLayoutRect own, PrLayoutRect bounds,
+        bool axes) {
     LayoutClips clips = layoutFragmentClips(tree, fragment);
-    bool clipped = layoutFragmentClipped(tree, fragment);
-    // A scroll container's clip is within its box, unlike an overflow clip edge, which a margin can move out.
-    if (fragment->childCount == 0 || (clips.x && clips.y && !clipped && layoutFragmentScrolls(tree, fragment)))
-        return bounds;
+    if (axes && (clips.x || clips.y)) {
+        PrLayoutRect edge = layoutOverflowClipEdge(tree, fragment, kLayoutVecZero);
+        if (clips.x) {
+            bounds.left = layoutUnitMin(own.left, layoutUnitMax(bounds.left, edge.left));
+            bounds.right = layoutUnitMax(own.right, layoutUnitMin(bounds.right, edge.right));
+        }
+        if (clips.y) {
+            bounds.top = layoutUnitMin(own.top, layoutUnitMax(bounds.top, edge.top));
+            bounds.bottom = layoutUnitMax(own.bottom, layoutUnitMin(bounds.bottom, edge.bottom));
+        }
+    }
+    if (layoutFragmentClipped(tree, fragment))
+        bounds = layoutRectUnion(own, layoutRectIntersect(bounds, layoutClipRect(tree, fragment->node, own)));
+    return bounds;
+}
+
+// Returns the area in which a fragment's subtree can be hit, from its top-left corner (LayoutHitArea): its own box, and
+// the areas that its descendants reach. The area is cached while the effects of its nodes are the ones it was found
+// for, and while the tree holds the fragment, which is immutable.
+LayoutHitArea hitArea(const LayoutTree* tree, const LayoutFragment* fragment) {
+    PrLayoutRect own = layoutRectAt(kLayoutVecZero, fragment->extent);
+    if (fragment->childCount == 0)
+        return LayoutHitArea{own, own};
     LayoutQueries& queries = tree->queries;
     if (queries.hitEffects != tree->effects) {
         clearHitBounds(queries);
@@ -53,46 +96,352 @@ PrLayoutRect hitBounds(const LayoutTree* tree, const LayoutFragment* fragment) {
     uint32_t hash = prHashPointer(fragment, 0);
     uint32_t at = queries.hitIndex.find(hash, [&](uint32_t i) { return queries.hitBounds.data[i].fragment == fragment; });
     if (at != kHashMissing)
-        return queries.hitBounds.data[at].bounds;
-    PrLayoutRect own = bounds;
+        return queries.hitBounds.data[at].area;
+    LayoutHitArea area{own, own};
     for (uint32_t i = 0; i < fragment->childCount; ++i) {
         const LayoutChild& child = fragment->children[i];
-        if (!layoutFragmentIsPoint(child.fragment))
-            bounds = layoutRectUnion(bounds, placedHitBounds(tree, child.fragment, child.offset));
+        if (layoutFragmentIsPoint(child.fragment))
+            continue;
+        LayoutHitArea placed = placedHitArea(tree, child.fragment, child.offset);
+        area.laid = layoutRectUnion(area.laid, placed.laid);
+        area.painted = layoutRectUnion(area.painted, placed.painted);
     }
-    // Content is cut at the overflow clip edge, which may reach past the box, and the box stays in its own bounds.
-    PrLayoutRect edge = clips.x || clips.y ? layoutOverflowClipEdge(tree, fragment, kLayoutVecZero) : own;
-    if (clips.x) {
-        bounds.left = layoutUnitMin(own.left, layoutUnitMax(bounds.left, edge.left));
-        bounds.right = layoutUnitMax(own.right, layoutUnitMin(bounds.right, edge.right));
-    }
-    if (clips.y) {
-        bounds.top = layoutUnitMin(own.top, layoutUnitMax(bounds.top, edge.top));
-        bounds.bottom = layoutUnitMax(own.bottom, layoutUnitMin(bounds.bottom, edge.bottom));
-    }
-    // A clip rectangle may reach past the box, so the box stays in its own bounds.
-    if (clipped)
-        bounds = layoutRectUnion(own, layoutRectIntersect(bounds, layoutClipRect(tree, fragment->node, own)));
+    // A scroll container's content is cut at its scrollport as painted, but no scroll offset moves it as laid out,
+    // where any of it may come into the scrollport, and the container is hit over its scrollable overflow.
+    bool scrolls = layoutFragmentScrolls(tree, fragment);
+    if (scrolls)
+        area.laid = layoutRectUnion(area.laid, fragment->overflow);
+    area.laid = hitClipped(tree, fragment, own, area.laid, !scrolls);
+    area.painted = hitClipped(tree, fragment, own, area.painted, true);
     layoutFragmentRetain(fragment);
-    queries.hitBounds.push(LayoutHitBound{fragment, bounds});
+    queries.hitBounds.push(LayoutHitBound{fragment, area});
     queries.hitIndex.insert(hash, queries.hitBounds.count - 1);
-    return bounds;
+    return area;
 }
 
 // Returns the area in which a fragment's subtree can be hit, at `offset` in its parent. If the fragment paints whole,
-// the area passes through its own transform, which its parent's walk applies around it.
-PrLayoutRect placedHitBounds(const LayoutTree* tree, const LayoutFragment* fragment, PrLayoutVec offset) {
-    PrLayoutRect bounds = layoutRectMoved(hitBounds(tree, fragment), offset);
+// the area as painted passes through its own transform, which its parent's walk applies around it.
+LayoutHitArea placedHitArea(const LayoutTree* tree, const LayoutFragment* fragment, PrLayoutVec offset) {
+    LayoutHitArea area = hitArea(tree, fragment);
+    area.laid = layoutRectMoved(area.laid, offset);
+    area.painted = layoutRectMoved(area.painted, offset);
     if (fragment->kind != LayoutFragmentKind_Box || !layoutFragmentPaintsWhole(tree, fragment))
-        return bounds;
+        return area;
     PrLayoutStyleIndex style = layoutTreeNode(tree, fragment->node).style;
     if (!layoutStyleTraits(tree->styles, style).transforms)
-        return bounds;
+        return area;
     PrDMatrix3 plane = layoutBoxPlane(tree, fragment, offset, nullptr);
     PrDAffine2 affine{};
     if (prDAffine2FromDMatrix3(&plane, &affine))
-        return layoutRectMapped(affine, bounds);
-    return layoutRectProjected(plane, bounds);
+        area.painted = layoutRectMapped(affine, area.painted);
+    else
+        area.painted = layoutRectProjected(plane, area.painted);
+    return area;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Text reaches
+
+LayoutTextReach placedTextReach(const LayoutTree* tree, const LayoutFragment* fragment, PrLayoutVec offset);
+
+// Adds `rect`, in both coordinates, to `reach`.
+void reachOver(LayoutTextReach& reach, PrLayoutRect laid, PrLayoutRect painted) {
+    bool empty = (reach.flags & (LayoutTextReachFlag_Horizontal | LayoutTextReachFlag_Vertical)) == 0;
+    reach.laid = empty ? laid : layoutRectUnion(reach.laid, laid);
+    reach.painted = empty ? painted : layoutRectUnion(reach.painted, painted);
+}
+
+// Adds the reach of a child to `reach`.
+void reachOver(LayoutTextReach& reach, const LayoutTextReach& child) {
+    if ((child.flags & (LayoutTextReachFlag_Horizontal | LayoutTextReachFlag_Vertical)) == 0)
+        return;
+    reachOver(reach, child.laid, child.painted);
+    reach.flags |= child.flags;
+}
+
+// Finds the reach of the text of a line at its top-left corner: its line box and each text fragment on it, and the
+// reaches of the atomic inlines on it.
+LayoutTextReach lineTextReach(const LayoutTree* tree, const LayoutFragment* line) {
+    LayoutTextReach reach{.fragment = line};
+    PrLayoutRect box = layoutRectAt(kLayoutVecZero, line->extent);
+    for (uint32_t i = 0; i < line->childCount; ++i) {
+        const LayoutChild& child = line->children[i];
+        const LayoutFragment* c = child.fragment;
+        if (c->kind != LayoutFragmentKind_Text) {
+            if (!layoutFragmentIsPoint(c))
+                reachOver(reach, placedTextReach(tree, c, child.offset));
+            continue;
+        }
+        PrLayoutRect rect = layoutRectUnion(box, layoutRectAt(child.offset, c->extent));
+        bool vertical = layoutStyleTraits(tree->styles, layoutFragmentStyle(tree, c)).vertical;
+        reachOver(reach, rect, rect);
+        reach.flags |= vertical ? LayoutTextReachFlag_Vertical : LayoutTextReachFlag_Horizontal;
+        // A sticky inline box around the text moves it as painted.
+        if (c->node != kPrLayoutNodeNone && layoutStickyInlineAround(tree, c->node) != kPrLayoutNodeNone)
+            reach.flags |= LayoutTextReachFlag_Warped;
+    }
+    return reach;
+}
+
+// Returns the reach of the text of a fragment's subtree, from its top-left corner, not moved by its own transform. A
+// scroll container's content reaches as far as every scroll offset that the container can take moves it, as painted.
+LayoutTextReach textReach(const LayoutTree* tree, const LayoutFragment* fragment) {
+    if (fragment->childCount == 0)
+        return LayoutTextReach{.fragment = fragment};
+    LayoutQueries& queries = tree->queries;
+    if (queries.reachEffects != tree->effects) {
+        clearAreas(queries.reaches, queries.reachIndex);
+        queries.reachEffects = tree->effects;
+    }
+    uint32_t hash = prHashPointer(fragment, 0);
+    uint32_t at = queries.reachIndex.find(hash, [&](uint32_t i) { return queries.reaches.data[i].fragment == fragment; });
+    if (at != kHashMissing)
+        return queries.reaches.data[at];
+    LayoutTextReach reach{.fragment = fragment};
+    if (fragment->kind == LayoutFragmentKind_Line) {
+        reach = lineTextReach(tree, fragment);
+    } else {
+        for (uint32_t i = 0; i < fragment->childCount; ++i) {
+            const LayoutChild& child = fragment->children[i];
+            if (!layoutFragmentIsPoint(child.fragment))
+                reachOver(reach, placedTextReach(tree, child.fragment, child.offset));
+        }
+    }
+    if (fragment->kind == LayoutFragmentKind_Box && fragment->node != kPrLayoutNodeNone &&
+            layoutFragmentScrolls(tree, fragment) && (reach.flags & ~LayoutTextReachFlag_Warped) != 0) {
+        const PrLayoutBoxStyle& box = layoutBoxStyle(tree->styles, layoutTreeNode(tree, fragment->node).style);
+        PrLayoutRect padding = layoutPaddingBox(tree, fragment, box);
+        PrLayoutVec port{layoutRectWidth(padding), layoutRectHeight(padding)};
+        PrLayoutRect range = layoutBoxScrollRange(box, port, layoutScrollContent(tree, fragment, box));
+        PrLayoutRect& painted = reach.painted;
+        painted = PrLayoutRect{
+            .left = painted.left - range.right,
+            .top = painted.top - range.bottom,
+            .right = painted.right - range.left,
+            .bottom = painted.bottom - range.top,
+        };
+    }
+    layoutFragmentRetain(fragment);
+    queries.reaches.push(reach);
+    queries.reachIndex.insert(hash, queries.reaches.count - 1);
+    return reach;
+}
+
+// Returns the reach of the text of a fragment's subtree at `offset` in its parent. As painted, the reach passes through
+// the fragment's own transform if it paints whole, which its parent's walk applies around it, and a transform other
+// than a move warps it, as a sticky box does.
+LayoutTextReach placedTextReach(const LayoutTree* tree, const LayoutFragment* fragment, PrLayoutVec offset) {
+    LayoutTextReach reach = textReach(tree, fragment);
+    if ((reach.flags & (LayoutTextReachFlag_Horizontal | LayoutTextReachFlag_Vertical)) == 0)
+        return reach;
+    reach.laid = layoutRectMoved(reach.laid, offset);
+    reach.painted = layoutRectMoved(reach.painted, offset);
+    if (fragment->kind != LayoutFragmentKind_Box || fragment->node == kPrLayoutNodeNone)
+        return reach;
+    if (layoutNodeSticks(tree, fragment->node))
+        reach.flags |= LayoutTextReachFlag_Warped;
+    PrLayoutStyleIndex style = layoutTreeNode(tree, fragment->node).style;
+    if (!layoutFragmentPaintsWhole(tree, fragment) || !layoutStyleTraits(tree->styles, style).transforms)
+        return reach;
+    PrDMatrix3 plane = layoutBoxPlane(tree, fragment, offset, nullptr);
+    PrDAffine2 affine{};
+    if (!prDAffine2FromDMatrix3(&plane, &affine)) {
+        reach.painted = layoutRectProjected(plane, reach.painted);
+        reach.flags |= LayoutTextReachFlag_Warped;
+        return reach;
+    }
+    reach.painted = layoutRectMapped(affine, reach.painted);
+    if (affine.a != 1 || affine.b != 0 || affine.c != 0 || affine.d != 1)
+        reach.flags |= LayoutTextReachFlag_Warped;
+    return reach;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// List indexes
+
+// Returns the area of a fragment's subtree at `offset` in its parent for `query`.
+LayoutListArea listArea(const LayoutTree* tree, LayoutListQuery query, const LayoutFragment* fragment, PrLayoutVec offset) {
+    if (query == LayoutListQuery_Hit) {
+        LayoutHitArea area = placedHitArea(tree, fragment, offset);
+        return LayoutListArea{area.laid, area.painted, LayoutTextReachFlag_Horizontal};
+    }
+    LayoutTextReach reach = placedTextReach(tree, fragment, offset);
+    return LayoutListArea{reach.laid, reach.painted, reach.flags};
+}
+
+// Adds `area` to `to`.
+void listAreaOver(LayoutListArea& to, const LayoutListArea& area) {
+    constexpr LayoutTextReachFlags kAxes = LayoutTextReachFlag_Horizontal | LayoutTextReachFlag_Vertical;
+    if ((area.flags & kAxes) == 0) {
+        to.flags |= area.flags;
+        return;
+    }
+    bool empty = (to.flags & kAxes) == 0;
+    to.laid = empty ? area.laid : layoutRectUnion(to.laid, area.laid);
+    to.painted = empty ? area.painted : layoutRectUnion(to.painted, area.painted);
+    to.flags |= area.flags;
+}
+
+// Returns the area of the box `node` of the list of `context` that paints from the containers `base`, as the walk
+// visits it (LayoutWalk::paintEntry).
+LayoutListArea listEntryArea(const LayoutTree* tree, LayoutListQuery query, LayoutNodeIndex node,
+        const RawArray<LayoutContainerAt>& base, RawArray<LayoutContainerAt>& chain) {
+    constexpr LayoutListArea kWarped{.flags = LayoutTextReachFlag_Warped};
+    bool inlineBox = layoutIsInlineBox(tree, node);
+    LayoutPlacement placement{};
+    if (inlineBox) {
+        placement = layoutCachePlacement(tree->cache, node);
+        if (placement.parent == kPrLayoutNodeNone)
+            return LayoutListArea{};
+    }
+    // A box that holds a list of its own paints the boxes of that list, which may be anywhere.
+    if (layoutNodeLeadsWhole(tree, node) && layoutIsStackingContext(tree, node))
+        return kWarped;
+    // The box is where the context places it only if it paints in the containers of the list and in boxes inside them
+    // that only clip.
+    LayoutPositioned positioned = inlineBox ? layoutNodePositioned(tree, node) : layoutBoxPositioned(tree, node);
+    chain.clear();
+    layoutContainerChain(tree, LayoutContainerAt{positioned.container, positioned.containerPiece}, chain);
+    if (chain.count < base.count)
+        return kWarped;
+    for (uint32_t i = 0; i < chain.count; ++i) {
+        LayoutContainerAt at = chain.data[i];
+        if (i < base.count) {
+            if (!(at == base.data[i]))
+                return kWarped;
+            continue;
+        }
+        if (at.container == kLayoutContainerViewport || layoutContainerIsSticky(at.container))
+            return kWarped;
+        PrLayoutVec offset = kLayoutVecZero;
+        const LayoutFragment* fragment = layoutCacheSplit(tree->cache, layoutContainerBox(at.container), at.piece, &offset);
+        if (fragment == nullptr || layoutFragmentScrolls(tree, fragment))
+            return kWarped;
+    }
+    if (!inlineBox) {
+        const LayoutFragment* fragment = layoutCachePlaced(tree->cache, node);
+        return fragment != nullptr ? listArea(tree, query, fragment, positioned.position) : LayoutListArea{};
+    }
+    // An inline box is visited in its pieces: each line that holds its parts and content, and each row around a block
+    // inside it. The floats in its content are visited from where they are anchored.
+    const LayoutFragment* container = layoutCachePlaced(tree->cache, placement.parent);
+    if (container == nullptr)
+        return LayoutListArea{};
+    LayoutListArea area{};
+    LayoutPieces pieces = layoutPiecesFrom(tree->cache, container, positioned.position, node, placement.at);
+    LayoutPiece piece{};
+    while (layoutPiecesNext(pieces, &piece)) {
+        if (piece.kind == LayoutPieceKind_Group) {
+            for (uint32_t i = piece.parts; i < piece.end; ++i) {
+                if (piece.fragment->children[i].fragment->kind == LayoutFragmentKind_FloatAnchor)
+                    return kWarped;
+            }
+        }
+        listAreaOver(area, listArea(tree, query, piece.fragment, piece.offset));
+    }
+    return area;
+}
+
+// Frees what `index` holds.
+void listIndexRelease(LayoutListIndex& index) {
+    index.base.reset();
+    index.areas.reset();
+    index.nodes.reset();
+}
+
+// Returns where the queries hold the index of the boxes of the list `list` of `context` from `first` up to `end` for
+// `query`, painted from the containers `base`, and finds it if they hold none that is current.
+uint32_t listIndex(const LayoutTree* tree, LayoutListQuery query, LayoutNodeIndex context,
+        const LayoutStackedBoxes& list, uint32_t first, uint32_t end, const RawArray<LayoutContainerAt>& base) {
+    LayoutQueries& queries = tree->queries;
+    if (queries.listLayouts != tree->layouts || queries.listEffects != tree->effects) {
+        for (uint32_t i = 0; i < queries.lists.count; ++i)
+            listIndexRelease(queries.lists.data[i]);
+        queries.lists.clear();
+        queries.listLayouts = tree->layouts;
+        queries.listEffects = tree->effects;
+    }
+    auto sameBase = [&](const LayoutListIndex& index) {
+        if (index.base.count != base.count)
+            return false;
+        for (uint32_t i = 0; i < base.count; ++i) {
+            if (!(index.base.data[i] == base.data[i]))
+                return false;
+        }
+        return true;
+    };
+    LayoutListIndex* index = nullptr;
+    for (uint32_t i = 0; i < queries.lists.count && index == nullptr; ++i) {
+        LayoutListIndex& at = queries.lists.data[i];
+        if (at.context == context && at.first == first && at.query == query)
+            index = &at;
+    }
+    if (index != nullptr && index->version == list.version && index->end == end && sameBase(*index))
+        return uint32_t(index - queries.lists.data);
+    if (index == nullptr)
+        index = &queries.lists.emplace();
+    else
+        listIndexRelease(*index);
+    *index = LayoutListIndex{.context = context, .first = first, .end = end, .query = query, .version = list.version};
+    for (uint32_t i = 0; i < base.count; ++i)
+        index->base.push(base.data[i]);
+    uint32_t count = end - first;
+    index->areas.resize(count);
+    RawArray<LayoutContainerAt> chain;
+    for (uint32_t i = 0; i < count; ++i)
+        index->areas.data[i] = listEntryArea(tree, query, list.boxes[first + i].node, index->base, chain);
+    chain.reset();
+    uint32_t leaves = 1;
+    while (leaves * kLayoutListLeaf < count)
+        leaves *= 2;
+    index->leaves = leaves;
+    index->nodes.resize(2 * leaves);
+    for (uint32_t i = 0; i < index->nodes.count; ++i)
+        index->nodes.data[i] = LayoutListArea{};
+    for (uint32_t i = 0; i < count; ++i)
+        listAreaOver(index->nodes.data[leaves + i / kLayoutListLeaf], index->areas.data[i]);
+    for (uint32_t i = leaves - 1; i >= 1; --i) {
+        index->nodes.data[i] = index->nodes.data[2 * i];
+        listAreaOver(index->nodes.data[i], index->nodes.data[2 * i + 1]);
+    }
+    return uint32_t(index - queries.lists.data);
+}
+
+// Returns the first box of `index` from `from` whose area `near` takes, or the index's end if there is none. An area
+// that is Warped is taken by every query.
+template <typename Near>
+uint32_t listNext(const LayoutListIndex& index, uint32_t from, Near near) {
+    auto takes = [&](const LayoutListArea& area) {
+        return (area.flags & LayoutTextReachFlag_Warped) != 0 || near(area);
+    };
+    if (from >= index.end)
+        return index.end;
+    uint32_t k = from - index.first;
+    uint32_t count = index.end - index.first;
+    // Looks in the leaf that holds `k`, then climbs to the first subtree to its right that `near` takes, and descends
+    // to its first leaf with a box that it takes.
+    uint32_t node = index.leaves + k / kLayoutListLeaf;
+    for (;;) {
+        if (takes(index.nodes.data[node])) {
+            if (node >= index.leaves) {
+                uint32_t leaf = node - index.leaves;
+                uint32_t stop = (leaf + 1) * kLayoutListLeaf < count ? (leaf + 1) * kLayoutListLeaf : count;
+                for (uint32_t i = k > leaf * kLayoutListLeaf ? k : leaf * kLayoutListLeaf; i < stop; ++i) {
+                    if (takes(index.areas.data[i]))
+                        return index.first + i;
+                }
+            } else {
+                node = 2 * node;
+                continue;
+            }
+        }
+        // Moves to the next subtree to the right: up while this is a right child, then to the sibling.
+        while (node > 1 && (node & 1) != 0)
+            node /= 2;
+        if (node <= 1)
+            return index.end;
+        ++node;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -102,6 +451,10 @@ PrLayoutRect placedHitBounds(const LayoutTree* tree, const LayoutFragment* fragm
 struct HitTester : LayoutWalkVisitor {
     const LayoutTree* tree;
     RawArray<PrLayoutVec> points;      // the point in each transform's space, the current last
+
+    // True if the point is as painted, false if it is in layout coordinates, which no transform, scroll offset or
+    // sticky offset moves, and where no scrollport clips.
+    bool painted = true;
 
     // Whether each clip and transform, with those around it, excludes the point: a clip that does not hold it, or a
     // transform whose inverse does not reach it.
@@ -114,7 +467,33 @@ struct HitTester : LayoutWalkVisitor {
     // Enters only a subtree that can be hit at the point. A box that paints whole in it is hit from its stacking
     // context's list, in its own containers.
     bool enters(const LayoutFragment* fragment, PrLayoutVec offset) const {
-        return !excluded() && layoutRectContains(placedHitBounds(tree, fragment, offset), point());
+        if (excluded())
+            return false;
+        LayoutHitArea area = placedHitArea(tree, fragment, offset);
+        return layoutRectContains(painted ? area.painted : area.laid, point());
+    }
+
+    // Visits only the boxes of a long list that can be hit at the point.
+    static constexpr bool kPicks = true;
+    struct Picks {
+        uint32_t index;
+        PrLayoutVec point;          // in the viewport's content as laid out
+    };
+    bool picks(LayoutNodeIndex context, const LayoutStackedBoxes& list, uint32_t first, uint32_t end,
+            const RawArray<LayoutContainerAt>& base, PrLayoutVec origin, PrLayoutVec reference, Picks& to) {
+        if (end - first <= kPaintRun || excluded() || tree->stacking.fragmentationRoots.count != 0)
+            return false;
+        to = Picks{
+            .index = listIndex(tree, LayoutListQuery_Hit, context, list, first, end, base),
+            .point = point() - origin + reference,
+        };
+        return true;
+    }
+    uint32_t pick(const Picks& picks, uint32_t from) const {
+        return listNext(tree->queries.lists.data[picks.index], from, [&](const LayoutListArea& area) {
+            return (area.flags & LayoutTextReachFlag_Horizontal) != 0 &&
+                layoutRectContains(painted ? area.painted : area.laid, picks.point);
+        });
     }
 
     // Finds `fragment` at `rect` if hit testing can find it and nothing excludes the point (layoutHitFinds).
@@ -123,11 +502,24 @@ struct HitTester : LayoutWalkVisitor {
             out->push(fragment->node);
     }
 
-    // A box is hit only within the curves of its corners (css-backgrounds-3/#corner-clipping).
+    // A box is hit only within the curves of its corners (css-backgrounds-3/#corner-clipping), which for a piece of a
+    // box that a break slices are those of the unbroken box (layoutFragmentStitched), as it paints. As laid out, a
+    // scroll container is also hit over its scrollable overflow, which some scroll offset brings into its scrollport.
     void box(const LayoutFragment* fragment, PrLayoutRect rect, bool visible, bool) {
+        if (excluded())
+            return;
         PrLayoutStyleIndex style = layoutTreeNode(tree, fragment->node).style;
-        if (!excluded() && layoutBorderContains(tree->styles, style, rect, fragment->broken, point()))
+        PrLayoutRect border = rect;
+        uint8_t broken = layoutFragmentSliced(tree->styles, style, fragment);
+        PrLayoutRect whole{};
+        if (broken != 0 && layoutFragmentStitched(tree, fragment, rect, &whole)) {
+            border = whole;
+            broken = 0;
+        }
+        if (layoutBorderContains(tree->styles, style, border, broken, point()))
             test(fragment, rect, visible);
+        else if (!painted && layoutFragmentScrolls(tree, fragment))
+            test(fragment, layoutRectMoved(fragment->overflow, PrLayoutVec{rect.left, rect.top}), visible);
     }
 
     // An inline box's row is hit under the block it holds.
@@ -152,6 +544,12 @@ struct HitTester : LayoutWalkVisitor {
     }
     void popClip() { outside.pop(); }
 
+    // The floats of a line-clamp container are not hit past its block-end content edge.
+    void pushFloats(LayoutContainerAt, PrLayoutRect rect) {
+        outside.push(excluded() || !layoutRectContains(rect, point()));
+    }
+    void popFloats() { outside.pop(); }
+
     // A clip path clips where a box is hit (css-masking-1/#clipping-paths).
     void pushClipPath(LayoutNodeIndex node, const LayoutWalkPlace& place) {
         PrLayoutVec at = point() - place.base;
@@ -165,13 +563,20 @@ struct HitTester : LayoutWalkVisitor {
     void popBoxClip() { outside.pop(); }
 
     PrLayoutVec pushScroll(const LayoutFragment* fragment, PrLayoutRect padding, PrLayoutVec scroll) {
+        if (!painted) {
+            pushBoxClip(layoutScrollClipLaid(tree, fragment, padding));
+            return kLayoutVecZero;
+        }
         pushClip(fragment, layoutScrollClip(tree, fragment, padding));
         return scroll;
     }
     void popScroll() { popClip(); }
-    PrLayoutVec scrollViewport(PrLayoutVec scroll) { return scroll; }
+    PrLayoutVec scrollViewport(PrLayoutVec scroll) { return painted ? scroll : kLayoutVecZero; }
 
-    PrLayoutVec pushSticky(LayoutNodeIndex node) { return kLayoutVecZero - layoutNodeStickyShift(tree, node); }
+    PrLayoutVec pushSticky(LayoutContainerAt at) {
+        LayoutNodeIndex box = layoutContainerBox(at.container);
+        return painted ? kLayoutVecZero - layoutNodeStickyShift(tree, box) : kLayoutVecZero;
+    }
 
     // A point that the inverse of a transform does not reach, behind the eye or through a collapse, hits nothing in the
     // transform's space.
@@ -181,7 +586,9 @@ struct HitTester : LayoutWalkVisitor {
         PrDMatrix3 projective{};
         PrLayoutVec mapped = point();
         bool reached = false;
-        if (prDAffine2FromDMatrix3(&transform, &affine)) {
+        if (!painted) {
+            reached = true;
+        } else if (prDAffine2FromDMatrix3(&transform, &affine)) {
             reached = prDAffine2Invert(affine, &inverse);
             if (reached)
                 mapped = layoutVecMapped(inverse, point());
@@ -194,6 +601,193 @@ struct HitTester : LayoutWalkVisitor {
     void popTransform() {
         points.pop();
         outside.pop();
+    }
+};
+
+bool textReads(const LayoutTree* tree, LayoutNodeIndex node, LayoutNodeIndex top, bool whole,
+    const PrLayoutNodeFilter* PR_NULLABLE filter);
+
+// Finds the position of text nearest a point (prLayoutTextPositionFromPoint): of the text that it reads, on the line
+// nearest the point across lines, the position nearest it along the line. It enters only the subtrees whose text
+// reaches near enough to be nearer than the nearest found so far, so it visits about the text around the point. As
+// painted, the point maps into each transform's space as a hit test's does. In layout coordinates, nothing moves it.
+struct NearestText : LayoutWalkVisitor {
+    const LayoutTree* tree;
+    LayoutNodeIndex top;            // the subtree whose text it reads
+    bool whole;                     // `top` is the root of the walk, which holds only its text
+    const PrLayoutNodeFilter* PR_NULLABLE filter;
+    bool painted;
+    bool inFlow;                    // reads only the text that no float or box out of flow inside `top` holds
+    RawArray<PrDVec2> points;       // the point in each transform's space, the current last
+    RawArray<bool> unreached;       // whether each transform, with those around it, does not reach the point
+    PrLayoutRect lineBox;           // the line box of the text that the walk visits
+
+    // The nearest text so far: how far the point is from its line across the line, and from its fragment along it.
+    double nearestAcross = kPrF64Infinity;
+    double nearestAlong = kPrF64Infinity;
+    bool found = false;
+    PrLayoutTextPosition position{};
+
+    PrDVec2 point() const { return points.data[points.count - 1]; }
+    bool excluded() const { return unreached.count != 0 && unreached.data[unreached.count - 1]; }
+
+    // Returns true if text at `across` and `along` would be nearer than the nearest so far.
+    bool nearer(double across, double along) const {
+        return across < nearestAcross || (across == nearestAcross && along < nearestAlong);
+    }
+
+    // Returns true if `node` is related to the subtree whose text the search reads: in it, or around it, as a box that
+    // holds the boxes of its text, such as their containing blocks.
+    bool related(LayoutNodeIndex node) const {
+        for (LayoutNodeIndex at = node; at != kPrLayoutNodeNone; at = layoutTreeNode(tree, at).parent) {
+            if (at == top)
+                return true;
+        }
+        for (LayoutNodeIndex at = top; at != kPrLayoutNodeNone; at = layoutTreeNode(tree, at).parent) {
+            if (at == node)
+                return true;
+        }
+        return false;
+    }
+
+    // Returns true if text in `area` could be nearer `p` than the nearest so far. The text is at least as far from the
+    // point as the area is, across and along its lines.
+    bool reachNear(const LayoutListArea& area, PrDVec2 p) const {
+        LayoutTextReachFlags flags = area.flags;
+        if ((flags & (LayoutTextReachFlag_Horizontal | LayoutTextReachFlag_Vertical)) == 0)
+            return false;
+        if (painted && (flags & LayoutTextReachFlag_Warped) != 0)
+            return true;
+        const PrLayoutRect& r = painted ? area.painted : area.laid;
+        auto outside = [](double v, PrLayoutUnit lo, PrLayoutUnit hi) {
+            double low = prLayoutUnitToPxDouble(lo);
+            double high = prLayoutUnitToPxDouble(hi);
+            return v < low ? low - v : v > high ? v - high : 0.0;
+        };
+        double x = outside(p.x, r.left, r.right);
+        double y = outside(p.y, r.top, r.bottom);
+        return ((flags & LayoutTextReachFlag_Horizontal) != 0 && nearer(y, x)) ||
+            ((flags & LayoutTextReachFlag_Vertical) != 0 && nearer(x, y));
+    }
+
+    // Returns true if `node` is a float or a box out of flow inside `top`, whose text a search in flow leaves out.
+    bool outOfFlow(LayoutNodeIndex node) const {
+        if (node == top || layoutTreeNode(tree, node).kind == PrLayoutNodeKind_Text ||
+                (!layoutIsOutOfFlow(tree, node) && !layoutIsFloat(tree, node)))
+            return false;
+        for (LayoutNodeIndex at = layoutTreeNode(tree, node).parent; at != kPrLayoutNodeNone;
+                at = layoutTreeNode(tree, at).parent) {
+            if (at == top)
+                return true;
+        }
+        return whole;
+    }
+
+    // Returns true if a search in flow leaves out the text node `node`: if a float or a box out of flow inside `top`
+    // holds it.
+    bool leavesOut(LayoutNodeIndex node) const {
+        if (!inFlow)
+            return false;
+        for (LayoutNodeIndex at = layoutTreeNode(tree, node).parent; at != kPrLayoutNodeNone && at != top;
+                at = layoutTreeNode(tree, at).parent) {
+            if (layoutIsOutOfFlow(tree, at) || layoutIsFloat(tree, at))
+                return true;
+        }
+        return false;
+    }
+
+    bool enters(const LayoutFragment* fragment, PrLayoutVec offset) const {
+        if (excluded() || (!whole && fragment->node != kPrLayoutNodeNone && !related(fragment->node)))
+            return false;
+        if (inFlow && fragment->kind == LayoutFragmentKind_Box && fragment->node != kPrLayoutNodeNone &&
+                outOfFlow(fragment->node))
+            return false;
+        LayoutTextReach reach = placedTextReach(tree, fragment, offset);
+        return reachNear(LayoutListArea{reach.laid, reach.painted, reach.flags}, point());
+    }
+
+    // Visits only the boxes of a long list whose text could be nearer the point than the nearest so far.
+    static constexpr bool kPicks = true;
+    struct Picks {
+        uint32_t index;
+        PrDVec2 point;              // in the viewport's content as laid out
+    };
+    bool picks(LayoutNodeIndex context, const LayoutStackedBoxes& list, uint32_t first, uint32_t end,
+            const RawArray<LayoutContainerAt>& base, PrLayoutVec origin, PrLayoutVec reference, Picks& to) {
+        if (end - first <= kPaintRun || excluded() || tree->stacking.fragmentationRoots.count != 0)
+            return false;
+        PrLayoutVec shift = reference - origin;
+        PrDVec2 p = point();
+        to = Picks{
+            .index = listIndex(tree, LayoutListQuery_Text, context, list, first, end, base),
+            .point = PrDVec2{p.x + prLayoutUnitToPxDouble(shift.x), p.y + prLayoutUnitToPxDouble(shift.y)},
+        };
+        return true;
+    }
+    uint32_t pick(const Picks& picks, uint32_t from) const {
+        return listNext(tree->queries.lists.data[picks.index], from, [&](const LayoutListArea& area) {
+            return reachNear(area, picks.point);
+        });
+    }
+
+    void line(const LayoutFragment* fragment, PrLayoutVec at) { lineBox = layoutRectAt(at, fragment->extent); }
+
+    void text(const LayoutFragment* fragment, PrLayoutVec at, bool, uint32_t) {
+        if (excluded() || !textReads(tree, fragment->node, top, whole, filter) || leavesOut(fragment->node))
+            return;
+        PrDVec2 p = point();
+        bool vertical = layoutStyleTraits(tree->styles, layoutFragmentStyle(tree, fragment)).vertical;
+        PrLayoutRect box = layoutRectAt(at, fragment->extent);
+        auto outside = [](double v, PrLayoutUnit lo, PrLayoutUnit hi) {
+            double low = prLayoutUnitToPxDouble(lo);
+            double high = prLayoutUnitToPxDouble(hi);
+            return v < low ? low - v : v > high ? v - high : 0.0;
+        };
+        double across =
+            vertical ? outside(p.x, lineBox.left, lineBox.right) : outside(p.y, lineBox.top, lineBox.bottom);
+        double along = vertical ? outside(p.y, box.top, box.bottom) : outside(p.x, box.left, box.right);
+        if (!nearer(across, along))
+            return;
+        nearestAcross = across;
+        nearestAlong = along;
+        double into;
+        if (!vertical)
+            into = p.x - prLayoutUnitToPxDouble(box.left);
+        else if (fragment->turn == LayoutTextTurn_CounterClockwise)
+            into = prLayoutUnitToPxDouble(box.bottom) - p.y;
+        else
+            into = p.y - prLayoutUnitToPxDouble(box.top);
+        position = PrLayoutTextPosition{
+            layoutNodeName(tree, fragment->node),
+            layoutTextOffsetAt(tree, fragment, float(into)),
+        };
+        found = true;
+    }
+
+    PrLayoutVec pushScroll(const LayoutFragment*, PrLayoutRect, PrLayoutVec scroll) {
+        return painted ? scroll : kLayoutVecZero;
+    }
+    PrLayoutVec scrollViewport(PrLayoutVec scroll) { return painted ? scroll : kLayoutVecZero; }
+    PrLayoutVec pushSticky(LayoutContainerAt at) {
+        LayoutNodeIndex box = layoutContainerBox(at.container);
+        return painted ? kLayoutVecZero - layoutNodeStickyShift(tree, box) : kLayoutVecZero;
+    }
+
+    // A point that the inverse of a transform does not reach, behind the eye or through a collapse, is near no text in
+    // the transform's space.
+    void pushTransform(const PrDMatrix3& transform) {
+        PrDVec2 mapped = point();
+        bool reached = true;
+        if (painted) {
+            PrDMatrix3 inverse{};
+            reached = prDMatrix3Invert(&transform, &inverse) && prDMatrix3MapPoint(&inverse, point(), &mapped);
+        }
+        points.push(mapped);
+        unreached.push(excluded() || !reached);
+    }
+    void popTransform() {
+        points.pop();
+        unreached.pop();
     }
 };
 
@@ -229,7 +823,7 @@ bool laidOut(const LayoutTree* tree, LayoutNodeIndex node) {
             return false;
         top = at;
     }
-    if (top != tree->root && !layoutTreeIsLaidOutRoot(tree, top))
+    if (top != tree->root && !layoutTreeNode(tree, top).topLayer && !layoutTreeIsLaidOutRoot(tree, top))
         return false;
     // A node that a frame made since the last layout keeps the placement of the node that held its slot before, which
     // can name a box that is gone or is elsewhere. A placement holds only if each box that it passes through is an
@@ -320,29 +914,37 @@ void fromPieces(const LayoutTree* tree, LayoutNodeIndex node, LayoutNodeIndex pa
     fromContent(tree, parent, m);
 }
 
-// Appends to `m` the mapping from the border box of the box `node` to the query's coordinates: its transform, its
-// position in its parent's content with the moves of the sticky boxes that its placement passes over, and onward from
-// there. The root and the absolutely positioned boxes that the viewport holds are in the viewport's scrolled content,
-// and the fixed boxes that it holds are in the viewport itself.
-void fromBox(const LayoutTree* tree, LayoutNodeIndex node, Mapping& m) {
-    const LayoutFragment* fragment = layoutCachePlaced(tree->cache, node);
+// Appends to `m` the mapping from the border box of the fragment `fragment` of the box `node`, at `offset` from the
+// border box of its first, to the query's coordinates: its transform, its position in its parent's content with the
+// moves of the sticky boxes that its placement passes over, and onward from there. The root and the absolutely
+// positioned boxes that the viewport holds are in the viewport's scrolled content, and the fixed boxes that it holds
+// are in the viewport itself.
+void fromPiece(const LayoutTree* tree, LayoutNodeIndex node, const LayoutFragment* PR_NULLABLE fragment,
+        PrLayoutVec offset, Mapping& m) {
     if (m.painted && fragment != nullptr && layoutFragmentPaintsWhole(tree, fragment)) {
         PrLayoutStyleIndex style = layoutTreeNode(tree, node).style;
         if (layoutStyleTraits(tree->styles, style).transforms)
             append(m, layoutBoxPlane(tree, fragment, kLayoutVecZero, nullptr));
     }
     LayoutPlacement placement = layoutCachePlacement(tree->cache, node);
-    moveBy(m, placement.offset);
+    moveBy(m, placement.offset + offset);
     if (m.sticky)
         moveBy(m, stickyMoves(tree, node));
     if (placement.parent != kPrLayoutNodeNone) {
         fromContent(tree, placement.parent, m);
         return;
     }
-    // The viewport scrolls its root's content, and no other root's.
+    // The viewport scrolls the content of its root and of the boxes of its top layer that are not fixed, and no other
+    // root's (layoutRootScrolls).
     bool root = layoutTreeNode(tree, node).parent == kPrLayoutNodeNone;
-    if (m.painted && layoutNodeRoot(tree, node) == tree->root && (root || !layoutIsFixed(tree, node)))
+    if (m.painted && layoutRootScrolls(tree, layoutNodeRoot(tree, node)) && (root || !layoutIsFixed(tree, node)))
         moveBy(m, kLayoutVecZero - layoutViewportScroll(tree, tree->fragment));
+}
+
+// Appends to `m` the mapping from the border box of the box `node`, of its first fragment, to the query's coordinates
+// (fromPiece).
+void fromBox(const LayoutTree* tree, LayoutNodeIndex node, Mapping& m) {
+    fromPiece(tree, node, layoutCachePlaced(tree->cache, node), kLayoutVecZero, m);
 }
 
 void fromContent(const LayoutTree* tree, LayoutNodeIndex node, Mapping& m) {
@@ -366,45 +968,40 @@ struct PlacedText {
 };
 
 // Calls `fn` with each text fragment of the text `node`, in content order and in its block container's content. Its
-// first fragment is on the line `at` of its block container `container`. Its fragments are on that line and the
-// following lines of the same run of lines.
+// first fragment is on the line that `lines` starts at. The text is on consecutive lines from there, across the columns
+// and pieces of the container (LayoutLines), up to the first line without it or a block inside an inline box.
 template <typename Fn>
-void eachText(LayoutNodeIndex node, const LayoutFragment* container, LayoutPieceAt at, Fn fn) {
-    auto scan = [&](const LayoutFragment* line, PrLayoutVec offset) {
-        PrLayoutRect lineRect = layoutRectAt(offset, line->extent);
-        for (uint32_t k = 0; k < line->childCount; ++k) {
-            const LayoutChild& child = line->children[k];
-            if (child.fragment->kind == LayoutFragmentKind_Text && child.fragment->node == node)
-                fn(PlacedText{child.fragment, offset + child.offset, lineRect, line});
-        }
-    };
+void eachText(LayoutNodeIndex node, LayoutLines lines, Fn fn) {
     // A text that the last layout gave no fragment keeps a placement from an older layout, which may name a line that
     // no longer exists.
-    if (at.child >= container->childCount)
+    if (lines.at.child >= lines.container->childCount)
         return;
-    if (at.line != kLayoutPieceNone) {
-        const LayoutChild& block = container->children[at.child];
-        for (uint32_t k = at.line; k < block.fragment->childCount; ++k) {
-            const LayoutChild& line = block.fragment->children[k];
-            if (line.fragment->kind == LayoutFragmentKind_Line)
-                scan(line.fragment, block.offset + line.offset);
+    LayoutLineAt next{};
+    while (layoutLinesNext(lines, &next)) {
+        const LayoutFragment* line = next.fragment;
+        if (line->kind == LayoutFragmentKind_Around)
+            return;
+        if (line->kind != LayoutFragmentKind_Line)
+            continue;
+        PrLayoutRect lineRect = layoutRectAt(next.offset, line->extent);
+        bool found = false;
+        for (uint32_t k = 0; k < line->childCount; ++k) {
+            const LayoutChild& child = line->children[k];
+            if (child.fragment->kind == LayoutFragmentKind_Text && child.fragment->node == node) {
+                fn(PlacedText{child.fragment, next.offset + child.offset, lineRect, line});
+                found = true;
+            }
         }
-        return;
-    }
-    for (uint32_t i = at.child; i < container->childCount; ++i) {
-        const LayoutChild& line = container->children[i];
-        if (line.fragment->kind == LayoutFragmentKind_Line)
-            scan(line.fragment, line.offset);
-        else if (line.fragment->kind == LayoutFragmentKind_Around ||
-                (line.fragment->kind == LayoutFragmentKind_Box && line.fragment->node == kPrLayoutNodeNone))
+        if (!found)
             return;
     }
 }
 
-// Appends the line rectangles of the text `node`, in content order and in its block container's content. A break has no
-// extent along its line, and only gives a caret a place. An ellipsis is not part of the text, so it adds no rectangle.
-void textBoxes(LayoutNodeIndex node, const LayoutFragment* container, LayoutPieceAt at, RawArray<PrLayoutRect>& out) {
-    eachText(node, container, at, [&](const PlacedText& piece) {
+// Appends the line rectangles of the text `node`, in content order and in its block container's content (eachText). A
+// break has no extent along its line, and only gives a caret a place. An ellipsis is not part of the text, so it adds
+// no rectangle.
+void textBoxes(LayoutNodeIndex node, const LayoutLines& lines, RawArray<PrLayoutRect>& out) {
+    eachText(node, lines, [&](const PlacedText& piece) {
         if ((piece.fragment->flags & (LayoutFragmentFlag_Break | LayoutFragmentFlag_Ellipsing)) == 0)
             out.push(layoutRectAt(piece.offset, piece.fragment->extent));
     });
@@ -412,8 +1009,9 @@ void textBoxes(LayoutNodeIndex node, const LayoutFragment* container, LayoutPiec
 
 // Appends the boxes of the inline box `node`, which opens on the line `at` of its block container `container`, in
 // content order and in its container's content: its parts on lines, and its rows around the blocks inside it.
-void inlineBoxes(LayoutNodeIndex node, const LayoutFragment* container, LayoutPieceAt at, RawArray<PrLayoutRect>& out) {
-    LayoutPieces pieces = layoutPiecesFrom(container, kLayoutVecZero, node, at);
+void inlineBoxes(const LayoutTree* tree, LayoutNodeIndex node, const LayoutFragment* container, LayoutPieceAt at,
+        RawArray<PrLayoutRect>& out) {
+    LayoutPieces pieces = layoutPiecesFrom(tree->cache, container, kLayoutVecZero, node, at);
     LayoutPiece piece{};
     while (layoutPiecesNext(pieces, &piece)) {
         if (piece.kind == LayoutPieceKind_Row) {
@@ -450,9 +1048,9 @@ void laidOutBoxesIn(const LayoutTree* tree, LayoutNodeIndex node, Mapping& m, Ra
     const LayoutFragment* container = layoutCachePlaced(tree->cache, placement.parent);
     fromPieces(tree, node, placement.parent, m);
     if (n.kind == PrLayoutNodeKind_Text)
-        textBoxes(node, container, placement.at, out);
+        textBoxes(node, layoutLinesFrom(tree->cache, container, kLayoutVecZero, placement.at), out);
     else
-        inlineBoxes(node, container, placement.at, out);
+        inlineBoxes(tree, node, container, placement.at, out);
 }
 
 // Appends the boxes of `node`, as laidOutBoxesIn does, if the node is in the last layout.
@@ -461,53 +1059,9 @@ void boxesIn(const LayoutTree* tree, LayoutNodeIndex node, Mapping& m, RawArray<
         laidOutBoxesIn(tree, node, m, out);
 }
 
-// Appends the border box of each fragment of `fragment`'s subtree that belongs to `node`, in content order and offset
-// by `offset`. The search descends through the anonymous boxes, such as columns, and through the fragments of the boxes
-// in `through`, which hold the fragments of the node.
-void piecesIn(const LayoutFragment* fragment, PrLayoutVec offset, LayoutNodeIndex node,
-        const RawArray<LayoutNodeIndex>& through, RawArray<PrLayoutRect>& out) {
-    for (uint32_t i = 0; i < fragment->childCount; ++i) {
-        const LayoutChild& child = fragment->children[i];
-        const LayoutFragment* piece = child.fragment;
-        if (piece->kind != LayoutFragmentKind_Box && piece->kind != LayoutFragmentKind_Around)
-            continue;
-        if (piece->node == node) {
-            out.push(layoutRectAt(offset + child.offset, piece->extent));
-            continue;
-        }
-        bool holds = piece->node == kPrLayoutNodeNone;
-        for (uint32_t k = 0; k < through.count && !holds; ++k)
-            holds = piece->node == through.data[k];
-        if (holds)
-            piecesIn(piece, offset + child.offset, node, through, out);
-    }
-}
-
-// Appends the border boxes of the fragments of the box `node`, which a fragmentation break crossed, to `out`, in
-// content order and in the content of the nearest box around it whose fragment no break crosses. Appends to `m` the
-// mapping from that content to the query's coordinates. Every fragment of the node is in that box's fragment, because
-// the boxes between them are broken too, and their fragments hold the node's. Returns false, and appends nothing, if no
-// box around the node holds its fragments, as the pages of a paginated root do.
-bool piecesOf(const LayoutTree* tree, LayoutNodeIndex node, Mapping& m, RawArray<PrLayoutRect>& out) {
-    RawArray<LayoutNodeIndex> through;
-    LayoutNodeIndex holder = layoutCachePlacement(tree->cache, node).parent;
-    const LayoutFragment* fragment = holder != kPrLayoutNodeNone ? layoutCachePlaced(tree->cache, holder) : nullptr;
-    while (fragment != nullptr && fragment->kind == LayoutFragmentKind_Box && fragment->broken != 0) {
-        through.push(holder);
-        holder = layoutCachePlacement(tree->cache, holder).parent;
-        fragment = holder != kPrLayoutNodeNone ? layoutCachePlaced(tree->cache, holder) : nullptr;
-    }
-    if (fragment != nullptr) {
-        piecesIn(fragment, kLayoutVecZero, node, through, out);
-        fromContent(tree, holder, m);
-    }
-    through.reset();
-    return fragment != nullptr;
-}
-
 // Appends the boxes of `node` in the last layout to `out`, in `coordinates` and in content order: where the last layout
 // placed the node, mapped through the boxes that place it. A box that a fragmentation break crossed has a box for each
-// of its fragments.
+// of its pieces (layoutCacheSplits), each mapped through its own transform.
 void boxesOf(const LayoutTree* tree, PrLayoutCoordinates coordinates, LayoutNodeIndex node, RawArray<PrLayoutRect>& out) {
     Mapping m{
         .transform = prDAffine2Identity(),
@@ -516,12 +1070,21 @@ void boxesOf(const LayoutTree* tree, PrLayoutCoordinates coordinates, LayoutNode
     };
     if (!laidOut(tree, node))
         return;
-    uint32_t first = out.count;
+    Span<const LayoutSplit> splits = layoutCacheSplits(tree->cache, node);
     const LayoutFragment* fragment = layoutCachePlaced(tree->cache, node);
-    bool broken = fragment != nullptr && fragment->kind == LayoutFragmentKind_Box && fragment->broken != 0 &&
-        !layoutIsInlineBox(tree, node);
-    if (!broken || !piecesOf(tree, node, m, out))
-        laidOutBoxesIn(tree, node, m, out);
+    if (splits.count() != 0 && fragment != nullptr) {
+        Mapping firstMapping = m;
+        fromPiece(tree, node, fragment, kLayoutVecZero, firstMapping);
+        out.push(mapped(firstMapping, layoutRectAt(kLayoutVecZero, fragment->extent)));
+        for (uint32_t i = 0; i < splits.count(); ++i) {
+            Mapping piece = m;
+            fromPiece(tree, node, splits[i].fragment, splits[i].offset, piece);
+            out.push(mapped(piece, layoutRectAt(kLayoutVecZero, splits[i].fragment->extent)));
+        }
+        return;
+    }
+    uint32_t first = out.count;
+    laidOutBoxesIn(tree, node, m, out);
     for (uint32_t i = first; i < out.count; ++i)
         out.data[i] = mapped(m, out.data[i]);
 }
@@ -537,21 +1100,22 @@ bool textPieces(const LayoutTree* tree, LayoutNodeIndex node, Mapping& m, Fn fn)
     if (placement.parent == kPrLayoutNodeNone)
         return false;
     fromPieces(tree, node, placement.parent, m);
-    eachText(node, layoutCachePlaced(tree->cache, placement.parent), placement.at, fn);
+    eachText(node, layoutLinesFrom(tree->cache, layoutCachePlaced(tree->cache, placement.parent), kLayoutVecZero,
+        placement.at), fn);
     return true;
 }
 
 // Returns how far `offset` is from the bytes of the text fragment, in bytes, doubled, plus one if the fragment holds
 // the offset only at the end that `affinity` does not prefer. The least is the fragment that a caret at the offset
 // stands in.
-uint32_t caretDistance(const LayoutFragment* fragment, uint32_t offset, PrLayoutTextAffinity affinity) {
+uint32_t caretDistance(const LayoutFragment* fragment, uint32_t offset, PrTextAffinity affinity) {
     uint32_t start = layoutTextStart(fragment);
     uint32_t end = fragment->text.end;
     if (offset < start)
         return 2 * (start - offset);
     if (offset > end)
         return 2 * (offset - end);
-    bool preferred = affinity == PrLayoutTextAffinity_Downstream ? offset < end : offset > start;
+    bool preferred = affinity == PrTextAffinity_Downstream ? offset < end : offset > start;
     return preferred ? 0 : 1;
 }
 
@@ -574,7 +1138,7 @@ const LayoutFragment* PR_NULLABLE placedBoxOf(const PrLayoutTree* tree, PrLayout
             return nullptr;
         top = at;
     }
-    if (top != t->root && !layoutTreeIsLaidOutRoot(t, top))
+    if (top != t->root && !layoutTreeNode(t, top).topLayer && !layoutTreeIsLaidOutRoot(t, top))
         return nullptr;
     return layoutCachePlaced(t->cache, index);
 }
@@ -645,13 +1209,21 @@ bool endsLine(const LayoutInlineShaping& shaping, uint32_t at, uint32_t byte) {
 // stands at the start or the end of the result.
 struct RenderedWalk {
     LayoutTree* tree;
-    PrLayoutRenderedTextDesc desc;
+    PrLayoutNodeFilter filter;
     PrTextBuffer out;
     uint32_t breaks;
+
+    // The range of a query of part of the text: the walk takes nothing before `start` and stops at `end`. A walk of all
+    // of the text is in its range throughout.
+    bool ranged;
+    PrLayoutTextPosition start;
+    PrLayoutTextPosition end;
+    bool inside;
+    bool done;
 };
 
 void renderedAppend(RenderedWalk& walk, PrStringView text) {
-    if (text.size == 0)
+    if (text.size == 0 || !walk.inside)
         return;
     if (prTextBufferView(&walk.out).size != 0) {
         for (uint32_t i = 0; i < walk.breaks; ++i)
@@ -667,6 +1239,22 @@ void renderedRequireBreaks(RenderedWalk& walk, uint32_t breaks) {
 
 void renderedAppendTextNode(RenderedWalk& walk, LayoutNodeIndex node) {
     const LayoutQueries& queries = walk.tree->queries;
+    // The source offsets of the node's text that the range keeps, from `from` up to `to`.
+    uint32_t from = 0;
+    uint32_t to = UINT32_MAX;
+    if (walk.ranged) {
+        PrLayoutNode name = layoutNodeName(walk.tree, node);
+        if (name == walk.start.node) {
+            walk.inside = true;
+            from = walk.start.offset;
+        }
+        if (name == walk.end.node) {
+            walk.done = true;
+            to = walk.end.offset;
+        }
+        if (!walk.inside)
+            return;
+    }
     if (node >= queries.rendered.count || queries.rendered.data[node].shaping == nullptr)
         return;
     const LayoutRenderedItem& found = queries.rendered.data[node];
@@ -679,6 +1267,11 @@ void renderedAppendTextNode(RenderedWalk& walk, LayoutNodeIndex node) {
         ++start;
     if (start < end && (shaping.spaces.data[end - 1] & PrTextSpaceFlag_Collapsible) != 0 &&
             endsLine(shaping, found.item, end))
+        --end;
+    // Each byte stands for the character of the node's text that it was collected from.
+    while (start < end && shaping.sources.data[start] < from)
+        ++start;
+    while (start < end && shaping.sources.data[end - 1] >= to)
         --end;
     renderedAppend(walk, PrStringView{shaping.text.data + start, end - start});
 }
@@ -737,16 +1330,29 @@ void renderedCollectChildren(RenderedWalk& walk, LayoutNodeIndex node);
 void renderedCollect(RenderedWalk& walk, LayoutNodeIndex node) {
     LayoutTree* tree = walk.tree;
     const LayoutTreeNode& n = layoutTreeNode(tree, node);
-    if ((n.rendered & PrLayoutRenderedFlag_Skipped) != 0 ||
-            (walk.desc.skips != nullptr && walk.desc.skips(walk.desc.context, layoutNodeName(tree, node))))
+    if (walk.done)
+        return;
+    PrLayoutNode name = layoutNodeName(tree, node);
+    bool skipped = (n.rendered & PrLayoutRenderedFlag_Skipped) != 0 ||
+        (walk.filter.skips != nullptr && walk.filter.skips(walk.filter.context, name));
+    // A text node that a range starts or ends in bounds the range whether or not its text is read.
+    if (skipped && walk.ranged && n.kind == PrLayoutNodeKind_Text) {
+        walk.inside = walk.inside || name == walk.start.node;
+        walk.done = name == walk.end.node;
+    }
+    if (skipped)
         return;
     LayoutNodeIndex parent = n.parent;
     bool visible = parent == kPrLayoutNodeNone ||
         layoutColorStyle(tree->styles, layoutTreeNode(tree, parent).style).visibility == PrLayoutVisibility_Visible;
     switch (n.kind) {
         case PrLayoutNodeKind_Text:
-            if (visible)
+            if (visible) {
                 renderedAppendTextNode(walk, node);
+            } else if (walk.ranged) {
+                walk.inside = walk.inside || name == walk.start.node;
+                walk.done = name == walk.end.node;
+            }
             return;
         case PrLayoutNodeKind_LineBreak:
             if (visible)
@@ -791,17 +1397,38 @@ void renderedCollect(RenderedWalk& walk, LayoutNodeIndex node) {
 void renderedCollectChildren(RenderedWalk& walk, LayoutNodeIndex node) {
     if ((layoutTreeNode(walk.tree, node).rendered & PrLayoutRenderedFlag_ChildrenSkipped) != 0)
         return;
-    for (LayoutNodeIndex child = layoutTreeNode(walk.tree, node).first; child != kPrLayoutNodeNone;
+    for (LayoutNodeIndex child = layoutTreeNode(walk.tree, node).first; child != kPrLayoutNodeNone && !walk.done;
             child = layoutTreeNode(walk.tree, child).next)
         renderedCollect(walk, child);
 }
 
-bool caretPx(PrLayoutTree* tree, PrLayoutNode text, uint32_t offset, PrLayoutTextAffinity affinity, PrRect* out) {
+bool caretPx(PrLayoutTree* tree, PrLayoutNode text, uint32_t offset, PrTextAffinity affinity, PrRect* out) {
     PrLayoutRect rect{};
     if (!prLayoutNodeTextCaret(tree, text, offset, affinity, PrLayoutCoordinates_Viewport, &rect))
         return false;
     *out = prLayoutRectToPx(rect);
     return true;
+}
+
+// Returns true if `node` is a text node that `filter` skips.
+bool skipsText(const LayoutTree* tree, LayoutNodeIndex node, const PrLayoutNodeFilter* PR_NULLABLE filter) {
+    return filter != nullptr && filter->skips != nullptr && layoutTreeNode(tree, node).kind == PrLayoutNodeKind_Text &&
+        filter->skips(filter->context, layoutNodeName(tree, node));
+}
+
+// Returns true if a query of the text of the subtree of `top` reads the text `node`: if it is in the subtree, or
+// `whole` says that every node it meets is, and `filter` does not skip it.
+bool textReads(const LayoutTree* tree, LayoutNodeIndex node, LayoutNodeIndex top, bool whole,
+        const PrLayoutNodeFilter* PR_NULLABLE filter) {
+    if (node == kPrLayoutNodeNone || layoutTreeNode(tree, node).kind != PrLayoutNodeKind_Text || skipsText(tree, node, filter))
+        return false;
+    if (whole)
+        return true;
+    for (LayoutNodeIndex at = node; at != kPrLayoutNodeNone; at = layoutTreeNode(tree, at).parent) {
+        if (at == top)
+            return true;
+    }
+    return false;
 }
 
 // Returns the node after `at` in the preorder of the subtree of `top`, or kPrLayoutNodeNone at its end.
@@ -830,16 +1457,114 @@ LayoutNodeIndex subtreePrevious(const LayoutTree* tree, LayoutNodeIndex at, Layo
 struct LinePiece {
     const LayoutFragment* fragment;
     LayoutNodeIndex node;
-    uint32_t line;                  // by the order of the query's lines
     float along;
 };
 
-// The identity of a line box in a query of lines: a fragment can be placed more than once.
+// A line box of a query of lines: its fragment, where it stands in its block container's content, its box in layout
+// coordinates, and the container. A fragment can be placed more than once, and each place is a line of its own.
 struct LineKey {
     const LayoutFragment* fragment;
+    PrLayoutVec at;
     PrLayoutRect rect;
     LayoutNodeIndex container;
 };
+
+bool sameLine(const LineKey& a, const LineKey& b) {
+    return a.fragment == b.fragment && a.container == b.container && a.rect.left == b.rect.left &&
+        a.rect.top == b.rect.top;
+}
+
+// The text that a query of lines reads: the text nodes of the subtree of `top` that the last layout placed and that
+// `filter` does not skip. The query's lines are those that hold any of that text, in the order in which a walk of the
+// subtree in preorder first meets them. A query reads only the lines near the one it starts from.
+struct LineQuery {
+    const LayoutTree* tree;
+    LayoutNodeIndex top;
+    const PrLayoutNodeFilter* PR_NULLABLE filter;
+    bool whole;                     // `top` is a root, so every node on a line of its text is in its subtree
+};
+
+// Returns true if the query reads the text of `node`.
+bool reads(const LineQuery& q, LayoutNodeIndex node) {
+    return textReads(q.tree, node, q.top, q.whole, q.filter) && laidOut(q.tree, node) &&
+        layoutCachePlacement(q.tree->cache, node).parent != kPrLayoutNodeNone;
+}
+
+// Calls `fn` with each text fragment of the text `node` and the line that holds it, in content order.
+template <typename Fn>
+void eachLinePiece(const LineQuery& q, LayoutNodeIndex node, Fn fn) {
+    Mapping m{.transform = prDAffine2Identity()};
+    LayoutNodeIndex container = layoutCachePlacement(q.tree->cache, node).parent;
+    textPieces(q.tree, node, m, [&](const PlacedText& piece) {
+        PrLayoutVec at{piece.line.left, piece.line.top};
+        fn(piece, LineKey{piece.lineFragment, at, mapped(m, piece.line), container});
+    });
+}
+
+// Returns the first node in content order whose text the query reads on `line`, where a walk of the query's text first
+// meets the line, or kPrLayoutNodeNone if the line holds none of it. A line's children are in tree order.
+LayoutNodeIndex firstNodeOn(const LineQuery& q, const LineKey& line) {
+    for (uint32_t k = 0; k < line.fragment->childCount; ++k) {
+        const LayoutFragment* child = line.fragment->children[k].fragment;
+        if (child->kind == LayoutFragmentKind_Text && reads(q, child->node) &&
+                layoutCachePlacement(q.tree->cache, child->node).parent == line.container)
+            return child->node;
+    }
+    return kPrLayoutNodeNone;
+}
+
+// Finds the line after `line` among the query's lines. The walk starts at the node where the query first meets the
+// line, and stops at the first line that it meets for the first time, so it passes over no more than the text of the
+// lines between, such as an inline-block's on the line.
+bool nextLine(const LineQuery& q, const LineKey& line, LineKey* out) {
+    LayoutNodeIndex first = firstNodeOn(q, line);
+    bool past = false;
+    bool found = false;
+    for (LayoutNodeIndex at = first; at != kPrLayoutNodeNone && !found; at = subtreeNext(q.tree, at, q.top)) {
+        if (!reads(q, at))
+            continue;
+        eachLinePiece(q, at, [&](const PlacedText&, const LineKey& key) {
+            if (found)
+                return;
+            if (sameLine(key, line)) {
+                past = true;
+                return;
+            }
+            if (past && firstNodeOn(q, key) == at) {
+                *out = key;
+                found = true;
+            }
+        });
+    }
+    return found;
+}
+
+// Finds the line before `line` among the query's lines: walking back from the node where the query first meets the
+// line, the last line met at the node where the query first meets that line.
+bool previousLine(const LineQuery& q, const LineKey& line, LineKey* out) {
+    LayoutNodeIndex first = firstNodeOn(q, line);
+    RawArray<LineKey> keys;
+    bool found = false;
+    for (LayoutNodeIndex at = first; at != kPrLayoutNodeNone && !found; at = subtreePrevious(q.tree, at, q.top)) {
+        if (!reads(q, at))
+            continue;
+        keys.clear();
+        uint32_t end = UINT32_MAX;
+        eachLinePiece(q, at, [&](const PlacedText&, const LineKey& key) {
+            if (at == first && end == UINT32_MAX && sameLine(key, line))
+                end = keys.count;
+            keys.push(key);
+        });
+        for (uint32_t i = end < keys.count ? end : keys.count; i-- != 0 && !found;) {
+            if (!sameLine(keys.data[i], line) && firstNodeOn(q, keys.data[i]) == at) {
+                *out = keys.data[i];
+                found = true;
+            }
+        }
+    }
+    keys.reset();
+    return found;
+}
 
 // Returns where the line-left edge of `rect`, the box of a fragment in layout coordinates, stands along its line, with
 // `along` growing in the line-right direction.
@@ -883,9 +1608,9 @@ void appendLineStops(const PrLayoutTree* tree, const LinePiece& piece, RawArray<
     PrStringView view{all.data, end};
     for (uint32_t b = start;;) {
         if (lone || isLineStop(fragment, all, b)) {
-            PrLayoutTextAffinity affinity = PrLayoutTextAffinity_Downstream;
+            PrTextAffinity affinity = PrTextAffinity_Downstream;
             if (!lone && b == end && b > start)
-                affinity = PrLayoutTextAffinity_Upstream;
+                affinity = PrTextAffinity_Upstream;
             float along = piece.along + layoutTextCaretAlong(tree, fragment, b);
             out.push(PrLayoutLineStop{{name, b}, affinity, along});
         }
@@ -909,7 +1634,7 @@ void appendLineStops(const PrLayoutTree* tree, const LinePiece& piece, RawArray<
             after.along = before.along;
         if (before.position.node == after.position.node && before.position.offset == after.position.offset &&
                 before.along == after.along) {
-            out.data[first - 1].affinity = PrLayoutTextAffinity_Downstream;
+            out.data[first - 1].affinity = PrTextAffinity_Downstream;
             for (uint32_t i = first + 1; i < out.count; ++i)
                 out.data[i - 1] = out.data[i];
             --out.count;
@@ -934,20 +1659,23 @@ PrTextDirection plaintextDirection(const PrLayoutTree* tree, PrLayoutTextPositio
     }
 }
 
-// Returns the text node next to `text` in the subtree of `root`, walking by `step`. Writes whether nothing that
-// separates lines lies between them to `contiguous`.
+// Returns the text node next to `text` in the subtree of `root` that `filter` keeps, walking by `step`. Writes whether
+// nothing that separates lines lies between them to `contiguous`; a walk from a node that is not text is never
+// contiguous.
 template <typename Step>
-PrLayoutNode adjacentText(const PrLayoutTree* tree, PrLayoutNode root, PrLayoutNode text, bool* contiguous, Step step) {
+PrLayoutNode adjacentText(const PrLayoutTree* tree, PrLayoutNode root, PrLayoutNode text,
+        const PrLayoutNodeFilter* PR_NULLABLE filter, bool* contiguous, Step step) {
     *contiguous = false;
     if (!prLayoutNodeIsValid(tree, root) || !prLayoutNodeIsValid(tree, text))
         return kPrLayoutNodeNone;
     LayoutNodeIndex top = uint32_t(root);
     LayoutNodeIndex from = uint32_t(text);
-    bool separated = false;
+    bool separated = layoutTreeNode(tree, from).kind != PrLayoutNodeKind_Text;
     for (LayoutNodeIndex at = step(tree, from, top); at != kPrLayoutNodeNone; at = step(tree, at, top)) {
         PrLayoutNodeKind kind = layoutTreeNode(tree, at).kind;
         if (kind == PrLayoutNodeKind_Text) {
-            if (!laidOut(tree, at) || layoutCachePlacement(tree->cache, at).parent == kPrLayoutNodeNone)
+            if (!laidOut(tree, at) || layoutCachePlacement(tree->cache, at).parent == kPrLayoutNodeNone ||
+                    skipsText(tree, at, filter))
                 continue;
             *contiguous = !separated &&
                 layoutCachePlacement(tree->cache, at).parent == layoutCachePlacement(tree->cache, from).parent;
@@ -985,7 +1713,8 @@ bool contentClipOf(const LayoutTree* tree, LayoutNodeIndex at, const LayoutFragm
 }
 
 // Returns the nearest box around the box of `node` whose box style `accepts` accepts, following a box out of flow to
-// its containing block (css-position-3/#def-cb), or kPrLayoutNodeNone. The tree's root, the viewport's, is never one.
+// its containing block (css-position-3/#def-cb), or kPrLayoutNodeNone. A document's root, such as the viewport's, is
+// never one (layoutIsDocumentRoot).
 template <typename Accepts>
 PrLayoutNode nearestContainer(const LayoutTree* tree, PrLayoutNode node, Accepts accepts) {
     LayoutNodeIndex at = layoutNodeIndex(tree, node);
@@ -994,13 +1723,91 @@ PrLayoutNode nearestContainer(const LayoutTree* tree, PrLayoutNode node, Accepts
         if (layoutIsOutOfFlow(tree, at))
             layoutNodeHolder(tree, at, &around);
         at = around;
-        if (at == kPrLayoutNodeNone || layoutTreeNode(tree, at).parent == kPrLayoutNodeNone)
+        if (at == kPrLayoutNodeNone || layoutIsDocumentRoot(tree, at))
             continue;
         const LayoutTreeNode& n = layoutTreeNode(tree, at);
         if (layoutKindIsElement(n.kind) && accepts(layoutBoxStyle(tree->styles, n.style)))
             return layoutNodeName(tree, at);
     }
     return kPrLayoutNodeNone;
+}
+
+// Returns true if a line of `fragment`, or of an anonymous block box inside it, ends in an ellipsis.
+bool holdsEllipsis(const LayoutFragment* fragment) {
+    for (uint32_t i = 0; i < fragment->childCount; ++i) {
+        const LayoutFragment* child = fragment->children[i].fragment;
+        if (child->kind == LayoutFragmentKind_Line && (child->flags & LayoutFragmentFlag_Ellipsis) != 0)
+            return true;
+        if (child->kind == LayoutFragmentKind_Box && child->node == kPrLayoutNodeNone && holdsEllipsis(child))
+            return true;
+    }
+    return false;
+}
+
+// Returns true if two lists of the pieces of a box after its first are the same.
+bool sameSplits(Span<const LayoutSplit> a, Span<const LayoutSplit> b) {
+    if (a.count() != b.count())
+        return false;
+    for (uint32_t i = 0; i < a.count(); ++i) {
+        if (a[i].fragment != b[i].fragment || a[i].offset != b[i].offset || a[i].holder.box != b[i].holder.box ||
+                a[i].holder.piece != b[i].holder.piece)
+            return false;
+    }
+    return true;
+}
+
+// Returns true if the box of `node`, to which the placements `placed` give no fragment, is past the clamp point of a
+// line-clamp container (layout_clamp.h): the nearest box around it that has a fragment is the container, or a box that
+// the clamp cut, by a break or whole (LayoutFragmentFlag_ClampCut), as is every box between that one and the container.
+bool pastClamp(const LayoutTree* tree, const LayoutCache& placed, LayoutNodeIndex node) {
+    LayoutNodeIndex at = layoutTreeNode(tree, node).parent;
+    while (at != kPrLayoutNodeNone && layoutCachePlacement(placed, at).fragment == nullptr)
+        at = layoutTreeNode(tree, at).parent;
+    for (; at != kPrLayoutNodeNone; at = layoutTreeNode(tree, at).parent) {
+        const LayoutTreeNode& n = layoutTreeNode(tree, at);
+        if (!layoutKindIsElement(n.kind))
+            return false;
+        if (layoutClamps(layoutBoxStyle(tree->styles, n.style)))
+            return true;
+        const LayoutFragment* fragment = layoutCachePlacement(placed, at).fragment;
+        if (fragment != nullptr && fragment->broken == 0 && (fragment->flags & LayoutFragmentFlag_ClampCut) == 0)
+            return false;
+    }
+    return false;
+}
+
+// Returns the scrolling area of the box `node`, which is not a scroll container, styled by `box` in its used writing
+// mode `mode`, whose first fragment is `first` (layoutScrollingArea). A box that fragmentation breaks has the area of
+// its pieces stitched together in order along its block axis, as if no break crossed it: each piece starts where the
+// one before it reaches (layoutPassedBlockReach), which the content of the next goes on from.
+PrLayoutRect stitchedScrollingArea(const LayoutTree* t, LayoutNodeIndex node, const LayoutFragment* first,
+        const PrLayoutBoxStyle& box, LayoutMode mode) {
+    PrLayoutRect area = layoutScrollingArea(t, first, box, mode);
+    Span<const LayoutSplit> pieces = layoutCacheSplits(t->cache, node);
+    if (pieces.count() == 0)
+        return area;
+    PrLayoutRect firstPadding = layoutPaddingBox(t, first, box);
+    PrRectSide end = layoutPhysicalSide(mode, LayoutSide_BlockEnd);
+    PrLayoutUnit along = layoutPassedBlockReach(t, first, mode);
+    for (const LayoutSplit& piece : pieces) {
+        const LayoutFragment* fragment = piece.fragment;
+        PrLayoutUnit size = layoutLogicalSize(mode, fragment->extent).blockSize;
+        // The piece's border box in the stitched border box of the first.
+        PrLayoutVec at = kLayoutVecZero;
+        if (end == PrRectSide_Bottom)
+            at.y = along;
+        else if (end == PrRectSide_Right)
+            at.x = along;
+        else if (end == PrRectSide_Left)
+            at.x = first->extent.x - along - size;
+        else
+            at.y = first->extent.y - along - size;
+        PrLayoutRect padding = layoutPaddingBox(t, fragment, box);
+        PrLayoutVec shift = at + PrLayoutVec{padding.left - firstPadding.left, padding.top - firstPadding.top};
+        area = layoutRectUnion(area, layoutRectMoved(layoutScrollingArea(t, fragment, box, mode), shift));
+        along = along + layoutPassedBlockReach(t, fragment, mode);
+    }
+    return area;
 }
 
 } // namespace
@@ -1011,12 +1818,12 @@ bool layoutNodeLaidOut(const LayoutTree* tree, LayoutNodeIndex node) {
 
 bool layoutNodeIsScrollContainer(const LayoutTree* tree, LayoutNodeIndex node) {
     const LayoutTreeNode& n = layoutTreeNode(tree, node);
-    return n.parent != kPrLayoutNodeNone && layoutKindIsElement(n.kind) &&
+    return !layoutIsDocumentRoot(tree, node) && layoutKindIsElement(n.kind) &&
         layoutIsScrollContainer(layoutBoxStyle(tree->styles, n.style));
 }
 
 const LayoutFragment* PR_NULLABLE layoutCaretFragment(const LayoutTree* tree, LayoutNodeIndex node, uint32_t offset,
-        PrLayoutTextAffinity affinity) {
+        PrTextAffinity affinity) {
     Mapping m{.transform = prDAffine2Identity()};
     const LayoutFragment* best = nullptr;
     uint32_t nearest = UINT32_MAX;
@@ -1031,31 +1838,25 @@ const LayoutFragment* PR_NULLABLE layoutCaretFragment(const LayoutTree* tree, La
 }
 
 void layoutQueriesReset(LayoutQueries& queries) {
+    for (uint32_t i = 0; i < queries.lists.count; ++i)
+        listIndexRelease(queries.lists.data[i]);
+    queries.lists.reset();
     queries.rendered.reset();
     queries.boxes.reset();
     clearHitBounds(queries);
     queries.hitBounds.reset();
     queries.hitIndex.reset();
+    clearAreas(queries.reaches, queries.reachIndex);
+    queries.reaches.reset();
+    queries.reachIndex.reset();
 }
 
 void layoutQueriesRetire(LayoutTree* tree) {
     LayoutQueries& queries = tree->queries;
     for (uint32_t i = 0; i < tree->cache.retired.count; ++i) {
         const LayoutFragment* fragment = tree->cache.retired.data[i];
-        uint32_t hash = prHashPointer(fragment, 0);
-        uint32_t at =
-            queries.hitIndex.find(hash, [&](uint32_t k) { return queries.hitBounds.data[k].fragment == fragment; });
-        if (at == kHashMissing)
-            continue;
-        layoutFragmentRelease(fragment);
-        queries.hitIndex.erase(hash, at);
-        uint32_t last = queries.hitBounds.count - 1;
-        if (at != last) {
-            const LayoutHitBound& moved = queries.hitBounds.data[last];
-            queries.hitIndex.relocate(prHashPointer(moved.fragment, 0), last, at);
-            queries.hitBounds.data[at] = moved;
-        }
-        queries.hitBounds.pop();
+        retireArea(queries.hitBounds, queries.hitIndex, fragment);
+        retireArea(queries.reaches, queries.reachIndex, fragment);
     }
 }
 
@@ -1065,6 +1866,8 @@ bool layoutQueriesVerify(LayoutTree* tree, uint32_t* node) {
     // The placements that publishing the final tree from scratch gives.
     LayoutCache fresh{};
     layoutCachePlace(fresh, kPrLayoutNodeNone, tree->fragment);
+    for (const LayoutTopLayerBox& box : tree->topLayer)
+        layoutCachePlace(fresh, kPrLayoutNodeNone, box.fragment);
     for (uint32_t i = 0; i < tree->roots.count; ++i)
         layoutCachePlace(fresh, kPrLayoutNodeNone, tree->roots.data[i].fragment);
     bool same = true;
@@ -1080,11 +1883,13 @@ bool layoutQueriesVerify(LayoutTree* tree, uint32_t* node) {
             // A text that the last layout gave no fragment is placed by no fragment, and keeps an older layout's
             // placement.
             bool unplaced = layoutTreeNode(tree, at).kind == PrLayoutNodeKind_Text && found.parent == kPrLayoutNodeNone;
-            // A box in the final tree is placed with the fragment the tree holds of it.
+            // A box in the final tree is placed with the fragment the tree holds of it, unless the box is past a clamp
+            // point.
             bool box = layoutTreeNode(tree, at).kind != PrLayoutNodeKind_Text && !layoutIsInlineBox(tree, at);
-            same = unplaced ||
-                (kept.parent == found.parent && prMemEquals(&kept.offset, &found.offset, sizeof(PrLayoutVec)) &&
-                    kept.fragment == found.fragment && (!box || found.fragment != nullptr));
+            same = unplaced || (kept.parent == found.parent && kept.piece == found.piece &&
+                prMemEquals(&kept.offset, &found.offset, sizeof(PrLayoutVec)) && kept.fragment == found.fragment &&
+                (!box || found.fragment != nullptr || pastClamp(tree, fresh, at)) &&
+                sameSplits(layoutCacheSplits(tree->cache, at), layoutCacheSplits(fresh, at)));
         }
         if (!same)
             *node = at;
@@ -1156,6 +1961,31 @@ PrLayoutRect prLayoutNodeShownBounds(PrLayoutTree* tree, PrLayoutNode node) {
             if (empty(shown))
                 return PrLayoutRect{};
         }
+    }
+    // A float of a line-clamp container's context, and what it holds, are cut at the container's block-end content edge
+    // (kLayoutContainerFloats). Under a transform that does more than move it, the edge is left out.
+    if (tree->styles->clampGroups != 0) {
+        RawArray<LayoutContainerAt> chain;
+        LayoutPositioned positioned = layoutNodePositioned(tree, uint32_t(node));
+        layoutContainerChain(tree, LayoutContainerAt{positioned.container, positioned.containerPiece}, chain);
+        for (uint32_t i = 0; i < chain.count; ++i) {
+            if (!layoutContainerIsFloats(chain.data[i].container))
+                continue;
+            // The clip is placed from the piece of the container's box that holds what it clips.
+            LayoutNodeIndex box = layoutContainerBox(chain.data[i].container);
+            PrLayoutVec offset = kLayoutVecZero;
+            const LayoutFragment* piece = layoutCacheSplit(tree->cache, box, chain.data[i].piece, &offset);
+            Mapping m{.transform = prDAffine2Identity(), .painted = true, .sticky = true};
+            fromPiece(tree, box, piece, offset, m);
+            const PrDAffine2& t = m.transform;
+            if (m.projected || t.a != 1 || t.b != 0 || t.c != 0 || t.d != 1)
+                continue;
+            PrLayoutVec at{prLayoutUnitFromPxDouble(t.e), prLayoutUnitFromPxDouble(t.f)};
+            shown = layoutRectIntersect(shown, layoutFloatsClip(tree, chain.data[i], at));
+        }
+        chain.reset();
+        if (empty(shown))
+            return PrLayoutRect{};
     }
     PrLayoutRect viewport = layoutRectAt(kLayoutVecZero, tree->viewport);
     if (tree->fragment != nullptr)
@@ -1242,6 +2072,40 @@ PrLayoutVec prLayoutNodeContentExtent(const PrLayoutTree* tree, PrLayoutNode nod
     };
 }
 
+PrLayoutUnit prLayoutNodeContentBlockSize(PrLayoutTree* tree, PrLayoutNode node) {
+    const LayoutTree* t = tree;
+    const LayoutFragment* first = placedBoxOf(tree, node);
+    if (first == nullptr)
+        return layoutUnit(-1);
+    LayoutNodeIndex index = uint32_t(node);
+    LayoutMode mode = layoutOwnMode(t, index);
+    bool horizontal = layoutIsHorizontal(mode);
+    PrRectSide sides[] =
+        {layoutPhysicalSide(mode, LayoutSide_BlockStart), layoutPhysicalSide(mode, LayoutSide_BlockEnd)};
+    auto contentOf = [&](const LayoutFragment* fragment) {
+        PrLayoutUnit size = horizontal ? fragment->extent.y : fragment->extent.x;
+        if (fragment->kind == LayoutFragmentKind_Replaced) {
+            PrLayoutRect content = fragment->replaced.content;
+            return horizontal ? layoutRectHeight(content) : layoutRectWidth(content);
+        }
+        // Padding on every side resolves against the containing block's inline size (css-box-4/#padding-physical).
+        PrLayoutStyleIndex style = layoutTreeNode(t, index).style;
+        const PrLayoutBoxStyle& box = layoutBoxStyle(t->styles, style);
+        PrLayoutUnit base = layoutUnitMax(kLayoutUnitZero, fragment->box.containingInline);
+        LayoutSideFlags sliced = layoutFragmentSliced(t->styles, style, fragment);
+        for (PrRectSide side : sides) {
+            if ((sliced & (1u << side)) == 0)
+                size =
+                    size - box.border[side] - layoutUnitMax(kLayoutUnitZero, layoutResolve(t->styles, box.padding[side], base));
+        }
+        return layoutUnitMax(kLayoutUnitZero, size);
+    };
+    PrLayoutUnit total = contentOf(first);
+    for (const LayoutSplit& split : layoutCacheSplits(t->cache, index))
+        total = total + contentOf(split.fragment);
+    return total;
+}
+
 PrLayoutUnit prLayoutNodeContainingInlineSize(const PrLayoutTree* tree, PrLayoutNode node) {
     const LayoutFragment* fragment = placedBoxOf(tree, node);
     if (fragment == nullptr || fragment->kind != LayoutFragmentKind_Box)
@@ -1314,6 +2178,10 @@ PrStringView prLayoutNameText(const PrLayoutTree* tree, PrLayoutName name) {
     return atomTableText(&t->styles->grids.names, name - 1);
 }
 
+PrStringView prLayoutStringText(const PrLayoutTree* tree, PrLayoutString string) {
+    return layoutStylesString(tree->styles, string);
+}
+
 PrLayoutUnit prLayoutNodeBorderWidth(const PrLayoutTree* tree, PrLayoutNode node, PrRectSide side) {
     const LayoutTree* t = tree;
     if (!prLayoutNodeIsValid(tree, node))
@@ -1324,7 +2192,7 @@ PrLayoutUnit prLayoutNodeBorderWidth(const PrLayoutTree* tree, PrLayoutNode node
     return layoutBoxStyle(t->styles, n.style).border[side];
 }
 
-bool prLayoutNodeTextCaret(PrLayoutTree* tree, PrLayoutNode text, uint32_t offset, PrLayoutTextAffinity affinity,
+bool prLayoutNodeTextCaret(PrLayoutTree* tree, PrLayoutNode text, uint32_t offset, PrTextAffinity affinity,
         PrLayoutCoordinates coordinates, PrLayoutRect* out) {
     if (!prLayoutNodeIsValid(tree, text))
         return false;
@@ -1378,93 +2246,140 @@ uint32_t prLayoutNodeTextRangeBoxes(PrLayoutTree* tree, PrLayoutNode text, uint3
     return boxes.count;
 }
 
-PrRawString prLayoutNodeRenderedText(PrLayoutTree* tree, PrLayoutNode root, const PrLayoutRenderedTextDesc* PR_NULLABLE desc) {
+bool prLayoutNodeEndsInEllipsis(PrLayoutTree* tree, PrLayoutNode element) {
+    if (!prLayoutNodeIsValid(tree, element))
+        return false;
+    LayoutNodeIndex index = layoutNodeIndex(tree, element);
+    const LayoutFragment* fragment = layoutCachePlaced(tree->cache, index);
+    return fragment != nullptr && holdsEllipsis(fragment) && layoutEllipsisShows(tree, index);
+}
+
+PrRawString prLayoutNodeRenderedText(PrLayoutTree* tree, PrLayoutNode root, const PrLayoutNodeFilter* PR_NULLABLE filter) {
     if (!prLayoutNodeIsValid(tree, root))
         return prRawStringEmpty();
     if (tree->queries.renderedLayouts != tree->layouts || tree->queries.rendered.count == 0)
         indexRenderedItems(tree);
-    RenderedWalk walk{.tree = tree, .desc = desc != nullptr ? *desc : PrLayoutRenderedTextDesc{}};
+    RenderedWalk walk{.tree = tree, .filter = filter != nullptr ? *filter : PrLayoutNodeFilter{}, .inside = true};
     renderedCollectChildren(walk, layoutNodeIndex(tree, root));
     return prTextBufferTake(&walk.out);
 }
 
-bool prLayoutTextPositionFromPoint(PrLayoutTree* tree, PrLayoutNode root, PrLayoutVec point, PrLayoutTextPosition* out) {
-    if (!prLayoutNodeIsValid(tree, root))
+PrRawString prLayoutRangeRenderedText(PrLayoutTree* tree, PrLayoutNode root, PrLayoutTextPosition start,
+        PrLayoutTextPosition end, const PrLayoutNodeFilter* PR_NULLABLE filter) {
+    auto within = [&](PrLayoutNode node) {
+        if (!prLayoutNodeIsValid(tree, node) || prLayoutNodeKind(tree, node) != PrLayoutNodeKind_Text)
+            return false;
+        for (PrLayoutNode at = node; at != kPrLayoutNodeNone; at = prLayoutNodeParent(tree, at)) {
+            if (at == root)
+                return true;
+        }
         return false;
-    // The nearest piece so far: how far the point is from its line across the line, and from the piece along it.
-    double nearestAcross = kPrF64Infinity;
-    double nearestAlong = kPrF64Infinity;
-    bool found = false;
-    RawArray<PlacedText> pieces;
-    RawArray<PrDMatrix3> stages;
+    };
+    if (!prLayoutNodeIsValid(tree, root) || !within(start.node) || !within(end.node))
+        return prRawStringEmpty();
+    if (tree->queries.renderedLayouts != tree->layouts || tree->queries.rendered.count == 0)
+        indexRenderedItems(tree);
+    RenderedWalk walk{
+        .tree = tree,
+        .filter = filter != nullptr ? *filter : PrLayoutNodeFilter{},
+        .ranged = true,
+        .start = start,
+        .end = end,
+    };
+    renderedCollectChildren(walk, layoutNodeIndex(tree, root));
+    return prTextBufferTake(&walk.out);
+}
+
+bool prLayoutTextPositionFromPoint(PrLayoutTree* tree, PrLayoutNode root, PrLayoutVec point,
+        PrLayoutCoordinates coordinates, const PrLayoutNodeFilter* PR_NULLABLE filter, PrLayoutTextPosition* out) {
+    if (!prLayoutNodeIsValid(tree, root) || tree->fragment == nullptr)
+        return false;
     LayoutNodeIndex top = uint32_t(root);
-    for (LayoutNodeIndex at = top; at != kPrLayoutNodeNone;) {
-        pieces.clear();
-        stages.clear();
-        Mapping m{.transform = prDAffine2Identity(), .painted = true, .sticky = true, .stages = &stages};
-        bool placed = textPieces(tree, at, m, [&](const PlacedText& piece) { pieces.push(piece); });
-        PrDVec2 p{prLayoutUnitToPxDouble(point.x), prLayoutUnitToPxDouble(point.y)};
-        bool reached = placed && pieces.count != 0;
-        if (reached) {
-            flush(m);
-            for (uint32_t i = stages.count; i-- != 0 && reached;) {
-                PrDMatrix3 inverse{};
-                reached = prDMatrix3Invert(&stages.data[i], &inverse) && prDMatrix3MapPoint(&inverse, p, &p);
-            }
-        }
-        for (uint32_t i = 0; reached && i < pieces.count; ++i) {
-            const PlacedText& piece = pieces.data[i];
-            const LayoutFragment* fragment = piece.fragment;
-            bool vertical = layoutStyleTraits(tree->styles, layoutFragmentStyle(tree, fragment)).vertical;
-            PrLayoutRect box = layoutRectAt(piece.offset, fragment->extent);
-            auto outside = [](double v, PrLayoutUnit lo, PrLayoutUnit hi) {
-                double low = prLayoutUnitToPxDouble(lo);
-                double high = prLayoutUnitToPxDouble(hi);
-                return v < low ? low - v : v > high ? v - high : 0.0;
-            };
-            double across;
-            if (vertical)
-                across = outside(p.x, piece.line.left, piece.line.right);
-            else
-                across = outside(p.y, piece.line.top, piece.line.bottom);
-            double along = vertical ? outside(p.y, box.top, box.bottom) : outside(p.x, box.left, box.right);
-            if (across > nearestAcross || (across == nearestAcross && along >= nearestAlong))
-                continue;
-            nearestAcross = across;
-            nearestAlong = along;
-            double into;
-            if (!vertical)
-                into = p.x - prLayoutUnitToPxDouble(box.left);
-            else if (fragment->turn == LayoutTextTurn_CounterClockwise)
-                into = prLayoutUnitToPxDouble(box.bottom) - p.y;
-            else
-                into = p.y - prLayoutUnitToPxDouble(box.top);
-            *out = PrLayoutTextPosition{layoutNodeName(tree, at), layoutTextOffsetAt(tree, fragment, float(into))};
-            found = true;
-        }
-        at = subtreeNext(tree, at, top);
+    LayoutNodeIndex walked = top;   // the root of the walk that holds the text
+    while (layoutTreeNode(tree, walked).parent != kPrLayoutNodeNone)
+        walked = layoutTreeNode(tree, walked).parent;
+    const LayoutFragment* fragment = nullptr;
+    for (uint32_t i = 0; i < tree->roots.count && fragment == nullptr && walked != tree->root; ++i) {
+        if (tree->roots.data[i].node == walked)
+            fragment = tree->roots.data[i].fragment;
     }
-    pieces.reset();
-    stages.reset();
-    return found;
+    if (walked != tree->root && fragment == nullptr)
+        return false;
+    bool painted = coordinates == PrLayoutCoordinates_Viewport;
+    auto walk = [&](auto& visitor) {
+        if (walked == tree->root)
+            layoutWalk(tree, visitor);
+        else
+            layoutWalkRoot(tree, fragment, visitor);
+    };
+    // The text is searched for in the box under the point: the topmost box that `root` holds there, or the nearest box
+    // around it that holds text that the search reads, so that a point beside a line, between paragraphs or past the
+    // end of a column finds the text of that column, and not of another beside it. A box takes the text in its flow,
+    // and not that of the floats and boxes out of flow inside it, which a point finds only over them. Only if `root`
+    // has no text in flow does the search take theirs.
+    RawArray<uint32_t> hits;
+    HitTester tester{};
+    tester.tree = tree;
+    tester.painted = painted;
+    tester.points.push(point);
+    tester.out = &hits;
+    walk(tester);
+    tester.points.reset();
+    tester.outside.reset();
+    auto holds = [&](LayoutNodeIndex node) {
+        for (LayoutNodeIndex at = node; at != kPrLayoutNodeNone; at = layoutTreeNode(tree, at).parent) {
+            if (at == top)
+                return true;
+        }
+        return false;
+    };
+    LayoutNodeIndex scope = top;
+    for (uint32_t i = hits.count; i > 0 && scope == top; --i) {
+        LayoutNodeIndex hit = hits.data[i - 1];
+        if (hit != top && holds(hit))
+            scope = layoutTreeNode(tree, hit).kind == PrLayoutNodeKind_Text ? layoutTreeNode(tree, hit).parent : hit;
+    }
+    hits.reset();
+    auto search = [&](LayoutNodeIndex in, bool inFlow) {
+        NearestText nearest{};
+        nearest.tree = tree;
+        nearest.top = in;
+        nearest.whole = in == walked;
+        nearest.filter = filter;
+        nearest.painted = painted;
+        nearest.inFlow = inFlow;
+        nearest.points.push(PrDVec2{prLayoutUnitToPxDouble(point.x), prLayoutUnitToPxDouble(point.y)});
+        walk(nearest);
+        nearest.points.reset();
+        nearest.unreached.reset();
+        if (nearest.found)
+            *out = nearest.position;
+        return nearest.found;
+    };
+    for (;; scope = layoutTreeNode(tree, scope).parent) {
+        if (search(scope, true))
+            return true;
+        if (scope == top)
+            return search(top, false);
+    }
 }
 
 bool prLayoutTextOffsetNear(PrLayoutTree* tree, PrLayoutNode text, PrLayoutVec point, uint32_t* offset,
-        PrLayoutTextAffinity* affinity) {
+        PrTextAffinity* affinity) {
     PrLayoutTextPosition position{};
-    if (!prLayoutTextPositionFromPoint(tree, text, point, &position))
+    if (!prLayoutTextPositionFromPoint(tree, text, point, PrLayoutCoordinates_Viewport, nullptr, &position))
         return false;
     *offset = position.offset;
-    *affinity = PrLayoutTextAffinity_Downstream;
+    *affinity = PrTextAffinity_Downstream;
     PrRect down{};
     PrRect up{};
-    if (caretPx(tree, text, position.offset, PrLayoutTextAffinity_Downstream, &down) &&
-            caretPx(tree, text, position.offset, PrLayoutTextAffinity_Upstream, &up) && down.top != up.top) {
+    if (caretPx(tree, text, position.offset, PrTextAffinity_Downstream, &down) &&
+            caretPx(tree, text, position.offset, PrTextAffinity_Upstream, &up) && down.top != up.top) {
         float y = prLayoutUnitToPx(point.y);
         float toDown = (down.top + down.bottom) / 2 - y;
         float toUp = (up.top + up.bottom) / 2 - y;
         if (toUp * toUp < toDown * toDown)
-            *affinity = PrLayoutTextAffinity_Upstream;
+            *affinity = PrTextAffinity_Upstream;
     }
     return true;
 }
@@ -1487,146 +2402,184 @@ void prLayoutNodeLineInfo(const PrLayoutTree* tree, PrLayoutNode text, uint32_t 
 }
 
 uint32_t prLayoutLineStops(PrLayoutTree* tree, PrLayoutNode root, PrLayoutTextPosition position,
-        PrLayoutTextAffinity affinity, PrLayoutLineStep step, PrLayoutLineInfo* PR_NULLABLE info,
-        PrLayoutLineStop* PR_NULLABLE out, uint32_t capacity) {
+        PrTextAffinity affinity, PrLayoutLineStep step, const PrLayoutNodeFilter* PR_NULLABLE filter,
+        PrLayoutLineInfo* PR_NULLABLE info, PrLayoutLineStop* PR_NULLABLE out, uint32_t capacity) {
     if (!prLayoutNodeIsValid(tree, root) || !prLayoutNodeIsValid(tree, position.node))
         return 0;
-    if ((layoutTreeNode(tree, uint32_t(position.node)).dirty & LayoutDirtyFlag_Self) != 0)
-        return 0;
-    RawArray<LinePiece> pieces;
-    RawArray<LineKey> lines;
-    RawArray<PrLayoutLineStop> stops;
-    uint32_t held = UINT32_MAX;
-    uint32_t nearest = UINT32_MAX;
     LayoutNodeIndex wanted = uint32_t(position.node);
+    if ((layoutTreeNode(tree, wanted).dirty & LayoutDirtyFlag_Self) != 0)
+        return 0;
     LayoutNodeIndex top = uint32_t(root);
-    for (LayoutNodeIndex at = top; at != kPrLayoutNodeNone; at = subtreeNext(tree, at, top)) {
-        Mapping m{.transform = prDAffine2Identity()};
-        bool firstOfNode = true;
-        textPieces(tree, at, m, [&](const PlacedText& piece) {
-            LineKey key{piece.lineFragment, mapped(m, piece.line), layoutCachePlacement(tree->cache, at).parent};
-            auto same = [&](const LineKey& k) {
-                return k.fragment == key.fragment && k.container == key.container && k.rect.left == key.rect.left &&
-                    k.rect.top == key.rect.top;
-            };
-            // Only the first fragment of a node can join a line that is not the last, as text after an inline-block
-            // does.
-            uint32_t line = lines.count;
-            if (lines.count != 0 && same(lines.data[lines.count - 1]))
-                line = lines.count - 1;
-            for (uint32_t i = lines.count; firstOfNode && line == lines.count && i-- != 0;) {
-                if (same(lines.data[i]))
-                    line = i;
-            }
-            firstOfNode = false;
-            if (line == lines.count)
-                lines.push(key);
-            PrLayoutRect rect = mapped(m, layoutRectAt(piece.offset, piece.fragment->extent));
-            pieces.push(LinePiece{piece.fragment, at, line, lineLeftAlong(tree, piece.fragment, rect)});
-            if (at == wanted) {
-                uint32_t distance = caretDistance(piece.fragment, position.offset, affinity);
-                if (distance < nearest) {
-                    nearest = distance;
-                    held = line;
-                }
-            }
-        });
+    LineQuery q{
+        .tree = tree,
+        .top = top,
+        .filter = filter,
+        .whole = layoutTreeNode(tree, top).parent == kPrLayoutNodeNone,
+    };
+    if (!reads(q, wanted))
+        return 0;
+    // The line that holds the position is that of the fragment that a caret at the position stands in.
+    LineKey held{};
+    uint32_t nearest = UINT32_MAX;
+    eachLinePiece(q, wanted, [&](const PlacedText& piece, const LineKey& key) {
+        uint32_t distance = caretDistance(piece.fragment, position.offset, affinity);
+        if (distance < nearest) {
+            nearest = distance;
+            held = key;
+        }
+    });
+    if (nearest == UINT32_MAX)
+        return 0;
+    LineKey target = held;
+    if ((step == PrLayoutLineStep_Next && !nextLine(q, held, &target)) ||
+            (step == PrLayoutLineStep_Previous && !previousLine(q, held, &target)))
+        return 0;
+    // The line's text fragments are its children in tree order, each at its visual place.
+    RawArray<LinePiece> onLine;
+    RawArray<LayoutNodeIndex> order;       // the nodes of the line, in content order
+    Mapping m{.transform = prDAffine2Identity()};
+    fromContent(tree, target.container, m);
+    for (uint32_t k = 0; k < target.fragment->childCount; ++k) {
+        const LayoutChild& child = target.fragment->children[k];
+        const LayoutFragment* fragment = child.fragment;
+        if (fragment->kind != LayoutFragmentKind_Text || !reads(q, fragment->node) ||
+                layoutCachePlacement(tree->cache, fragment->node).parent != target.container)
+            continue;
+        PrLayoutRect rect = mapped(m, layoutRectAt(target.at + child.offset, fragment->extent));
+        onLine.push(LinePiece{fragment, fragment->node, lineLeftAlong(tree, fragment, rect)});
+        if (order.count == 0 || order.data[order.count - 1] != fragment->node)
+            order.push(fragment->node);
     }
-    uint32_t target = held;
-    if (held != UINT32_MAX && step == PrLayoutLineStep_Next)
-        target = held + 1 < lines.count ? held + 1 : UINT32_MAX;
-    else if (held != UINT32_MAX && step == PrLayoutLineStep_Previous)
-        target = held > 0 ? held - 1 : UINT32_MAX;
-    if (target != UINT32_MAX) {
-        RawArray<LinePiece> onLine;
-        RawArray<LayoutNodeIndex> order;       // the nodes of the line, in content order
-        for (uint32_t i = 0; i < pieces.count; ++i) {
-            if (pieces.data[i].line != target)
-                continue;
-            onLine.push(pieces.data[i]);
-            if (order.count == 0 || order.data[order.count - 1] != pieces.data[i].node)
-                order.push(pieces.data[i].node);
+    // A fragment with no extent comes first of those that start at one place, so that the text it ends comes after it
+    // on a line that runs leftward.
+    auto length = [&](const LinePiece& piece) { return layoutTextLength(tree, piece.fragment); };
+    for (uint32_t i = 1; i < onLine.count; ++i) {
+        LinePiece piece = onLine.data[i];
+        uint32_t j = i;
+        for (; j > 0; --j) {
+            const LinePiece& before = onLine.data[j - 1];
+            if (before.along < piece.along || (before.along == piece.along && length(before) <= length(piece)))
+                break;
+            onLine.data[j] = before;
         }
-        // A line's children are in tree order, each at its visual place. A fragment with no extent comes first of those
-        // that start at one place, so that the text it ends comes after it on a line that runs leftward.
-        auto length = [&](const LinePiece& piece) { return layoutTextLength(tree, piece.fragment); };
-        for (uint32_t i = 1; i < onLine.count; ++i) {
-            LinePiece piece = onLine.data[i];
-            uint32_t j = i;
-            for (; j > 0; --j) {
-                const LinePiece& before = onLine.data[j - 1];
-                if (before.along < piece.along || (before.along == piece.along && length(before) <= length(piece)))
-                    break;
-                onLine.data[j] = before;
-            }
-            onLine.data[j] = piece;
+        onLine.data[j] = piece;
+    }
+    RawArray<PrLayoutLineStop> stops;
+    for (uint32_t i = 0; i < onLine.count; ++i)
+        appendLineStops(tree, onLine.data[i], stops);
+    onLine.reset();
+    // The first and last stops in the order of the text, each standing with the text of its line.
+    uint64_t lowest = UINT64_MAX;
+    uint64_t highest = 0;
+    uint32_t startStop = 0;
+    uint32_t endStop = 0;
+    for (uint32_t i = 0; i < stops.count; ++i) {
+        uint32_t rank = 0;
+        while (rank + 1 < order.count && layoutNodeName(tree, order.data[rank]) != stops.data[i].position.node)
+            ++rank;
+        uint64_t key = (uint64_t(rank) << 32) | stops.data[i].position.offset;
+        if (key < lowest || (key == lowest && stops.data[i].affinity == PrTextAffinity_Downstream)) {
+            lowest = key;
+            startStop = i;
         }
-        for (uint32_t i = 0; i < onLine.count; ++i)
-            appendLineStops(tree, onLine.data[i], stops);
-        onLine.reset();
-        // The first and last stops in the order of the text, each standing with the text of its line.
-        uint64_t lowest = UINT64_MAX;
-        uint64_t highest = 0;
-        uint32_t startStop = 0;
-        uint32_t endStop = 0;
-        for (uint32_t i = 0; i < stops.count; ++i) {
-            uint32_t rank = 0;
-            while (rank + 1 < order.count && layoutNodeName(tree, order.data[rank]) != stops.data[i].position.node)
-                ++rank;
-            uint64_t key = (uint64_t(rank) << 32) | stops.data[i].position.offset;
-            if (key < lowest || (key == lowest && stops.data[i].affinity == PrLayoutTextAffinity_Downstream)) {
-                lowest = key;
-                startStop = i;
-            }
-            if (key > highest || (key == highest && stops.data[i].affinity == PrLayoutTextAffinity_Upstream)) {
-                highest = key;
-                endStop = i;
-            }
+        if (key > highest || (key == highest && stops.data[i].affinity == PrTextAffinity_Upstream)) {
+            highest = key;
+            endStop = i;
         }
-        order.reset();
-        if (info != nullptr) {
-            PrLayoutStyleIndex style = layoutTreeNode(tree, lines.data[target].container).style;
-            const PrLayoutFontStyle& font = layoutFontStyle(tree->styles, style);
-            *info = PrLayoutLineInfo{
-                .direction = font.direction,
-                .writingMode = font.writingMode,
-                .startStop = startStop,
-                .endStop = endStop,
-            };
-            if (layoutBoxStyle(tree->styles, style).unicodeBidi == PrTextBidi_Plaintext && stops.count != 0)
-                info->direction = plaintextDirection(tree, stops.data[0].position, font.direction);
-        }
+    }
+    order.reset();
+    if (info != nullptr) {
+        PrLayoutStyleIndex style = layoutTreeNode(tree, target.container).style;
+        const PrLayoutFontStyle& font = layoutFontStyle(tree->styles, style);
+        *info = PrLayoutLineInfo{
+            .direction = font.direction,
+            .writingMode = font.writingMode,
+            .startStop = startStop,
+            .endStop = endStop,
+            .bounds = target.rect,
+        };
+        if (layoutBoxStyle(tree->styles, style).unicodeBidi == PrTextBidi_Plaintext && stops.count != 0)
+            info->direction = plaintextDirection(tree, stops.data[0].position, font.direction);
     }
     for (uint32_t i = 0; i < stops.count && i < capacity; ++i)
         out[i] = stops.data[i];
     uint32_t count = stops.count;
-    pieces.reset();
-    lines.reset();
     stops.reset();
     return count;
 }
 
-PrLayoutNode prLayoutNodeTextNext(const PrLayoutTree* tree, PrLayoutNode root, PrLayoutNode text, bool* contiguous) {
-    return adjacentText(tree, root, text, contiguous, subtreeNext);
+PrLayoutNode prLayoutNodeTextNext(const PrLayoutTree* tree, PrLayoutNode root, PrLayoutNode text,
+        const PrLayoutNodeFilter* PR_NULLABLE filter, bool* contiguous) {
+    return adjacentText(tree, root, text, filter, contiguous, subtreeNext);
 }
 
-PrLayoutNode prLayoutNodeTextPrevious(const PrLayoutTree* tree, PrLayoutNode root, PrLayoutNode text, bool* contiguous) {
-    return adjacentText(tree, root, text, contiguous, subtreePrevious);
+PrLayoutNode prLayoutNodeTextPrevious(const PrLayoutTree* tree, PrLayoutNode root, PrLayoutNode text,
+        const PrLayoutNodeFilter* PR_NULLABLE filter, bool* contiguous) {
+    return adjacentText(tree, root, text, filter, contiguous, subtreePrevious);
 }
 
-PrLayoutNode prLayoutNodeRevealStep(PrLayoutTree* tree, PrLayoutNode from, PrLayoutRect* rect, PrLayoutVec* offset) {
+int32_t prLayoutNodeOrder(const PrLayoutTree* tree, PrLayoutNode a, PrLayoutNode b) {
+    if (a == b)
+        return 0;
+    LayoutNodeIndex x = layoutNodeIndex(tree, a);
+    LayoutNodeIndex y = layoutNodeIndex(tree, b);
+    auto depthOf = [&](LayoutNodeIndex node) {
+        uint32_t depth = 0;
+        for (LayoutNodeIndex at = layoutTreeNode(tree, node).parent; at != kPrLayoutNodeNone;
+                at = layoutTreeNode(tree, at).parent)
+            ++depth;
+        return depth;
+    };
+    uint32_t dx = depthOf(x);
+    uint32_t dy = depthOf(y);
+    // Raises the deeper node to the other's depth. A node comes before its descendants.
+    for (; dx > dy; --dx) {
+        x = layoutTreeNode(tree, x).parent;
+        if (x == y)
+            return 1;
+    }
+    for (; dy > dx; --dy) {
+        y = layoutTreeNode(tree, y).parent;
+        if (y == x)
+            return -1;
+    }
+    while (layoutTreeNode(tree, x).parent != layoutTreeNode(tree, y).parent) {
+        x = layoutTreeNode(tree, x).parent;
+        y = layoutTreeNode(tree, y).parent;
+    }
+    if (layoutTreeNode(tree, x).parent == kPrLayoutNodeNone)
+        return x < y ? -1 : 1;
+    // Siblings: steps on from both at once, so that the walk ends at the later one's distance from the other or from
+    // the last sibling, whichever is nearer.
+    for (LayoutNodeIndex p = x, q = y;;) {
+        p = layoutTreeNode(tree, p).next;
+        if (p == y || q == kPrLayoutNodeNone)
+            return -1;
+        q = layoutTreeNode(tree, q).next;
+        if (q == x || p == kPrLayoutNodeNone)
+            return 1;
+    }
+}
+
+PrLayoutNode prLayoutNodeRevealStep(PrLayoutTree* tree, PrLayoutNode from, PrLayoutRect* rect, PrLayoutScrollVec* offset) {
     if (!prLayoutNodeIsValid(tree, from))
         return kPrLayoutNodeNone;
     for (PrLayoutNode at = prLayoutNodeParent(tree, from); at != kPrLayoutNodeNone; at = prLayoutNodeParent(tree, at)) {
+        // The scrolling area of a box that is no scroll container reads each of its children.
         PrLayoutScrollInfo info{};
-        if (!prLayoutNodeScrollInfo(tree, at, &info) || !info.scrollContainer)
+        if (!layoutNodeIsScrollContainer(tree, layoutNodeIndex(tree, at)) || !prLayoutNodeScrollInfo(tree, at, &info))
             continue;
-        // The scrollport in viewport coordinates: the container's border box less its borders.
-        PrLayoutRect port = prLayoutNodeBounds(tree, at, PrLayoutCoordinates_Viewport);
-        port.left.raw += prLayoutNodeBorderWidth(tree, at, PrRectSide_Left).raw;
-        port.top.raw += prLayoutNodeBorderWidth(tree, at, PrRectSide_Top).raw;
-        port.right.raw = port.left.raw + info.portExtent.x.raw;
-        port.bottom.raw = port.top.raw + info.portExtent.y.raw;
+        // The scrollport in viewport coordinates, past the room that a scrollbar takes at the left or the top, inset by
+        // the container's scroll padding to where a scroll places what it brings into view.
+        PrLayoutRect border = prLayoutNodeBounds(tree, at, PrLayoutCoordinates_Viewport);
+        PrLayoutUnit padding[PrRectSide_Count] = {};
+        prLayoutNodeScrollPadding(tree, at, padding);
+        PrLayoutRect port{
+            .left = {border.left.raw + info.portOffset.x.raw + padding[PrRectSide_Left].raw},
+            .top = {border.top.raw + info.portOffset.y.raw + padding[PrRectSide_Top].raw},
+            .right = {border.left.raw + info.portOffset.x.raw + info.portExtent.x.raw - padding[PrRectSide_Right].raw},
+            .bottom = {border.top.raw + info.portOffset.y.raw + info.portExtent.y.raw - padding[PrRectSide_Bottom].raw},
+        };
         auto shift = [](int32_t lo, int32_t hi, int32_t portLo, int32_t portHi) -> int32_t {
             if (lo < portLo)
                 return lo - portLo;
@@ -1638,14 +2591,11 @@ PrLayoutNode prLayoutNodeRevealStep(PrLayoutTree* tree, PrLayoutNode from, PrLay
         int32_t dy = shift(rect->top.raw, rect->bottom.raw, port.top.raw, port.bottom.raw);
         if (dx == 0 && dy == 0)
             continue;
-        auto clamp = [](int32_t v, int32_t lo, int32_t hi) { return v < lo ? lo : v > hi ? hi : v; };
-        *offset = PrLayoutVec{
-            PrLayoutUnit{clamp(info.offset.x.raw + dx, info.range.left.raw, info.range.right.raw)},
-            PrLayoutUnit{clamp(info.offset.y.raw + dy, info.range.top.raw, info.range.bottom.raw)},
-        };
-        // The rectangle moves with the content that the container scrolled, for the containers around it.
-        int32_t movedX = offset->x.raw - info.offset.x.raw;
-        int32_t movedY = offset->y.raw - info.offset.y.raw;
+        *offset = prLayoutScrollClamp(info.offset + PrLayoutScrollVec{dx, dy}, info.range);
+        // The rectangle moves with the content that the container scrolled, for the containers around it, which is no
+        // further than the distance that brought it into view.
+        int32_t movedX = int32_t(offset->x - info.offset.x);
+        int32_t movedY = int32_t(offset->y - info.offset.y);
         rect->left.raw -= movedX;
         rect->right.raw -= movedX;
         rect->top.raw -= movedY;
@@ -1717,8 +2667,9 @@ bool prLayoutNodeScrollInfo(PrLayoutTree* tree, PrLayoutNode element, PrLayoutSc
         }
         info.portOffset = PrLayoutVec{port.left, port.top};
         info.portExtent = PrLayoutVec{layoutRectWidth(port), layoutRectHeight(port)};
-        info.range = layoutScrollRange(info.portExtent, info.content);
-        info.offset = layoutScrollClamp(t->viewportScroll, info.range);
+        PrLayoutRect range = layoutScrollRange(info.portExtent, info.content);
+        info.range = prLayoutScrollRangeFromRect(range);
+        info.offset = prLayoutScrollVecFromVec(layoutScrollClamp(t->viewportScroll, range));
         PrLayoutBoxStyle overflow;
         if (t->root != kPrLayoutNodeNone)
             overflow = layoutBoxStyle(t->styles, layoutTreeNode(t, t->root).style);
@@ -1749,14 +2700,15 @@ bool prLayoutNodeScrollInfo(PrLayoutTree* tree, PrLayoutNode element, PrLayoutSc
     info.scrollContainer = layoutNodeIsScrollContainer(t, index);
     if (info.scrollContainer) {
         info.content = layoutScrollContent(t, fragment, box);
-        info.range = layoutBoxScrollRange(box, info.portExtent, info.content);
-        info.offset = layoutScrollClamp(n.scroll, info.range);
+        PrLayoutRect shown = layoutBoxScrollRange(box, info.portExtent, info.content);
+        info.range = layoutNodeScrollRange(t, index, box, info.portExtent, shown);
+        info.offset = prLayoutScrollClamp(layoutNodeScrollOffset(t, index), info.range);
         info.userAxes = layoutUserAxes(box);
         info.chainAxes = layoutChainAxes(box);
         if (fragment->kind == LayoutFragmentKind_Box)
             info.scrollbars = fragment->box.scrollbars;
     } else {
-        info.content = layoutScrollingArea(t, fragment, box, layoutOwnMode(t, index));
+        info.content = stitchedScrollingArea(t, index, fragment, box, layoutOwnMode(t, index));
     }
     *out = info;
     return true;

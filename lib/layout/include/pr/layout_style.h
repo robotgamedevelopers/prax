@@ -6,8 +6,9 @@
 // interned by a tree in a table of its kind, whose index 0 holds the group's default. Records are interned the same
 // way, so two boxes styled alike name the same record, and a record compares as a number.
 //
-// Each group kind is either inherited or not, as its properties are in CSS, and is read either by layout or only by
-// painting, so the index of a changed group says what the change needs.
+// A record holds what a box's style computes to, so layout reads each node's record alone and resolves no inheritance:
+// a producer gives each box the values that it inherits. Each kind is read by layout or only after it, by painting,
+// compositing or scrolling, so the index of a changed group says what the change needs.
 //
 // A producer that already holds one group for each value it makes can create its groups and records instead, which
 // hashes nothing: a created entry is never found by its value, and two entries created of one value are two entries.
@@ -22,7 +23,6 @@
 #include "pr/color.h"
 #include "pr/draw.h"
 #include "pr/draw_filter.h"
-#include "pr/draw_host_texture.h"
 #include "pr/font.h"
 #include "pr/font_set.h"
 #include "pr/geom.h"
@@ -52,17 +52,17 @@ typedef struct PrLayoutTree PrLayoutTree;
 
 // The kinds of group. A record names one group of each kind.
 enum {
-    PrLayoutGroup_Font,             // inherited, read by layout
-    PrLayoutGroup_Color,            // inherited, read by painting
-    PrLayoutGroup_Box,              // not inherited, read by layout
-    PrLayoutGroup_Decoration,       // not inherited, read by painting
-    PrLayoutGroup_Effect,           // not inherited, read by compositing
-    PrLayoutGroup_Flex,             // not inherited, read by layout
-    PrLayoutGroup_Table,            // not inherited, read by layout: tables, and fragmentation
-    PrLayoutGroup_Compositing,      // not inherited, read by compositing
-    PrLayoutGroup_Grid,             // not inherited, read by layout
-    PrLayoutGroup_Math,             // not inherited, read by layout
-    PrLayoutGroup_Scroll,           // not inherited, read by scrolling
+    PrLayoutGroup_Font,             // read by layout
+    PrLayoutGroup_Color,            // read by painting
+    PrLayoutGroup_Box,              // read by layout
+    PrLayoutGroup_Decoration,       // read by painting
+    PrLayoutGroup_Effect,           // read by compositing
+    PrLayoutGroup_Flex,             // read by layout
+    PrLayoutGroup_Table,            // read by layout: tables, and fragmentation
+    PrLayoutGroup_Compositing,      // read by compositing
+    PrLayoutGroup_Grid,             // read by layout
+    PrLayoutGroup_Math,             // read by layout
+    PrLayoutGroup_Scroll,           // read by scrolling
     PrLayoutGroup_Count,
 };
 typedef uint8_t PrLayoutGroup;
@@ -121,6 +121,19 @@ enum { kPrLayoutNameNone = 0 };
 
 // Interns `name`, a <custom-ident>, and returns its number.
 PrLayoutName prLayoutNameIntern(PrLayoutTree* tree, PrStringView name);
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Strings
+
+// A string that a group holds, such as the hyphenate character of its text, as its tree interns it. Equal strings are
+// equal numbers. A string is valid for the tree's life.
+typedef uint32_t PrLayoutString;
+
+// No string, which differs from the empty string.
+enum { kPrLayoutStringNone = 0 };
+
+// Interns `text` and returns its number.
+PrLayoutString prLayoutStringIntern(PrLayoutTree* tree, PrStringView text);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Font group
@@ -182,6 +195,16 @@ enum {
 };
 typedef uint8_t PrLayoutTextWrapMode;
 
+// How a block container chooses among the soft wrap opportunities of its lines (css-text-4/#text-wrap-style). Auto
+// breaks each line at the last opportunity that fits. Balance evens out the space that the lines of each paragraph
+// leave, and pretty avoids a short last line. Both keep the number of lines that auto makes.
+enum {
+    PrLayoutTextWrapStyle_Auto,
+    PrLayoutTextWrapStyle_Balance,
+    PrLayoutTextWrapStyle_Pretty,
+};
+typedef uint8_t PrLayoutTextWrapStyle;
+
 // Where a line's content goes in its line box (css-text-3/#text-align-property): against its start or end edge, its
 // line-left or line-right edge, centered, or justified to fill it.
 enum {
@@ -215,7 +238,7 @@ enum {
 };
 typedef uint8_t PrLayoutTextIndentFlags;
 
-// The math layout state that a box inherits.
+// The math layout state.
 enum {
     PrLayoutMathFlag_CompactStyle = 1u << 0,    // math-style is compact (mathml-core/#the-math-style-property)
     PrLayoutMathFlag_CompactShift = 1u << 1,    // math-shift is compact (mathml-core/#the-math-shift)
@@ -223,10 +246,22 @@ enum {
 };
 typedef uint8_t PrLayoutMathFlags;
 
+// The lines of a block container that do not end in a hyphen at its end and at fragmentation breaks
+// (css-text-4/#propdef-hyphenate-limit-last): none, the last full line before a spread break, also before a page break,
+// also before a column break, or also the last full line of the block container.
+enum {
+    PrLayoutHyphenateLast_None,
+    PrLayoutHyphenateLast_Spread,
+    PrLayoutHyphenateLast_Page,
+    PrLayoutHyphenateLast_Column,
+    PrLayoutHyphenateLast_Always,
+};
+typedef uint8_t PrLayoutHyphenateLast;
+
 PR_NO_PADDING_BEGIN
 // How text is set: its font, what it asks of shaping, the height of its lines, how its white space collapses and its
 // lines wrap, how it is transformed, how a line's content sits in its line box, the writing mode and direction of the
-// content a box holds, the language of its text, and the state of math layout. Inherited, and read by layout.
+// content a box holds, the language of its text, and the state of math layout. Read by layout.
 typedef struct PrLayoutFontStyle {
     // What its text is set in, at its size and for its language (pr/text_font.h), or the tree's default font if null. A
     // group holds a reference to the font while the tree holds the group.
@@ -248,8 +283,9 @@ typedef struct PrLayoutFontStyle {
     PrTextDirection direction;
     PrLayoutWhiteSpaceCollapse whiteSpaceCollapse;
     PrLayoutTextWrapMode textWrapMode;
-    PrLayoutTextAlign textAlign;        // the alignment of every line except the last (text-align-all)
-    PrLayoutTextAlign textAlignLast;    // the alignment of the last line, and of each line before a forced break
+    PrLayoutTextWrapStyle textWrapStyle; // a block container's applies to its lines
+    PrLayoutTextAlign textAlign;         // the alignment of every line except the last (text-align-all)
+    PrLayoutTextAlign textAlignLast;     // the alignment of the last line, and of each line before a forced break
     PrLayoutTextJustify textJustify;
     PrLayoutTextIndentFlags textIndentFlags;
     PrLayoutTextOrientation textOrientation;
@@ -271,13 +307,35 @@ typedef struct PrLayoutFontStyle {
     uint8_t mathDepth;
 
     PrLayoutMathFlags mathFlags;
-    uint8_t _pad[7];
+
+    // Where its words hyphenate (css-text-4/#hyphens-property), in the language of its font, and how long a word that
+    // hyphenates automatically must be (css-text-4/#propdef-hyphenate-limit-chars).
+    PrTextHyphens hyphens;
+    PrTextHyphenLimits hyphenLimits;
+
+    // How a block container's lines end in hyphens: at most this many in a row, or any number for 255
+    // (css-text-4/#hyphenate-line-limits); which lines do not end in one; and the width that a line may leave unfilled
+    // at its last opportunity before a hyphenation opportunity is taken, a percentage of the line's
+    // (css-text-4/#hyphenate-size-limits).
+    uint8_t hyphenateLimitLines;
+    PrLayoutHyphenateLast hyphenateLimitLast;
+    PrLayoutLength hyphenateLimitZone;
+
+    // What ends a line of its text that breaks at a hyphenation opportunity (css-text-4/#hyphenate-character), or
+    // kPrLayoutStringNone for the hyphen of its font.
+    PrLayoutString hyphenateCharacter;
+
+    // What a block container's line just before the clamp point of its line-clamp container shows at its end
+    // (css-overflow-4/#block-ellipsis), or kPrLayoutStringNone for nothing.
+    PrLayoutString blockEllipsis;
+    uint8_t _pad[4];
 } PrLayoutFontStyle;
 PR_NO_PADDING_END
 
 // Returns the default font group: the tree's default font, a normal line height, collapsing white space and wrapping
 // lines, lines aligned to their start edge, the last line aligned like the others, no indent, horizontal-tb and ltr
-// with mixed orientation and the auto dominant baseline, and two lines kept on each side of a break.
+// with mixed orientation and the auto dominant baseline, two lines kept on each side of a break, and words that
+// hyphenate only at soft hyphens, with the font's hyphen and no limits.
 PrLayoutFontStyle prLayoutFontStyleDefault(void);
 
 // Interns or creates a font group and returns its index, or returns the font group at `index`.
@@ -334,10 +392,29 @@ enum {
 };
 typedef uint8_t PrLayoutTextOverflow;
 
+// Which axes of its content box a box's descendants may query (css-conditional-5/#container-type).
+enum {
+    PrLayoutContainerType_Normal,       // none: it is no size query container
+    PrLayoutContainerType_InlineSize,   // its inline axis
+    PrLayoutContainerType_Size,         // both axes
+};
+typedef uint8_t PrLayoutContainerType;
+
+// What a block container does with its content past a number of lines or past its block size
+// (css-overflow-4/#continue). Collapse makes it a line-clamp container: an independent formatting context whose content
+// past its clamp point is not shown and does not size it. Discard cuts its content at the same point, and the content
+// past it is not rendered.
+enum {
+    PrLayoutContinue_Normal,
+    PrLayoutContinue_Collapse,
+    PrLayoutContinue_Discard,
+};
+typedef uint8_t PrLayoutContinue;
+
 PR_NO_PADDING_BEGIN
 // The color of text, whether a box is visible, whether an empty table cell paints, whether a box takes the pointer, and
 // whether a wheel over it waits. A group's colors are extended sRGB with straight alpha, as draw lists carry them, in
-// 16-bit floats. Read by painting and hit testing. Each field but `wheelEvents` is inherited.
+// 16-bit floats. Read by painting and hit testing.
 typedef struct PrLayoutColorStyle {
     PrColor16 color;
     PrLayoutVisibility visibility;
@@ -556,7 +633,7 @@ typedef uint8_t PrLayoutPosition;
 PR_NO_PADDING_BEGIN
 // A box's size, its edges, its position, how it aligns on a line, and how its content is reordered. Sides are indexed
 // by PrRectSide. A border's width is its used width, which is zero if its style is none. The enums pack into five
-// bytes. Not inherited, and read by layout.
+// bytes. Read by layout.
 //
 // A box out of flow records whether the display that its producer blockified was inline-level, which places its static
 // position as for an inline-level box (css-position-3/#staticpos-rect). A transform other than none makes a box the
@@ -655,17 +732,13 @@ typedef struct PrLayoutBoxStyle {
     uint8_t containLayout : 1;
     uint8_t containPaint : 1;
 
-    // It is a size query container (css-conditional-5/#container-type), which establishes an independent formatting
-    // context. Its size containment is in containInline and containBlock.
-    uint8_t sizeQueries : 1;
+    // Whether it is a size query container, and in which axes (css-conditional-5/#container-type). A size query
+    // container establishes an independent formatting context, and its content is styled for its content box in those
+    // axes when layout reaches it (PrLayoutStyler). Its size containment is in containInline and containBlock.
+    PrLayoutContainerType containerType : 2;
 
     // What shows at the end of a line that overflows a block container whose overflow clips in the inline axis.
     PrLayoutTextOverflow textOverflow : 1;
-
-    // It makes a stacking context, and paints as a unit at stack level 0 as a positioned box does, with no other effect
-    // on how it paints. A producer sets this if will-change names position or isolation, because a non-initial value of
-    // either would make a stacking context (css-will-change-1/#will-change).
-    uint8_t stacks : 1;
 
     // A scroll container: how wide its scrollbars are. The root's value applies to the viewport.
     PrLayoutScrollbarWidth scrollbarWidth : 2;
@@ -674,11 +747,21 @@ typedef struct PrLayoutBoxStyle {
     // filter and containment make it hold. A producer sets this if will-change names position or contain, because a
     // non-initial value of either would make the box their containing block (css-will-change-1/#will-change).
     PrLayoutHeldBoxes holds : 2;
-    uint8_t _pad3 : 1;
-    uint8_t _pad4;
+
+    // It makes a stacking context, and paints as a unit at stack level 0 as a positioned box does, with no other effect
+    // on how it paints. A producer sets this if will-change names position or isolation, because a non-initial value of
+    // either would make a stacking context (css-will-change-1/#will-change).
+    uint8_t stacks : 1;
+
+    // What it does with its content past its clamp point, and where that is (css-overflow-4/#max-lines): after
+    // `maxLines` lines if that is not 0, and where its block size ends if `maxLinesAuto` is set. A container whose
+    // continue is not normal and that sets neither clamps nowhere.
+    PrLayoutContinue continueMode : 2;
+    uint8_t maxLinesAuto : 1;
+    uint8_t _pad4 : 5;
 
     uint16_t intrinsicCharacters;
-    uint16_t _pad5;
+    uint16_t maxLines;
 } PrLayoutBoxStyle;
 PR_NO_PADDING_END
 
@@ -785,8 +868,8 @@ typedef uint8_t PrLayoutTextUnderlineFlags;
 
 PR_NO_PADDING_BEGIN
 // What paints a box's background, border and outline, and places a replaced box's content in its content box. Sides are
-// indexed by PrRectSide. Not inherited, and read by painting. An outline is drawn around the border box,
-// `outlineOffset` outside it, and takes no room (css-ui-4/#outline-props). Its width is zero if its style is none.
+// indexed by PrRectSide. Read by painting. An outline is drawn around the border box, `outlineOffset` outside it, and
+// takes no room (css-ui-4/#outline-props). Its width is zero if its style is none.
 //
 // The background color paints below the layers, in the bottom layer's painting area
 // (css-backgrounds-3/#background-color). It paints within the box that `backgroundClip` names. If
@@ -882,8 +965,8 @@ typedef struct PrLayoutSourceFilter {
 // user space has its origin at the border box's top left (css-transforms-1/#transform-box), and its percentages are of
 // the border box.
 //
-// The functions are called on the thread that records a scene, which may be a layout worker during a job. So they may
-// read only state that the client changes between jobs. Each must be deterministic in its arguments and that state.
+// The functions are called on the thread that owns the tree, as it records a scene. Each must be deterministic in its
+// arguments and the state that the client last changed.
 typedef struct PrLayoutSourceFunctions {
     // Records into `list` the coverage of a clip path, or the content of a mask, for a box whose object bounding box is
     // `box`, in the box's user space, and writes how the list masks to `out`. Returns false if the box draws nothing,
@@ -999,14 +1082,13 @@ enum {
 typedef uint8_t PrLayoutImageRendering;
 
 // Draws content into `list` over the rectangle from the origin to `extent`, in pixels, which is the size that the
-// content is shown at. Called on the thread that records the scene, which may be a layout worker during a job, so it
-// may read only state that the client changes between jobs. It must be deterministic in `extent` and that state.
+// content is shown at. Called on the thread that owns the tree, as it records a scene. It must be deterministic in
+// `extent` and the state that the client last changed.
 typedef void (*PrLayoutPaintFn)(void* PR_NULLABLE context, PrVec2 extent, PrDrawList* list);
 
 // Returns the block size in px that content takes at an inline size of `inlineSize` px, as a document's height follows
-// the width that it is laid out at. Called on the thread that lays out the tree, which may be a layout worker during a
-// job, so it may read only state that the client changes between jobs. It must be deterministic in `inlineSize` and
-// that state.
+// the width that it is laid out at. Called on the thread that owns the tree, as it lays the tree out. It must be
+// deterministic in `inlineSize` and the state that the client last changed.
 typedef float (*PrLayoutMeasureFn)(void* PR_NULLABLE context, float inlineSize);
 
 // Content that draws itself at whatever size it is shown, as an SVG image or an application's canvas does, rather than
@@ -1021,8 +1103,8 @@ typedef float (*PrLayoutMeasureFn)(void* PR_NULLABLE context, float inlineSize);
 //
 // A painter whose drawing changes over time, as an animated image's does, has `revision`, which returns a number that
 // changes whenever the painter would draw something else at the same extent. The tree compares it between paints
-// (prLayoutTreeRepaintPainters) and draws again what the painter drew. It is called on the thread that owns the tree,
-// between jobs. Null for a painter whose drawing changes only when the client sets its content again.
+// (prLayoutTreeRepaintPainters) and draws again what the painter drew. It is called on the thread that owns the tree.
+// Null for a painter whose drawing changes only when the client sets its content again.
 //
 // The tree keeps what a painter drew at each extent, and draws it again in place of calling the painter until the
 // painter's revision changes. A drawing that awaits a texture is not kept, and the tree records it again once the
@@ -1048,22 +1130,29 @@ typedef struct PrLayoutPainter {
 void prLayoutPainterRetain(PrLayoutPainter painter);
 void prLayoutPainterRelease(PrLayoutPainter painter);
 
-// Returns a painter that draws `texture` over the box that it is shown in, sampled linearly. The painter shares the
-// texture, so the tree holds a reference to it while it uses the painter, and so does each list that the painter draws
-// into. The painter itself holds none: the caller keeps the texture until it has given the painter to the tree.
-PrLayoutPainter prLayoutPainterHostTexture(PrDrawHostTexture* texture);
-
-// What an image is (css-images-3/#image-values): nothing, a decoded image, a draw list, a gradient, or a painter. A
-// decoded image and a draw list cover their natural size. A gradient and a painter draw at whatever size they are
-// given.
+// What an image is (css-images-3/#image-values): nothing, a decoded image, a draw list, a gradient, a painter, or a
+// cross-fade of other images. A decoded image and a draw list cover their natural size. A gradient, a painter and a
+// cross-fade draw at whatever size they are given.
 enum {
     PrLayoutImageKind_None,
     PrLayoutImageKind_Image,
     PrLayoutImageKind_List,
     PrLayoutImageKind_Gradient,
     PrLayoutImageKind_Painter,
+    PrLayoutImageKind_CrossFade,
 };
 typedef uint8_t PrLayoutImageKind;
+
+// An image of a cross-fade and its weight (PrLayoutCrossFadeItem, after PrLayoutBackgroundLayer, which it holds).
+typedef struct PrLayoutCrossFadeItem PrLayoutCrossFadeItem;
+
+// The weighted average of images (css-images-4/#cross-fade-painting): each item's image drawn stretched to the size of
+// the cross-fade, and the premultiplied pixels averaged by the items' weights, as a renderer composites them. Weights
+// that sum to less than one leave the rest to transparent black.
+typedef struct PrLayoutCrossFade {
+    uint32_t itemCount;
+    const PrLayoutCrossFadeItem* PR_NULLABLE items; // the tree copies them, with what their images point to
+} PrLayoutCrossFade;
 
 // The shape of a gradient (css-images-4/#gradients). A linear gradient's colors vary along a line through the image's
 // center, a radial gradient's out from its center along rays to an ending shape, and a conic gradient's around its
@@ -1224,8 +1313,8 @@ typedef struct PrLayoutBackgroundLayer {
     PrLayoutLength positionX;
     PrLayoutLength positionY;
 
-    // Image, List and Painter: the image's natural dimensions. Image: the brightest color that it paints, as a multiple
-    // of SDR white, or zero for no limit (PrDrawImageFill::limit).
+    // Image, List, Painter and CrossFade: the image's natural dimensions. Image: the brightest color that it paints, as
+    // a multiple of SDR white, or zero for no limit (PrDrawImageFill::limit).
     PrLayoutNaturalSize natural;
     float limit;
 
@@ -1244,8 +1333,17 @@ typedef struct PrLayoutBackgroundLayer {
         // Painter: drawn at the tile's size. The tree retains a reference if the painter shares its context, which must
         // draw the same for the same size for as long as the layer is interned, since a layer is never invalidated.
         PrLayoutPainter painter;
+
+        PrLayoutCrossFade crossFade;            // CrossFade: drawn at the tile's size
     };
 } PrLayoutBackgroundLayer;
+
+// An image of a cross-fade, and its weight in the average, from zero to one. Of the item's layer, only what describes
+// its image is read: its kind, rendering, orientation, natural dimensions, limit, filter list and what its kind draws.
+struct PrLayoutCrossFadeItem {
+    PrLayoutBackgroundLayer image;
+    float weight;
+};
 
 // Returns a layer with no image, repeated, scrolling, positioned in the padding box and painted within the border box,
 // at its natural size, at the top left, blending normally, and unfiltered.
@@ -1302,7 +1400,7 @@ typedef uint8_t PrLayoutTransformBox;
 PR_NO_PADDING_BEGIN
 // How a box and its content composite: its opacity, its transform about its origin, the perspective of its children,
 // and its stack level. A box with an opacity below one, a transform, or `layer` paints whole, as a layer that a
-// compositor can move and fade without painting it again. Not inherited, and read by compositing and painting.
+// compositor can move and fade without painting it again. Read by compositing and painting.
 //
 // The transform applies about its origin: painting composes T(origin) * transform * T(-origin) once the reference box
 // resolves the origin. The origin's x and y are relative to the reference box, and its z is in pixels.
@@ -1522,10 +1620,10 @@ typedef uint8_t PrLayoutClipKind;
 
 PR_NO_PADDING_BEGIN
 // How a box's content is clipped, masked, filtered and blended (css-masking-1, filter-effects-1, filter-effects-2,
-// compositing-1). Not inherited, and read by compositing and hit testing. A box with a clip path, a mask, a filter, a
-// backdrop filter, a blend mode or isolation makes a stacking context and is a group of its own. The group applies its
-// filter, then its clip path, then its mask, then its opacity (css-masking-1/#placement), and blends onto what lies
-// beneath. Layout reads whether `filter` or `backdrop` is set from the box group's `filtered`.
+// compositing-1). Read by compositing and hit testing. A box with a clip path, a mask, a filter, a backdrop filter, a
+// blend mode or isolation makes a stacking context and is a group of its own. The group applies its filter, then its
+// clip path, then its mask, then its opacity (css-masking-1/#placement), and blends onto what lies beneath. Layout
+// reads whether `filter` or `backdrop` is set from the box group's `filtered`.
 //
 // `clip` is the legacy clip property's rectangle (css-masking-1/#clip-property): offsets of each side from the border
 // box's top left, by PrRectSide, where auto is the border box's own edge. It applies only to an absolutely positioned
@@ -1603,24 +1701,30 @@ enum {
     PrLayoutAlignment_SpaceAround,
     PrLayoutAlignment_SpaceEvenly,
 
+    // justify-items: legacy combined with left, right or center, as set by HTML's align attribute and center element
+    // (html/#flow-content-3). Plain legacy, the initial value, computes to the parent's value if that is legacy, and
+    // otherwise to normal (css-align-3/#valdef-justify-items-legacy), so a style never holds it. A legacy value
+    // positions a box but does not size it.
+    PrLayoutAlignmentFlag_Legacy = 1u << 5,
+
     // The overflow position (css-align-3/#overflow-values), in the bits above the value.
     PrLayoutAlignmentFlag_Safe = 1u << 6,
     PrLayoutAlignmentFlag_Unsafe = 1u << 7,
 };
 typedef uint8_t PrLayoutAlignment;
 
-// The bits of a PrLayoutAlignment that hold its value rather than its overflow position.
-enum { kPrLayoutAlignmentValueMask = (1u << 6) - 1 };
+// The bits of a PrLayoutAlignment that hold the value, as opposed to the flags.
+enum { kPrLayoutAlignmentValueMask = (1u << 5) - 1 };
 
 PR_NO_PADDING_BEGIN
 // How a flex container lays its items out, what a flex item gives the container that lays it out (css-flexbox-2), and
-// how a box is aligned in its parent (css-align-3). Not inherited, and read by layout.
+// how a box is aligned in its parent (css-align-3). Read by layout.
 typedef struct PrLayoutFlexStyle {
     // What a flex item gives the container that lays it out: how it flexes, and its place in the container's order
     // (css-flexbox-2/#flex-property, css-display-4/#order-property).
     float grow;
     float shrink;
-    PrLayoutLength basis;                       // auto, content, or a size
+    PrLayoutLength basis;                       // auto, content, or a size, which may be stretch
     int32_t order;
 
     // The gaps between a flex container's items and between its lines (css-gaps-1/#column-row-gap). Normal is zero.
@@ -1657,13 +1761,15 @@ PrLayoutFlexStyle prLayoutFlexStyleRecord(const PrLayoutTree* tree, PrLayoutGrou
 
 // What a box asks of the break opportunity before it or after it (css-break-4/#break-between). Auto asks nothing. The
 // avoid values ask that no break of their kind fall there, and Avoid asks it of every kind. The other values force a
-// break: a page break, a page break that puts the next page on a given side, a column break, a break of the innermost
-// fragmentation context for Always, and of every context for All.
+// break: a page break, a page break that puts the next page on a given side, a column break, a region break, a break of
+// the innermost fragmentation context for Always, and of every context for All. A region is the content of a box whose
+// continue is discard (PrLayoutContinue_Discard).
 enum {
     PrLayoutBreak_Auto,
     PrLayoutBreak_Avoid,
     PrLayoutBreak_AvoidPage,
     PrLayoutBreak_AvoidColumn,
+    PrLayoutBreak_AvoidRegion,
     PrLayoutBreak_Always,
     PrLayoutBreak_All,
     PrLayoutBreak_Page,
@@ -1672,6 +1778,7 @@ enum {
     PrLayoutBreak_Recto,
     PrLayoutBreak_Verso,
     PrLayoutBreak_Column,
+    PrLayoutBreak_Region,
 };
 typedef uint8_t PrLayoutBreak;
 
@@ -1681,6 +1788,7 @@ enum {
     PrLayoutBreakInside_Avoid,          // that no break of any kind fall there
     PrLayoutBreakInside_AvoidPage,      // that no page break fall there
     PrLayoutBreakInside_AvoidColumn,    // that no column break fall there
+    PrLayoutBreakInside_AvoidRegion,    // that no region break fall there
 };
 typedef uint8_t PrLayoutBreakInside;
 
@@ -1712,8 +1820,8 @@ enum { kPrLayoutMaxColumns = 1000 };
 
 PR_NO_PADDING_BEGIN
 // Where a box breaks across fragmentainers (css-break-4), what a multi-column container's columns are (css-multicol-1),
-// and which page a box goes on (css-page-3/#using-named-pages). Not inherited, and read by layout. The table group
-// holds it (PrLayoutTableStyle::fragmentation).
+// and which page a box goes on (css-page-3/#using-named-pages). Read by layout. The table group holds it
+// (PrLayoutTableStyle::fragmentation).
 //
 // A block container is a multi-column container if its column count or its column width is not auto
 // (css-multicol-1/#the-multi-column-model). The flex group's column gap is its gap between columns, and normal is 1em
@@ -1767,7 +1875,7 @@ enum { kPrLayoutTableMaxRowSpan = 65534 };
 
 PR_NO_PADDING_BEGIN
 // How a table lays out its parts, how many tracks a cell or a column spans, and where a box breaks across
-// fragmentainers. Not inherited, and read by layout.
+// fragmentainers. Read by layout.
 //
 // The group holds both because few boxes have either: most boxes are not table parts, and most declare no break, column
 // or page. Most records then name the default group, and a record holds one group index for both.
@@ -1937,7 +2045,7 @@ typedef uint8_t PrLayoutGridAutoFlowFlags;
 
 PR_NO_PADDING_BEGIN
 // How a grid container defines its grid and places its items, and where a grid item goes in its container's grid
-// (css-grid-1). Not inherited, and read by layout.
+// (css-grid-1). Read by layout.
 //
 // A grid container reads the gaps, the alignment properties and the order of its items from the flex group.
 typedef struct PrLayoutGridStyle {
@@ -2218,8 +2326,8 @@ enum { kPrLayoutMathMaxFences = 8 };
 
 PR_NO_PADDING_BEGIN
 // How a math box lays out its children (mathml-core/#layout-algorithms). The producer resolves the values from the
-// element's attributes and the operator dictionary. Not inherited, and read by layout. A box's math parent also reads
-// its kind and its embellishment.
+// element's attributes and the operator dictionary. Read by layout. A box's math parent also reads its kind and its
+// embellishment.
 //
 // An embellished operator has the properties of its core operator, which its math parent reads to space and stretch it.
 // The producer resolves its spaces to px with the core operator's font. A size limit is in px or a percentage of the
@@ -2351,6 +2459,17 @@ PrLayoutScrollStyle prLayoutScrollStyleRecord(const PrLayoutTree* tree, PrLayout
 // lengths name a compound keep it until a layout of the tree frees it. Equal calculations are one compound. A malformed
 // calculation, or one whose types do not make a length, is auto.
 PrLayoutLength prLayoutLengthIntern(PrLayoutTree* tree, const PrLayoutCalcNode* nodes, uint32_t count);
+
+// Interns a calc-size() (css-values-5/#calc-size) as prepared for layout (css-values-5/#simplifying-calc-size): a basis
+// other than PrLayoutSizeBasis_None, and the calculation of its size, given as for prLayoutLengthIntern. The
+// calculation reads the basis's size through its PrLayoutCalcLeaf_Size leaves, which a calculation based on `any` does
+// not have. Its percentages resolve against the property's base if that is definite, and against zero otherwise. A
+// calculation based on a percentage reads the base as its size, so it acts as auto where the base is indefinite, as a
+// percentage does. The length is always a compound, which acts as its basis for every purpose but its size. A malformed
+// calculation, or one whose types do not make a length, is its basis's keyword, 100% for a percentage basis, or auto
+// for `any`.
+PrLayoutLength prLayoutLengthInternSize(PrLayoutTree* tree, PrLayoutSizeBasis basis, const PrLayoutCalcNode* nodes,
+    uint32_t count);
 
 // Returns the units `length` resolves to against `base`: its pixels, its percentage of the base, or what its
 // calculation computes with the base. A keyword is zero.

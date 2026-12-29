@@ -6,6 +6,7 @@
 #include "pr/alloc.h"
 #include "pr/app_appkit.h"
 #include "pr/app_backend.h"
+#include "pr/app_mac_keys.h"
 #include "pr/apple_string.h"
 #include "pr/atomic.h"
 #include "pr/count_of.h"
@@ -82,7 +83,7 @@ PR_ASSUME_NONNULL_BEGIN
 @property(nonatomic, strong) NSTimer* PR_NULLABLE timer;        // a headless window's frame
 @property(nonatomic, strong) NSTimer* PR_NULLABLE frameTimer;   // the frame at the time that the last frame asked for
 @property(nonatomic) BOOL frameRequested;
-@property(nonatomic) double lastFrame;
+@property(nonatomic) PrClockTime lastFrame;
 @property(nonatomic) BOOL eraser;   // the pen near the tablet points its eraser at it
 
 // The state to take once the window leaves fullscreen, which AppKit does in steps, or Fullscreen for none.
@@ -150,10 +151,10 @@ PR_ASSUME_NONNULL_BEGIN
 - (void)place;
 - (void)setSecureInput:(BOOL)secure;
 - (void)frame;
-- (PrAppFrame)frameAt:(double)now;
+- (PrAppFrame)frameAt:(PrClockTime)now;
 - (void)requestFrame;
 - (void)requestUnpacedFrame;
-- (void)requestFrameAt:(double)time;
+- (void)requestFrameAt:(PrClockTime)time;
 - (void)pointerAt:(PrVec2)position;
 - (void)pointerDown:(uint8_t)button;
 - (BOOL)pointerUp:(uint8_t)button;
@@ -220,6 +221,7 @@ PR_ASSUME_NONNULL_BEGIN
 @property(nonatomic) BOOL inCallback;    // a callback is running, and no other may start
 @property(nonatomic) uint8_t permission; // notification permission, a AppKitPermission
 @property(nonatomic, strong) NSMutableArray<PrAppKitWindow*>* windows;
+@property(nonatomic, strong) dispatch_queue_t writes;   // the serial queue of file writes, in the order they start
 
 // The application that was in front when a no-activate application started, which it gives back an activation to until
 // its launch has passed.
@@ -347,6 +349,8 @@ struct AppKitApp : PrApp {
     // application fills. An empty label that is computed means the key's name.
     mutable PrRawString keyLabels[PrAppKeyCode_Count];
     mutable bool keyLabeled[PrAppKeyCode_Count];
+
+    PrClock eventClock;         // the application's clock (prAppClock): the platform's clock of events
 };
 
 // A window's state, after its function table (pr/app_backend.h).
@@ -367,20 +371,16 @@ struct AppKitWindow : PrAppWindow {
     PrRect textInput;
 };
 
-// A key of a Mac's keyboard: its virtual key code (kVK_ in HIToolbox's Events.h), its position, and for a key that
-// types no character, its name. A key that types a character takes its value from the character.
-struct AppKitMacKey {
-    uint16_t virtualKey;
-    PrAppKeyCode code;
-    PrAppKey key = PrAppKey_Unknown;
-};
-
 // Returns the host of the application, and the object of a window.
 PrAppKitHost* appKitHostOf(const PrApp* app);
 PrAppKitWindow* appKitObjectOf(const PrAppWindow* window);
 
-// Returns the seconds since the system started, the clock of AppKit's events.
-double appKitUptime();
+// Returns the time now on the application's clock (prAppClock): AppKit's clock of events, the seconds since the system
+// started, which every application of the process shares.
+PrClockTime appKitNow();
+
+// Returns the time on the application's clock of an AppKit timestamp, in seconds since the system started.
+PrClockTime appKitTime(NSTimeInterval timestamp);
 
 // Returns true if the process runs from an application bundle. In any other process, the notification center raises an
 // exception, even if the executable embeds an Info.plist with a bundle identifier. The older NSUserNotificationCenter

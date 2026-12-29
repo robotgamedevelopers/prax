@@ -18,11 +18,12 @@ struct SemanticsRequest {
     Tab* tab = nullptr;
     bool act = false;
 
-    // A tree: the chrome's, and its node of the page's box, where the page shows it, at the tab's zoom. The page's
-    // thread makes `page`, or leaves it null if the tab has no page.
+    // A tree: the chrome's, and its node of the page's box, where the page shows it, within `area`, at the tab's zoom.
+    // The page's thread makes `page`, or leaves it null if the tab has no page.
     PrSemanticTree* chrome = nullptr;
     PrSemanticNode box = kPrSemanticNodeNone;
     PrVec2 origin{};
+    PrRect area{};
     float zoom = 1;
     PrSemanticTree* page = nullptr;
     PrAppSemanticsFn done = nullptr;
@@ -32,7 +33,7 @@ struct SemanticsRequest {
     uint64_t key = 0;
     PrSemanticActionFlags action = 0;
     String value;
-    double time = 0;                // when the input happens, on the application's clock (prAppNow)
+    PrClockTime time{};             // when the input happens, on the application's clock
     bool acted = false;
     PrAppActedFn actedFn = nullptr;
     void* actedContext = nullptr;
@@ -80,7 +81,8 @@ void deliver(SemanticsRequest* request) {
         request->actedFn(request->actedContext, request->acted);
     } else {
         if (request->page != nullptr) {
-            prSemanticTreeAppendTree(request->chrome, request->box, request->page, request->origin, request->zoom);
+            PrSemanticPlacement placement{.offset = request->origin, .scale = request->zoom, .clip = request->area};
+            prSemanticTreeAppendTree(request->chrome, request->box, request->page, &placement, 1);
             PrSemanticNodeDesc box = prSemanticTreeNodeDesc(request->chrome, request->box);
             box.language = prSemanticTreeNodeDesc(request->page, kPrSemanticRoot).language;
             prSemanticTreeNodeSetDesc(request->chrome, request->box, &box);
@@ -114,7 +116,7 @@ void windowSemantics(void* PR_NULLABLE context, PrAppSemanticsFn done, void* PR_
     prUiSemanticAppend(b.ui, kPrUiViewportMain, chrome, kPrSemanticRoot);
     PrSemanticNode box = kPrSemanticNodeNone;
     for (PrSemanticNode node = 0; node < prSemanticTreeNodeCount(chrome) && b.chrome.slot != kPrLayoutNodeNone; ++node) {
-        if (prSemanticTreeNodeDesc(chrome, node).key == uint64_t(b.chrome.slot))
+        if (prSemanticTreeNodeDesc(chrome, node).key == prUiSemanticId(b.ui, b.chrome.slot))
             box = node;
     }
     Tab* tab = shownTab(b);
@@ -128,6 +130,7 @@ void windowSemantics(void* PR_NULLABLE context, PrAppSemanticsFn done, void* PR_
     request->chrome = chrome;
     request->box = box;
     request->origin = PrVec2{b.chrome.page.left, b.chrome.page.top};
+    request->area = b.chrome.page;
     request->zoom = tab->zoom;
     request->done = done;
     request->doneContext = doneContext;
@@ -143,7 +146,7 @@ void windowAct(void* PR_NULLABLE context, const PrSemanticAddress* address, PrSe
         return;
     }
     Tab* tab = shownTab(b);
-    if (tab == nullptr || address->scopeCount != 1 || address->scopes[0] != uint64_t(b.chrome.slot)) {
+    if (tab == nullptr || address->scopeCount != 1 || address->scopes[0] != prUiSemanticId(b.ui, b.chrome.slot)) {
         done(doneContext, false);
         return;
     }
@@ -153,7 +156,7 @@ void windowAct(void* PR_NULLABLE context, const PrSemanticAddress* address, PrSe
     request->key = address->key;
     request->action = action;
     request->value = String(value);
-    request->time = prAppNow(b.app);
+    request->time = prClockNow(b.clock);
     request->actedFn = done;
     request->actedContext = doneContext;
     post(b, request);

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "pr/base.h"
+#include "pr/file.h"
 #include "pr/font_set.h"
 
 PR_ASSUME_NONNULL_BEGIN
@@ -14,10 +15,11 @@ PR_ASSUME_NONNULL_BEGIN
 extern "C" {
 #endif
 
-// Creates the Android system from the configuration under /system, or returns null if it has neither fonts.xml nor
-// fonts, or refuses its fonts.xml: a file that is not well-formed XML, whose root is not familyset, or whose numbers do
-// not read. On Android a refusal is written to the log, with the line and column where it was found.
-PrFontSystem* PR_NULLABLE prFontAndroidCreate(void);
+// Creates the Android system from the configuration under /system, whose files it and its sets read through `fs`, which
+// must outlive both, or returns null if it has neither fonts.xml nor fonts, or refuses its fonts.xml: a file that is
+// not well-formed XML, whose root is not familyset, or whose numbers do not read. On Android a refusal is written to
+// the log, with the line and column where it was found.
+PrFontSystem* PR_NULLABLE prFontAndroidCreate(PrFileSystem* fs);
 
 #if defined(__cplusplus)
 }

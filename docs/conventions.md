@@ -39,9 +39,10 @@ compare/                          competitive analysis: Prax beside other implem
   `lib/dom/js` is the DOM's binding to lib/js. A binding's API is C, implemented in C++. Its names carry the module's
   tag followed by the layer's, `Js` (`prDomJsAbortSignal`).
 - A C++ layer is named for its language with `cpp`, and it is the only kind of layer with C++ public headers.
-  `lib/core/cpp` is the toolkit that every implementation is written with. `lib/js/js_cpp` and
-  `lib/webidl/js_cpp` are the toolkits for writing lib/js layers. Every other public header is C. C++
-  conveniences for a C type that need constructors or friends on the type stay in its C header under `__cplusplus`.
+  `lib/core/cpp` is the toolkit that every implementation is written with, and `lib/simd/cpp` the toolkit that an
+  implementation's vector kernels are written with. `lib/js/js_cpp` and `lib/webidl/js_cpp` are the toolkits for
+  writing lib/js layers. Every other public header is C. C++ conveniences for a C type that need constructors or
+  friends on the type stay in its C header under `__cplusplus`.
 - The C++ API is in namespace `pr`, and the implementation is in `pr_impl`. `pr/base.h` makes `pr` visible in
   `pr_impl`, so implementation code names the C++ API without a qualifier. So does code with a using-directive for
   `pr_impl`. Applications, under `examples`, `apps` and `tools`, use `pr` and never name `pr_impl` (`lint.py`,
@@ -252,9 +253,10 @@ checklist: a comment that satisfies them, or satisfies `lint.py`, but makes the 
   `kHashMissing`).
 - **Memory.** Use `alloc<T>`, `allocZeroed<T>`, and `prMemoryAlloc`/`prMemoryFree`. No `new`, `delete` or `<new>`, and
   no constructors or destructors in the implementation (`lint.py`, `destructor`). A class of core's with a constructor
-  or destructor is the managed layer's, and lint.py lists its header (`MANAGED`). A module's C++ layer
-  (`lib/<module>/cpp`) is an API for applications, so its classes own their state with constructors and destructors,
-  and a library includes its headers only where lint.py approves (`cpp-layer-include`). Growable storage is a
+  or destructor is the managed layer's, and lint.py lists its header (`MANAGED`). A scope that owns nothing and records
+  the end of its block, as profiling's (`PR_PERF_SCOPE`), may have a destructor (`SCOPE_DESTRUCTORS`). A module's C++ layer
+  (`lib/<module>/cpp`) is an API for applications, so its classes own their state with constructors and destructors.
+  A library may use one in its implementation, behind its C API. Growable storage is a
   `RawArray`. Its elements are copied as bytes, and its owner resets it. Text is a `PrRawString`. Storage with a known
   bound may reserve address space instead (`pr/vmem.h`) if that is worth the overhead. Use indices and relative offsets instead
   of pointers, which keeps data relocatable and smaller. Examples, tools and tests may use core's managed layer instead
@@ -279,7 +281,9 @@ checklist: a comment that satisfies them, or satisfies `lint.py`, but makes the 
   declaration that departs from its library's default says so.
 - **One name, one type.** `PrX` and `pr_impl::X` are the same type. The only internal declaration that uses a public
   type's name is the base of its handle (`struct PrX : pr_impl::X {}`). A public enum, structure or typedef is used as
-  it is. An internal type with a different meaning gets a different name.
+  it is. An internal type with a different meaning gets a different name. A module's C++ layer names a class or a
+  structure for the C type that it is the C++ face of (`pr::UiBuilder` wraps `PrUiBuilder`), so the internal base of
+  such a handle takes another name.
 - **Handles.** A handle is a C opaque type whose base is the internal type, as in `struct PrSketch : Sketch {};`. It is
   declared once the internal type is complete, after the `pr_impl` block of the source or internal header that defines
   the type. Creation allocates the opaque type, so a handle converts to its internal type, and the object is returned
@@ -303,13 +307,15 @@ checklist: a comment that satisfies them, or satisfies `lint.py`, but makes the 
   `pr<Interface><Backend>Create`, in the backend's own header, and takes whatever only that backend needs. An
   interface is replaced whole.
 - **Formats.** A file format that Prax reads or writes is a library of its own, `lib/<format>`, which expresses the
-  format in its own terms, as `lib/png` and `lib/gltf` do. An interface that reads several formats, such as
-  `lib/image` or `lib/compress`, adapts each format library in a backend of its own, which is a codec of one format.
-  A caller holds a set of codecs (`PrImageCodecSet`, `PrCompressCodecSet`), which owns them in priority order, and the
-  first codec of a set that reads a format reads it. A program links only the codecs that it creates, so a program
-  that names no WebP codec carries no WebP decoder. A codec of the platform, such as ImageIO's, is another backend of
-  the same formats. A program puts it in a set in place of Prax's own, or beside it. What the format libraries'
-  coders share, such as the copy of an LZ77 match, lives in `lib/entropy`.
+  format in its own terms, as `lib/png` and `lib/gltf` do. Its API stands on its own: any program or library that
+  needs the format uses it directly, as `lib/media` reads movies through `lib/isobmff` and the AVIF codec reads its
+  container through `lib/heif`. An interface that reads several formats, such as `lib/image` or `lib/compress`, offers
+  each format as a codec, a backend that adapts the format's library to the interface. A caller holds a set of codecs
+  (`PrImageCodecSet`, `PrCompressCodecSet`), which owns them in priority order, and the first codec of a set that reads
+  a format reads it. A program links only the codecs that it creates, so a program that names no WebP codec carries no
+  WebP decoder. A codec of the platform, such as ImageIO's, is another backend of the same formats. A program puts it
+  in a set in place of Prax's own, or beside it. What the format libraries' coders share, such as the copy of an LZ77
+  match, lives in `lib/coding`.
 - **Composing a program.** A program is its own composition root: it decides how the pieces fit together, and owns
   each one. Its `main` reads the arguments and returns its application's run, `return prAppRun(app, handler);`, and
   does nothing after it, because on some platforms the run never returns (`lint.py`, `application-run`). The handler's
@@ -320,22 +326,24 @@ checklist: a comment that satisfies them, or satisfies `lint.py`, but makes the 
   its own names their registry (`prAppWindowSetCommands`), so that automation reaches every window.
 - **Every command has a way in for a person.** Automation drives an application through the same commands as its
   window, so a command that only automation reaches is a feature that the application's users lack. A command that
-  takes no arguments is in a menu, which the command palette lists too (`prKitRegistryPalette`), and a command that
-  takes arguments is what a control of the window runs, as a field of an inspector runs a command that sets a value.
+  takes no arguments is in a menu, which the command palette lists too (`prFormaRegistryPalette`,
+  `prKitRegistryPalette`), and a command that takes arguments is what a control of the window runs, as a field of an
+  inspector runs a command that sets a value.
   A command that answers a query, as an outline for an agent does, is the reading of something that the window shows.
 - **Choosing a backend.** The composition root decides which backends the pieces use. A library never creates a
   backend, and a backend never creates or links another backend: it receives objects from its caller and uses them
   through their interfaces, as a PDF writer rasterizes with the
   renderer that its caller provides. Only a backend's own files, its module's selector, tests and programs include a
-  backend's header (`lint.py`, `backend-header`). Core is the exception: it binds its platform's backends at compile
-  time (`lib/core/src/config.h`, `PR_USER_CONFIG`), because an indirect call would cost too much for an operation as
-  small as locking a mutex.
+  backend's header, and only programs and tests include a selector's or a font bundle's, since the fonts that a
+  program ships are its choice too (`lint.py`, `program-header`). Core is the exception: it binds its platform's
+  backends at compile time (`lib/core/src/config.h`, `PR_USER_CONFIG`), because an indirect call would cost too much
+  for an operation as small as locking a mutex.
   An object that wraps an object from its caller, as an intercepting fetcher wraps a fetcher and a traced stream wraps a
   stream, is not a backend. It does not choose an implementation, so it belongs in its module's library, and any
   library may create one.
   A program links the backend that it wants, or the module's selector, `lib/<module>/select`, which links every backend
-  that the build enables. A backend whose constructor needs something that only a program can provide, such as a
-  renderer to draw with, is `UNSELECTED`: the selector neither offers nor links it, and a program creates it with the
+  that the build enables. A backend whose constructor needs something that only a program can provide, as the SVG image
+  codec needs a renderer, is `UNSELECTED`: the selector neither offers nor links it, and a program creates it with the
   backend's own constructor. The selector lists the backends in an enum, `Pr<Interface>Backend`, whose first member is
   `Default` and last is `Count`. `Default` uses the backend named by the environment variable `PR_BACKEND_<NAME>`, or,
   if the variable is unset or empty, the platform's own backend or the first one that the build includes. The selector

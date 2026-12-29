@@ -2,10 +2,12 @@
 
 #include "examples/draw_features/drawing.h"
 
+#include "pr/assert.h"
 #include "pr/blob_ref.h"
 #include "pr/compress_brotli.h"
 #include "pr/compress_deflate.h"
 #include "pr/compress_select.h"
+#include "pr/file.h"
 #include "pr/image.h"
 #include "pr/image_select.h"
 #include "pr/print.h"
@@ -109,6 +111,8 @@ PrTextShaper* currentShaper = nullptr;
 PrFontHinter* currentHinter = nullptr;
 PrAppDisplay currentDisplay = prAppDisplayDefault();
 PrTextureCache* currentTextures = nullptr;
+PrFileSystem* PR_NULLABLE currentFiles = nullptr;
+PrResources* PR_NULLABLE currentResources = nullptr;
 
 // Returns the key that names a derivation of a file among the loaded fonts.
 String keyOf(const char* file, const PrFontDerivation& d) {
@@ -178,16 +182,34 @@ PrTextureCache* PR_NULLABLE drawingTextures() {
     return currentTextures;
 }
 
+void setDrawingFiles(PrFileSystem* files, PrResources* resources) {
+    currentFiles = files;
+    currentResources = resources;
+}
+
+PrFileSystem* drawingFiles() {
+    PR_ASSERT(currentFiles != nullptr);
+    return currentFiles;
+}
+
+PrResources* drawingResources() {
+    PR_ASSERT(currentResources != nullptr);
+    return currentResources;
+}
+
 PrDrawSource imageSource(const PrTextureSource* image, PrRect rect, PrDrawSampling sampling) {
     PrTextureCacheFlags flags = PrTextureCacheFlags(
         (sampling & PrDrawSamplingFlag_Kind) == PrDrawSampling_Mipmap ? PrTextureCacheFlag_Levels : 0);
     // The window's cache has no pool, so an image of pixels in memory realizes in the ask.
-    PrTextureRegion realized{};
-    if (currentTextures == nullptr ||
-            prTextureCacheRealize(currentTextures, image, prTextureCacheAskEncoded(flags), &realized) !=
-            PrTextureCacheState_Ready)
+    if (currentTextures == nullptr)
         return PrDrawSource{};
-    return prDrawSourceRegion(&realized, rect, 0);
+    // The cache holds the texture until the list that records the source does.
+    const PrTexture* texture = nullptr;
+    PrTextureCacheState state = prTextureCacheRealize(currentTextures, image, prTextureCacheAskEncoded(flags), &texture);
+    prTextureRelease(texture);
+    if (state != PrTextureCacheState_Ready)
+        return PrDrawSource{};
+    return prDrawSourceTexture(texture, rect, 0);
 }
 
 void caption(PrRect band, PrStringView text) {
@@ -257,8 +279,9 @@ const PrTextureSource* PR_NULLABLE decodedCard() {
     prImageCodecSetEncode(imageCodec, "image/png", card, nullptr, 0, &size);
     Array<uint8_t> png(size);
     prImageCodecSetEncode(imageCodec, "image/png", card, png.data(), png.count(), &size);
-    PrImageSource source{};
-    source.memory = png;
+    const PrBlob* blob = prBlobCopy(png);
+    const PrBlobSource* source = prBlobSourceCreateBlob(blob);
+    prBlobRelease(blob);
     PrImageDecoder* decoder = prImageDecoderCreate(imageCodec);
     Array<uint8_t> decoded(kTestCardSize * kTestCardSize * 4);
     if (prImageDecoderOpen(decoder, source, nullptr) == PrStatus_Ok &&
@@ -266,6 +289,7 @@ const PrTextureSource* PR_NULLABLE decodedCard() {
                 PrPixels{decoded.data(), kTestCardSize * 4, {kTestCardSize, kTestCardSize}}) == PrStatus_Ok)
         cachedDecoded = imageOf(decoded, kTestCardSize, kTestCardSize, PrTextureAlpha_Premultiplied);
     prImageDecoderDestroy(decoder);
+    prBlobSourceRelease(source);
     prImageCodecSetDestroy(imageCodec);
     prCompressCodecSetDestroy(compressCodec);
     return cachedDecoded;
@@ -317,7 +341,7 @@ const PrFont* fontDerived(const char* file, const PrFontDerivation& derivation) 
     const PrFont* font = nullptr;
     if (key == keyOf(file, prFontDerivationDefault())) {
         PrStatus status = PrStatus_NotFound;
-        if (BlobRef resource = BlobRef::adopt(prResourceOpen(format("fonts/{}", file)))) {
+        if (BlobRef resource = BlobRef::adopt(prResourcesOpen(drawingResources(), format("fonts/{}", file)))) {
             // A WOFF or WOFF2 file decodes through the built-in codec.
             const PrByteView view = resource.bytes();
             const bool woff = view.size >= 4 && view.data[0] == 'w' && view.data[1] == 'O' && view.data[2] == 'F';

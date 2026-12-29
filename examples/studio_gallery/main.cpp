@@ -15,6 +15,8 @@
 #include "pr/draw_list.h"
 #include "pr/draw_renderer.h"
 #include "pr/draw_select.h"
+#include "pr/file.h"
+#include "pr/file_select.h"
 #include "pr/font_bundle.h"
 #include "pr/font_set.h"
 #include "pr/gpu.h"
@@ -26,6 +28,7 @@
 #include "pr/layout_tree.h"
 #include "pr/net_select.h"
 #include "pr/print.h"
+#include "pr/resource_select.h"
 #include "pr/task.h"
 #include "pr/task_select.h"
 #include "pr/text.h"
@@ -50,9 +53,8 @@ struct Gpu {
     PrDrawPresenter* PR_NULLABLE presenter = nullptr;
 };
 
-// The gallery's state and everything main composes for its window. `chrome` holds the title bar, safe area and backdrop
-// that the last frame reported, for the round that builds the window's root (prKitWindow). `pool` creates the GPU
-// device, so that the window shows before the device is ready.
+// The gallery's state and everything main composes for its window. `pool` creates the GPU device, so that the window
+// shows before the device is ready.
 struct Gallery {
     GalleryState state;
     PrApp* app = nullptr;
@@ -60,6 +62,9 @@ struct Gallery {
     PrNet* PR_NULLABLE net = nullptr;           // only while automation is asked for
     PrCompressCodecSet* compress = nullptr;
     PrAppHost* host = nullptr;
+    PrFileSystem* PR_NULLABLE files = nullptr;
+    PrClock* PR_NULLABLE clock = nullptr;
+    PrResources* PR_NULLABLE resources = nullptr;
     PrAppWindow* PR_NULLABLE window = nullptr;
     PrTaskPool* PR_NULLABLE pool = nullptr;
     PrFontSet* PR_NULLABLE fonts = nullptr;
@@ -71,7 +76,6 @@ struct Gallery {
     PrKit* kit = nullptr;
     PrTextureCache* PR_NULLABLE textures = nullptr;
     Gpu gpu;
-    PrKitWindow chrome{};
 };
 
 Gallery& galleryOf(void* context) {
@@ -145,7 +149,7 @@ bool openGpu(Gallery& g) {
 // Declares a round: the window's root, and the gallery in its content.
 void build(void* context, PrUi*, const PrUiRound*) {
     Gallery& g = galleryOf(context);
-    buildGallery(g.kit, prKitWindow(g.kit, &g.chrome).content, g.state);
+    buildGallery(g.kit, prKitWindow(g.kit, {}).content, g.state);
 }
 
 // Sets the palette of the theme that the gallery chose, or of the user's color scheme.
@@ -161,7 +165,7 @@ void setPalette(Gallery& g, PrAppColorScheme scheme) {
 // Runs the UI's rounds, records the compositor's frame at the display's pixel ratio, and renders it into the window
 // cleared to the scene's canvas color. Each window frame is also a frame of the texture cache, and an animated image
 // requests a frame for its next picture.
-PrAppOutput frame(void* context, PrAppWindow* window, const PrAppFrame* f) {
+PrAppOutput frame(void* context, PrAppWindow*, const PrAppFrame* f) {
     Gallery& g = galleryOf(context);
     // Until its device is ready, the window shows nothing of the application.
     if (!openGpu(g))
@@ -170,7 +174,6 @@ PrAppOutput frame(void* context, PrAppWindow* window, const PrAppFrame* f) {
     prDrawPresenterWait(g.gpu.presenter);
     prTextureCacheSetTime(g.textures, f->time);
     setPalette(g, f->preferences.colorScheme);
-    g.chrome = prKitWindowFromAppFrame(f, window, PrAppWindowDecoration_System);
     PrUiFrameDesc desc = prUiFrameDescFromAppFrame(f);
     prUiFrame(g.ui, &desc, build, &g);
     float ratio = f->display.pixelRatio;
@@ -187,9 +190,7 @@ PrAppOutput frame(void* context, PrAppWindow* window, const PrAppFrame* f) {
     // else holds.
     prTextureCacheTrim(g.textures);
     PrAppOutput output = prUiOutput(g.ui);
-    double next = prTextureCacheNextFrame(g.textures);
-    if (next != 0 && (output.frameTime == 0 || next < output.frameTime))
-        output.frameTime = next;
+    output.frameTime = prClockTimeEarliest(output.frameTime, prTextureCacheNextFrame(g.textures));
     return output;
 }
 
@@ -218,19 +219,35 @@ void capture(void* context, PrAppCapturedFn captured, void* capturedContext) {
         captured(capturedContext, PrPixelView{});
 }
 
-// Creates the host, the pool, the texture cache, the fonts, the layout tree, the compositor, the UI context and the kit
-// that the gallery builds in, and the window, whose first frame creates the GPU device.
+// Creates the file system and the resources, the host, the pool, the texture cache, the fonts, the layout tree, the
+// compositor, the UI context and the kit that the gallery builds in, and the window, whose first frame creates the GPU
+// device.
 bool start(void* context, PrApp* app) {
     Gallery& g = galleryOf(context);
     g.app = app;
+    g.files = prFileSystemCreate(PrFileBackend_Default);
+    if (g.files == nullptr) {
+        printError("studio_gallery: the build has no file system\n");
+        prAppExit(app, 1);
+        return false;
+    }
+    g.clock = prAppClock(app);
+    g.resources = prResourcesCreate(PrResourceBackend_Default);
+    if (g.resources == nullptr) {
+        printError("studio_gallery: the program has no resources\n");
+        prAppExit(app, 1);
+        return false;
+    }
     g.commands = prCommandRegistryCreate();
-    g.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default) : nullptr;
+    g.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default, g.clock) : nullptr;
     g.compress = prCompressCodecSetCreateDefault();
     PrAppHostDesc hostDesc{
         .app = app,
+        .clock = g.clock,
         .name = "studio_gallery",
         .commands = g.commands,
         .net = g.net,
+        .files = g.files,
         .compress = g.compress,
     };
     g.host = prAppHostCreate(&hostDesc);
@@ -243,7 +260,7 @@ bool start(void* context, PrApp* app) {
     g.textures = prTextureCacheCreate(&texturesDesc);
     g.fonts = prFontSetCreate(nullptr);
     const PrFontBundle bundles[] = {PrFontBundle_Complete};
-    if (prFontBundleInstall(g.fonts, bundles, uint32_t(countOf(bundles))) == 0) {
+    if (prFontBundleInstall(g.fonts, g.resources, bundles, uint32_t(countOf(bundles))) == 0) {
         printError("studio_gallery: the font bundles among its resources could not be installed\n");
         prAppExit(g.app, 1);
         return false;
@@ -251,8 +268,8 @@ bool start(void* context, PrApp* app) {
     g.shaper = prTextShaperCreate(PrTextShaperBackend_Default);
     PrLayoutTreeDesc treeDesc{.shaper = g.shaper};
     g.tree = prLayoutTreeCreate(&treeDesc);
-    // The compositor's clock is the monotonic clock in milliseconds, the clock that PrAppFrame::time counts in seconds.
-    PrLayoutCompositorDesc compositorDesc{.canvasFilled = true};
+    // The compositor runs on the application's clock, whose time PrAppFrame::time carries.
+    PrLayoutCompositorDesc compositorDesc{.clock = g.clock, .canvasFilled = true};
     g.compositor = prLayoutCompositorCreate(&compositorDesc);
     g.list = prDrawListCreate();
     PrUiDesc uiDesc{.tree = g.tree, .compositor = g.compositor};
@@ -305,6 +322,8 @@ void shutdown(void* context, PrApp*) {
     prCompressCodecSetDestroy(g.compress);
     prNetDestroy(g.net);
     prCommandRegistryDestroy(g.commands);
+    prResourcesDestroy(g.resources);
+    prFileSystemDestroy(g.files);
 }
 
 } // namespace

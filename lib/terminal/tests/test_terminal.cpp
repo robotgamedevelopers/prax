@@ -9,6 +9,7 @@
 #include "pr/draw_list.h"
 #include "pr/environment.h"
 #include "pr/file.h"
+#include "pr/file_path.h"
 #include "pr/float.h"
 #include "pr/font_select.h"
 #include "pr/function.h"
@@ -34,7 +35,11 @@
 #include "terminal/src/terminal_draw.h"
 #include "terminal/src/terminal_link.h"
 #include "terminal/src/terminal_shell.h"
+#include "tools/harness/harness_clock.h"
+#include "tools/harness/harness_files.h"
 #include "tools/harness/kit_fixture.h"
+#include "tools/harness/test_files.h"
+#include "tools/harness/wait.h"
 
 #include "tools/harness/test.h"
 
@@ -46,9 +51,6 @@ using namespace pr;
 namespace pr_impl {
 
 namespace {
-
-// How long a test waits for its program, in milliseconds.
-constexpr double kPatience = 10000;
 
 // An application and its window that record what the terminal asks of them: the URLs to open, the clipboard text, the
 // last read of the clipboard (which `answer` answers), the notifications to post (as title|body|tag), and the requests
@@ -270,6 +272,7 @@ struct Term {
             const KitFonts& fonts = KitFonts{}) : f(fonts) {
         PrTerminalDesc desc{
             .app = window != nullptr ? prAppWindowApp(window) : nullptr,
+            .clock = &f.clock,
             .font = font(13),
             .shaper = f.shaper,
             .launcher = launcher,
@@ -277,6 +280,7 @@ struct Term {
             .arguments = arguments.data(),
             .argumentCount = arguments.count(),
             .directory = directory,
+            .fs = systemFiles(),
             .scrollback = 100,
             .notificationTag = 9,
         };
@@ -324,15 +328,14 @@ struct Term {
         return out;
     }
 
-    // Runs frames until `done` returns true. Fails the test if that takes longer than kPatience.
+    // Runs frames until `done` returns true.
     void frameUntil(const Function<bool()>& done) {
-        double end = prTimeMonotonicMilliseconds() + kPatience;
-        while (!done()) {
-            if (prTimeMonotonicMilliseconds() >= end)
-                FAIL("the screen shows:\n" << screen());
-            prThreadSleep(2);
+        waitUntil([&] {
+            if (done())
+                return true;
             f.frame();
-        }
+            return done();
+        });
     }
 
     // Focuses the view and runs frames until it has focus, so that the keys pushed after it reach the view. The view
@@ -392,12 +395,12 @@ struct Term {
     }
 };
 
-// Returns the binary's folder (harness::testFolder), after writing a file of three lines named `name` in it. The path
-// is normalized, as the terminal's paths are.
+// Returns the binary's folder (testFolder), after writing a file of three lines named `name` in it. The path is
+// normalized, as the terminal's paths are.
 String folderWithFile(PrStringView name) {
     String folder = String::adopt(prFilePathAbsolute(testFolder(), ""));
     PrStringView text = "one\ntwo\nthree\n";
-    REQUIRE(prFileWrite(concat(folder, "/", name), prStringBytes(text)));
+    REQUIRE(prFileWrite(systemFiles(), concat(folder, "/", name), prStringBytes(text)));
     return folder;
 }
 
@@ -437,15 +440,15 @@ bool near(PrColor8 a, PrColor8 b) {
     return close(a.r, b.r) && close(a.g, b.g) && close(a.b, b.b);
 }
 
-// Creates and returns the folder `name` in the binary's folder (harness::testFolder).
+// Creates and returns the folder `name` in the binary's folder (testFolder).
 String subfolder(PrStringView name) {
     String folder = concat(testFolder(), "/", name);
-    REQUIRE(prFileCreateDirectory(folder));
+    REQUIRE(prFileDirectoryCreate(systemFiles(), folder, PrFileDirectoryMode_Shared));
     return folder;
 }
 
 void writeFile(PrStringView path, PrStringView text) {
-    REQUIRE(prFileWrite(path, prStringBytes(text)));
+    REQUIRE(prFileWrite(systemFiles(), path, prStringBytes(text)));
 }
 
 // Returns the text of `string`, and releases `string`.
@@ -476,7 +479,7 @@ Array<String> integratedShells() {
         for (const String& shell : found)
             seen = seen || nameOf(shell) == nameOf(path);
         PrFileInfo info{};
-        if (!seen && prFileInfo(path, &info) && info.kind == PrFileKind_Regular)
+        if (!seen && prFileInfo(systemFiles(), path, &info) && info.kind == PrFileKind_Regular)
             found.push(String(path));
     }
     return found;
@@ -986,7 +989,7 @@ TEST_CASE("terminal: the view paints no background, and its owner's shows under 
     t.f.frame();
     CHECK(t.pixel(blank, KitCanvas_Unfilled).a != 0);
     CHECK_FALSE(near(t.pixel(blank), background));
-    t.f.frame(1);
+    t.f.frame(1000);
     CHECK(near(t.pixel(blank), background));
 
     // Reverse video, the program's background and the theme each change the background that the owner paints.
@@ -1084,7 +1087,7 @@ TEST_CASE("terminal: a bell flashes the screen and fades, and asks for attention
     PrColor8 faded = t.pixel(blank);
     CHECK(faded.r < flashed.r);
     CHECK(faded.r > background.r);
-    t.f.frame(1);
+    t.f.frame(1000);
     CHECK(near(t.pixel(blank), background));
     // The window is active, so the user saw the flash.
     CHECK(app.attention == 0);
@@ -1142,10 +1145,10 @@ TEST_CASE("terminal: with reduced motion, the bell's flash holds still and ends 
     CHECK_FALSE(near(flashed, background));
     PrAppOutput output = prUiOutput(t.f.ui);
     CHECK_FALSE(output.wantsFrame);
-    CHECK(output.frameTime > t.f.time);
-    t.f.frame(0.01);
+    CHECK(output.frameTime > t.f.now());
+    t.f.frame(10);
     CHECK(near(t.pixel(blank), flashed));
-    t.f.frame(1);
+    t.f.frame(1000);
     CHECK(near(t.pixel(blank), background));
 }
 
@@ -1206,15 +1209,11 @@ TEST_CASE("terminal: a flood of output goes on showing in the frames that the te
         fake->output("\r\nflood-done\r\n");
     }, &output);
     // Frames run as an application runs them: only if the program woke it or the terminal asks for a frame.
-    double end = prTimeMonotonicMilliseconds() + kPatience;
-    while (!t.shows("flood-done")) {
-        if (prTimeMonotonicMilliseconds() >= end)
-            break;
+    waitUntil([&] {
         if (app.woke() || prUiOutput(t.f.ui).wantsFrame)
             t.f.frame();
-        else
-            prThreadSleep(1);
-    }
+        return t.shows("flood-done");
+    });
     prThreadJoin(&output.thread);
     REQUIRE(t.shows("flood-done"));
     // Once the output stops, the terminal asks for no more frames. So the frames above ran because of the flood.
@@ -1238,11 +1237,11 @@ TEST_CASE("terminal: while the program floods the screen, the UI waits for it no
     PrTerminalLockInfo info{};
     {
         Flood flood(&fake, text);
-        double end = prTimeMonotonicMilliseconds() + kPatience;
-        while ((info.worstBytes == 0 || info.count < 20) && prTimeMonotonicMilliseconds() < end) {
+        waitUntil([&] {
             t.f.frame();
             info = prTerminalLockInfo(t.terminal);
-        }
+            return info.worstBytes != 0 && info.count >= 20;
+        });
     }
     REQUIRE(info.worstBytes != 0);
     CHECK(info.count >= 20);
@@ -1713,7 +1712,7 @@ TEST_CASE("terminal: the icons of Nerd Fonts draw within their cells, centered i
 }
 
 TEST_CASE("terminal: with the terminal app's fonts, what Noto Sans Mono lacks draws in the system's fonts") {
-    PrFontSystem* system = prFontSystemCreate(PrFontSystemBackend_Default);
+    PrFontSystem* system = prFontSystemCreate(PrFontSystemBackend_Default, systemFiles());
     if (system == nullptr) {
         MESSAGE("the build has no system's fonts");
         return;
@@ -1754,26 +1753,28 @@ TEST_CASE("terminal: blinking text hides and shows on a steady period over its b
     t.settle();
     // A full block that blinks over a red background, and one that does not.
     t.write("\x1b[5;41m\xe2\x96\x88\x1b[0m \xe2\x96\x88");
-    // Phases of half a second count from time zero, and settling runs as many frames as the launch takes, so the first
-    // frame moves to the middle of a phase that shows blinking text.
-    t.f.frame(prF64Ceil(t.f.time) + 0.25 - t.f.time);
+    // The terminal asks for a frame at the time that the blink next changes, and the frames then move to the middle of
+    // each half-second phase after it, in which blinking text shows and hides in turn.
+    t.f.frame();
+    PrClockTime change = prUiOutput(t.f.ui).frameTime;
+    CHECK(change > t.f.now());
+    t.f.frame(change - t.f.now() + 250);
     PrVec2 blinking = t.cellCenter(0, 0);
     PrVec2 steady = t.cellCenter(2, 0);
     PrColor8 foreground = prVtermRoleColor(Locked(t.terminal), PrVtermColorRole_Foreground);
     PrColor8 red = prVtermPaletteColor(Locked(t.terminal), 1);
-    CHECK(near(t.pixel(blinking), foreground));
-    // The terminal asks for a frame at the time that the blink next changes.
-    CHECK(prUiOutput(t.f.ui).frameTime > t.f.time);
-    t.f.frame(0.5);
-    CHECK(near(t.pixel(blinking), red));
+    bool shown = near(t.pixel(blinking), foreground);
+    CHECK(near(t.pixel(blinking), shown ? foreground : red));
+    t.f.frame(500);
+    CHECK(near(t.pixel(blinking), shown ? red : foreground));
     CHECK(near(t.pixel(steady), foreground));
-    t.f.frame(0.5);
-    CHECK(near(t.pixel(blinking), foreground));
+    t.f.frame(500);
+    CHECK(near(t.pixel(blinking), shown ? foreground : red));
 
     // With no blinking text on the screen, the terminal asks for no frames.
     t.write("\x1b[2J");
     t.f.frame();
-    CHECK(prUiOutput(t.f.ui).frameTime == 0);
+    CHECK(prClockTimeIsNone(prUiOutput(t.f.ui).frameTime));
     CHECK_FALSE(prUiOutput(t.f.ui).wantsFrame);
 }
 
@@ -1785,9 +1786,9 @@ TEST_CASE("terminal: blinking text stays shown for a user who asks for less moti
     t.write("\x1b[5m\xe2\x96\x88\x1b[0m");
     PrColor8 foreground = prVtermRoleColor(Locked(t.terminal), PrVtermColorRole_Foreground);
     for (uint32_t i = 0; i < 3; ++i) {
-        t.f.frame(0.5);
+        t.f.frame(500);
         CHECK(near(t.pixel(t.cellCenter(0, 0)), foreground));
-        CHECK(prUiOutput(t.f.ui).frameTime == 0);
+        CHECK(prClockTimeIsNone(prUiOutput(t.f.ui).frameTime));
     }
 }
 
@@ -1888,11 +1889,10 @@ TEST_CASE("terminal: a frame in another window moves the terminal there, and the
     CHECK(t.shows("before the move"));
     other.type("x");
     other.key(PrAppKey_Enter);
-    double end = prTimeMonotonicMilliseconds() + kPatience;
-    while (!t.shows("x\nx\n") && prTimeMonotonicMilliseconds() < end) {
-        prThreadSleep(2);
+    waitUntil([&] {
         other.frame();
-    }
+        return t.shows("x\nx\n");
+    });
     CHECK(t.shows("x\nx\n"));
 }
 
@@ -1971,42 +1971,42 @@ TEST_CASE("terminal: a reference to a file opens as a file URL without a handler
 TEST_CASE("terminal: the shell integration writes its scripts, and starts each shell that it knows to read them") {
     String directory = subfolder("integration");
     TerminalShellLaunch launch{};
-    CHECK_FALSE(terminalShellIntegrate("/bin/sh", directory, nullptr, 0, &launch));
+    CHECK_FALSE(terminalShellIntegrate(systemFiles(), "/bin/sh", directory, nullptr, 0, &launch));
     CHECK(launch.arguments.count == 0);
 
     const PrStringView zdotdir[] = {"ZDOTDIR=/home/me/zsh"};
-    REQUIRE(terminalShellIntegrate("/usr/local/bin/zsh", directory, zdotdir, 1, &launch));
+    REQUIRE(terminalShellIntegrate(systemFiles(), "/usr/local/bin/zsh", directory, zdotdir, 1, &launch));
     CHECK(strings(launch.arguments) == Array<String>({"-l"}));
     CHECK(strings(launch.environment) ==
         Array<String>({concat("ZDOTDIR=", directory, "/zsh"), "PRAX_ZSH_ZDOTDIR=/home/me/zsh"}));
     CHECK(prStringContains(readText(concat(directory, "/zsh/.zshenv")), "PRAX_ZSH_ZDOTDIR"));
     terminalShellLaunchReset(&launch);
 
-    REQUIRE(terminalShellIntegrate("bash", directory, nullptr, 0, &launch));
+    REQUIRE(terminalShellIntegrate(systemFiles(), "bash", directory, nullptr, 0, &launch));
     CHECK(strings(launch.arguments) == Array<String>({"--rcfile", concat(directory, "/bash/prax.bash")}));
     CHECK(strings(launch.environment) == Array<String>({"PRAX_BASH_LOGIN=1"}));
     terminalShellLaunchReset(&launch);
     const PrStringView posix[] = {"POSIXLY_CORRECT=1"};
-    CHECK_FALSE(terminalShellIntegrate("bash", directory, posix, 1, &launch));
+    CHECK_FALSE(terminalShellIntegrate(systemFiles(), "bash", directory, posix, 1, &launch));
 
     // fish reads the integration's data directory and then the default data directories. If the environment sets
     // XDG_DATA_DIRS, its directories replace the defaults.
     const PrStringView unset[] = {"XDG_DATA_DIRS="};
-    REQUIRE(terminalShellIntegrate("/opt/bin/fish", directory, unset, 1, &launch));
+    REQUIRE(terminalShellIntegrate(systemFiles(), "/opt/bin/fish", directory, unset, 1, &launch));
     CHECK(strings(launch.environment) ==
         Array<String>({concat("XDG_DATA_DIRS=", directory, ":/usr/local/share:/usr/share")}));
     terminalShellLaunchReset(&launch);
     const PrStringView data[] = {"XDG_DATA_DIRS=/opt/share"};
-    REQUIRE(terminalShellIntegrate("fish", directory, data, 1, &launch));
+    REQUIRE(terminalShellIntegrate(systemFiles(), "fish", directory, data, 1, &launch));
     CHECK(strings(launch.environment) ==
         Array<String>({concat("XDG_DATA_DIRS=", directory, ":/opt/share"), "PRAX_FISH_XDG_DATA_DIRS=/opt/share"}));
     terminalShellLaunchReset(&launch);
     PrFileInfo info{};
-    CHECK(prFileInfo(concat(directory, "/fish/vendor_conf.d/prax-shell-integration.fish"), &info));
+    CHECK(prFileInfo(systemFiles(), concat(directory, "/fish/vendor_conf.d/prax-shell-integration.fish"), &info));
 
     // A script that changed is written again.
     writeFile(concat(directory, "/zsh/prax.zsh"), "changed");
-    REQUIRE(terminalShellIntegrate("zsh", directory, nullptr, 0, &launch));
+    REQUIRE(terminalShellIntegrate(systemFiles(), "zsh", directory, nullptr, 0, &launch));
     terminalShellLaunchReset(&launch);
     CHECK(readText(concat(directory, "/zsh/prax.zsh")) != "changed");
 }

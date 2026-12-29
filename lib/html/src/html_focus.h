@@ -56,7 +56,7 @@ typedef uint8_t HtmlFocusDirection;
 // Moves the document's focus to the element, or to the focus delegate of its shadow root, if that is a focusable area
 // (html/#focusing-steps). A host whose shadow root delegates focus keeps it if the focus is already within it. Each
 // iframe around the element's document takes the focus in the document that holds it. Returns true if the element or
-// its delegate is a focusable area.
+// its delegate is a focusable area that stays in its document while those iframes take the focus.
 bool htmlFocus(PrDomElement* element, HtmlFocusIndication indication);
 
 // If the element has its document's focus, moves the focus to the viewport (html/#dom-blur).
@@ -90,6 +90,11 @@ void htmlFocusFlushAutofocus(PrDomDocument* top);
 // from then on. The dialog focusing steps end it (html/#dialog-focusing-steps).
 void htmlFocusEndAutofocus(PrDomDocument* document);
 
+// Runs the dialog focusing steps for `dialog` (html/#dialog-focusing-steps), which a dialog that shows runs: unless the
+// dialog is inert, focuses the dialog if it has the autofocus attribute, or else its focus delegate, or else the dialog
+// itself, and ends the autofocus of its top-level document.
+void htmlFocusDialog(PrDomElement* dialog);
+
 // Records a key pressed in the document. The focused element shows its focus from then on. A modifier key alone is not
 // recorded.
 void htmlFocusKey(PrDomDocument* document);
@@ -99,6 +104,11 @@ void htmlFocusKey(PrDomDocument* document);
 // order, and leaves them for the documents around them. Returns false if no area follows in `direction`, and then moves
 // the focus to the viewport, so that the next navigation starts again at the first or last area.
 bool htmlFocusNavigate(PrDomDocument* document, HtmlFocusDirection direction);
+
+// Returns the focused element (html/#focused): the DOM anchor of the currently focused area of the top-level
+// traversable around `document` (html/#currently-focused-area-of-a-top-level-traversable), through the iframes that
+// hold the focus, or null if that area is a document's viewport.
+PrDomElement* PR_NULLABLE htmlFocusedElement(PrDomDocument* document);
 
 // Returns the element that key input goes to: the focused element of the document's focused iframe, through each nested
 // one, or else the document's focused element, or else its body or its document element (uievents/#event-type-keydown).

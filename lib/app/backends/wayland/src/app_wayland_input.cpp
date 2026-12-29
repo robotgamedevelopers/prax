@@ -95,7 +95,7 @@ void deactivate(WaylandApp* app, WaylandWindow* window) {
     if (app->keyboard.compose != nullptr)
         xkb_compose_state_reset(app->keyboard.compose);
     uint64_t serial = window->serial;
-    appLinuxReleaseKeys(window, appLinuxSecondsNow());
+    appLinuxReleaseKeys(window, appLinuxNow());
     if (appLinuxWindowIsOpen(app, window, serial))
         waylandRequestFrame(window);
     waylandLifecycleMayChange(app);
@@ -116,9 +116,10 @@ bool titleBarPress(WaylandApp* app, WaylandWindow* window, PrVec2 point, uint32_
         window->pressedRegion = kind;
         return true;
     }
-    double now = appLinuxSecondsNow();
-    bool second = now - window->clickTime <= kLinuxDoubleClickSeconds && window->clickButton == 0;
-    window->clickTime = second ? 0 : now;
+    PrClockTime now = appLinuxNow();
+    bool second = window->clickButton == 0 && !prClockTimeIsNone(window->clickTime) &&
+        now - window->clickTime <= kLinuxDoubleClickMilliseconds;
+    window->clickTime = second ? prClockTimeNone() : now;
     window->clickButton = 0;
     if (second)
         waylandSetState(window, window->maximized ? PrAppWindowState_Normal : PrAppWindowState_Maximized);
@@ -144,7 +145,7 @@ bool titleBarRelease(WaylandWindow* window, PrVec2 point) {
         case PrAppTitleBarRegionKind_Close: {
             PrAppEvent event{};
             event.kind = PrAppEventKind_CloseRequested;
-            event.time = appLinuxSecondsNow();
+            event.time = appLinuxNow();
             appLinuxDeliver(window, event);
             break;
         }
@@ -166,7 +167,7 @@ void pointerEnter(void* data, wl_pointer*, uint32_t serial, wl_surface* surface,
         return;
     showCursor(app, window, window->cursor);
     if (!window->blocked)
-        appLinuxPointerEnter(window, pointOf(x, y), appLinuxSecondsNow());
+        appLinuxPointerEnter(window, pointOf(x, y), appLinuxNow());
 }
 
 void pointerLeave(void* data, wl_pointer*, uint32_t, wl_surface* surface) {
@@ -175,7 +176,7 @@ void pointerLeave(void* data, wl_pointer*, uint32_t, wl_surface* surface) {
     if (app->pointerWindow == window)
         app->pointerWindow = nullptr;
     if (window != nullptr)
-        appLinuxPointerLeave(window, appLinuxSecondsNow());
+        appLinuxPointerLeave(window, appLinuxNow());
 }
 
 void pointerMotion(void* data, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
@@ -185,7 +186,7 @@ void pointerMotion(void* data, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y
         return;
     PrVec2 point = pointOf(x, y);
     PrVec2 movement = window->pointerInside ? point - window->pointer : PrVec2{0, 0};
-    appLinuxPointer(window, PrAppEventKind_PointerMove, point, 0, appLinuxSecondsNow(), movement);
+    appLinuxPointer(window, PrAppEventKind_PointerMove, point, 0, appLinuxNow(), movement);
 }
 
 void pointerButton(void* data, wl_pointer*, uint32_t serial, uint32_t, uint32_t code, uint32_t state) {
@@ -193,7 +194,7 @@ void pointerButton(void* data, wl_pointer*, uint32_t serial, uint32_t, uint32_t 
     app->inputSerial = serial;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
         app->pressSerial = serial;
-        app->pressTime = appLinuxSecondsNow();
+        app->pressTime = appLinuxNow();
     }
     WaylandWindow* window = app->pointerWindow;
     if (window == nullptr)
@@ -223,7 +224,7 @@ void pointerButton(void* data, wl_pointer*, uint32_t serial, uint32_t, uint32_t 
     if (button == 0 && !pressed && titleBarRelease(window, point))
         return;
     appLinuxPointer(window, pressed ? PrAppEventKind_PointerDown : PrAppEventKind_PointerUp, point, button,
-        appLinuxSecondsNow());
+        appLinuxNow());
 }
 
 void pointerAxis(void* data, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t value) {
@@ -248,9 +249,9 @@ void pointerFrame(void* data, wl_pointer*) {
         return;
     // A wheel that turns in steps scrolls by lines, and a trackpad or a smooth wheel by pixels.
     if (wheel)
-        appLinuxScroll(window, lines, PrAppScrollUnit_Line, appLinuxSecondsNow());
+        appLinuxScroll(window, lines, PrAppScrollUnit_Line, appLinuxNow());
     else
-        appLinuxScroll(window, pixels, PrAppScrollUnit_Pixel, appLinuxSecondsNow());
+        appLinuxScroll(window, pixels, PrAppScrollUnit_Pixel, appLinuxNow());
 }
 
 void pointerAxisSource(void* data, wl_pointer*, uint32_t source) {
@@ -303,7 +304,7 @@ void relativeMotion(void* data, zwp_relative_pointer_v1*, uint32_t, uint32_t, wl
         return;
     bool raw = window->pointerMode == PrAppPointerMode_LockedRaw;
     PrVec2 movement = raw ? pointOf(rawDx, rawDy) : pointOf(dx, dy);
-    appLinuxPointer(window, PrAppEventKind_PointerMove, window->pointer, 0, appLinuxSecondsNow(), movement);
+    appLinuxPointer(window, PrAppEventKind_PointerMove, window->pointer, 0, appLinuxNow(), movement);
 }
 
 constexpr zwp_relative_pointer_v1_listener kRelativeListener = {.relative_motion = relativeMotion};
@@ -397,14 +398,14 @@ void keyboardKey(void* data, wl_keyboard*, uint32_t serial, uint32_t, uint32_t c
     app->inputSerial = serial;
     if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
         app->pressSerial = serial;
-        app->pressTime = appLinuxSecondsNow();
+        app->pressTime = appLinuxNow();
     }
     WaylandWindow* window = app->keyboardWindow;
     bool pressed = state == WL_KEYBOARD_KEY_STATE_PRESSED;
-    double now = appLinuxSecondsNow();
+    PrClockTime now = appLinuxNow();
     if (pressed && app->repeatRate > 0 && appLinuxKeyboardRepeats(app->keyboard, code)) {
         app->repeatCode = code;
-        app->repeatNext = now + double(app->repeatDelay) / 1000.0;
+        app->repeatNext = now + double(app->repeatDelay);
     } else if (!pressed && app->repeatCode == code) {
         app->repeatCode = 0;
     }
@@ -479,8 +480,8 @@ void waylandInputReset(WaylandApp* app) {
 void waylandRepeatKeys(WaylandApp* app) {
     if (app->repeatCode == 0 || app->repeatRate <= 0)
         return;
-    double now = appLinuxSecondsNow();
-    double interval = 1.0 / double(app->repeatRate);
+    PrClockTime now = appLinuxNow();
+    double interval = 1000.0 / double(app->repeatRate);
     // A loop that fell behind repeats once, and does not catch up.
     if (now < app->repeatNext)
         return;
@@ -490,8 +491,8 @@ void waylandRepeatKeys(WaylandApp* app) {
         appLinuxKey(window, app->repeatCode, true, true, now);
 }
 
-double waylandRepeatDeadline(const WaylandApp* app) {
-    return app->repeatCode != 0 && app->repeatRate > 0 ? app->repeatNext : -1;
+PrClockTime waylandRepeatDeadline(const WaylandApp* app) {
+    return app->repeatCode != 0 && app->repeatRate > 0 ? app->repeatNext : prClockTimeNone();
 }
 
 void waylandApplyCursor(AppLinuxWindow* base, PrAppCursor cursor) {

@@ -1,9 +1,6 @@
 # gfm scoreboard
 
-The cases that a plain run passes, by part of the suite, and the rate. The run writes this table, and
-the diff of a change to it is what the change did.
-
-| Part                                                                                                |   Cases | Passing |
+| Part                                                                                                |   Tests | Passing |
 |-----------------------------------------------------------------------------------------------------|--------:|--------:|
 | spec: Tabs                                                                                          |   11/11 |  100.0% |
 | spec: Precedence                                                                                    |     1/1 |  100.0% |
@@ -55,5 +52,4 @@ the diff of a change to it is what the change did.
 | extensions: Task lists                                                                              |     3/3 |  100.0% |
 | regression: Regression tests                                                                        |   26/26 |  100.0% |
 | smart: Smart punctuation                                                                            |   16/16 |  100.0% |
-| pathological                                                                                        |   20/20 |  100.0% |
-| **total**                                                                                           | 762/762 |  100.0% |
+| **total**                                                                                           | 742/742 |  100.0% |

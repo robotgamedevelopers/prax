@@ -13,6 +13,7 @@
 
 #include "css/src/css_media.h"
 #include "css/src/css_presentation_hooks.h"
+#include "dom/src/dom_agent.h"
 #include "dom/src/dom_element_state.h"
 #include "html/src/html_image.h"
 #include "html/src/html_media_source.h"
@@ -78,11 +79,11 @@ void runTask(void* data) {
     if (task->load == task->media->load) {
         PrDomElement* target = task->target != nullptr ? task->target : task->media->element;
         if (task->event.data != nullptr)
-            domEventFire(target, task->event);
+            domEventFire(target, task->event, domDocumentNow(target->document));
         if (task->run != nullptr)
             task->run(task);
         if (task->after.data != nullptr)
-            domEventFire(target, task->after);
+            domEventFire(target, task->after, domDocumentNow(target->document));
         settle(&task->promises, task->rejection);
     }
     dropTask(task);
@@ -148,10 +149,16 @@ void addPlayed(HtmlMedia* media, double start, double end) {
     ranges.insert(at + 1, end);
 }
 
-// The time on the clock that the element's timeline runs on, in milliseconds: its window's clock, which the window's
-// timers also run on, or the system's monotonic clock while no window runs the element.
-double timelineNow(const HtmlMedia* media) {
-    return media->window != nullptr ? htmlWindowClock(media->window) : prTimeMonotonicMilliseconds();
+// The time on the clock that the element's timeline runs on: its window's clock, which the window's timers also run on.
+// While no window runs the element, its timeline stands still.
+PrClockTime timelineNow(const HtmlMedia* media) {
+    return media->window != nullptr ? htmlWindowClockNow(media->window) : media->since;
+}
+
+// Returns the milliseconds that the element's timeline advanced since `since`.
+double timelineElapsed(const HtmlMedia* media) {
+    PrClockTime now = timelineNow(media);
+    return prClockTimeIsNone(media->since) || prClockTimeIsNone(now) ? 0 : now - media->since;
 }
 
 // Returns true if the element's audio can play at its rate. At any other rate, the element plays without sound.
@@ -177,12 +184,15 @@ double currentPosition(const HtmlMedia* media) {
     }
     if (followsAudio) {
         // The position holds until the audio begins, and never falls behind where it last settled.
-        double elapsed = prAudioMixerNow(media->window->mixer) - clock.stamp;
-        elapsed = elapsed > kAudioClockHoldMilliseconds ? kAudioClockHoldMilliseconds : elapsed;
-        position = clock.valid ? clock.position + elapsed / 1000 * media->rate : media->position;
+        position = media->position;
+        if (clock.valid) {
+            double elapsed = prAudioMixerNow(media->window->mixer) - clock.stamp;
+            elapsed = elapsed > kAudioClockHoldMilliseconds ? kAudioClockHoldMilliseconds : elapsed;
+            position = clock.position + elapsed / 1000 * media->rate;
+        }
         position = position < media->position ? media->position : position;
     } else {
-        position = media->position + (timelineNow(media) - media->since) / 1000 * media->rate;
+        position = media->position + timelineElapsed(media) / 1000 * media->rate;
     }
     if (!prF64IsNan(media->duration) && position > media->duration)
         position = media->duration;
@@ -239,6 +249,9 @@ void closeResource(HtmlMedia* media) {
     // The audio source reads the decoder, and the decoder reads a media source's buffers, so they go in that order.
     prAudioSourceDestroy(media->source);
     media->source = nullptr;
+    // The video's source may stay in the window's texture cache, and shows its last frames from then on.
+    prMediaVideoDestroy(media->video);
+    media->video = nullptr;
     prMediaDecoderDestroy(media->decoder);
     media->decoder = nullptr;
     if (media->mediaSource != nullptr) {
@@ -248,50 +261,49 @@ void closeResource(HtmlMedia* media) {
     media->playableEnd = kPrF64Infinity;
     media->seekWaits = false;
     media->decoder = nullptr;
-    prDrawHostTextureRelease(media->frame);
-    media->frame = nullptr;
-    media->frameSerial = 0;
+}
+
+// Returns the source of the video of the current load, which shows its frames, or null if it has none.
+const PrTextureSource* PR_NULLABLE videoOf(const HtmlMedia* media) {
+    return media->video != nullptr ? prMediaVideoSource(media->video) : nullptr;
 }
 
 // Returns true if the video shows its poster frame: while no video data is available, or while it is paused with the
 // show poster flag set, if it has a poster frame. Otherwise it shows the frame at its playback position.
 bool showsPoster(const HtmlMedia* media) {
-    bool data = media->frame != nullptr && media->readyState >= PrHtmlMediaReadyState_HaveCurrentData;
+    bool data = videoOf(media) != nullptr && media->readyState >= PrHtmlMediaReadyState_HaveCurrentData;
     return !data || (media->showPoster && media->paused && media->poster != nullptr);
 }
 
-// Decodes the frame at the playback position into the video's frame. Returns false if the frame that shows there is not
-// decoded yet, and true once it is, or if none will be.
-bool decodeFrame(HtmlMedia* media) {
-    if (media->decoder == nullptr || !prMediaDecoderHasFrames(media->decoder))
-        return true;
-    PrMediaFrame frame{};
-    if (!prMediaDecoderFrame(media->decoder, currentPosition(media), &frame))
-        return frame.current;
-    // Turn the frame into a texture on the device that draws the page, which is the device of the window's texture
-    // cache. The decoder avoids a copy where it can (prMediaFrameTexture). The cache itself stores nothing of the
-    // frame. A window without a cache, or whose cache has no device, shows no frame.
+// How far the playback position may stray from the timeline that the frames play on before the timeline is set again,
+// in seconds. The position follows the audio's clock, which drifts from the cache's.
+constexpr double kTimelineSlack = 0.01;
+
+// Brings the timeline that the video's frames play on up to the playback position: from the position, at the rate that
+// it advances, on the clock of the window's texture cache. The timeline is set again only when the position strays from
+// it, so that the element's content stays the same while the video plays. Returns false if the window's texture cache
+// does not hold the frame that shows at the position whole yet, and true once it does, or if it never will.
+bool showFrame(HtmlMedia* media) {
+    const PrTextureSource* video = videoOf(media);
     PrTextureCache* textures = media->window != nullptr ? media->window->textures : nullptr;
-    PrGpuDevice* device = textures != nullptr ? prTextureCacheDevice(textures) : nullptr;
-    if (device == nullptr)
-        return frame.current;
-    uint64_t generation = prTextureCacheGeneration(textures);
-    if (media->frame != nullptr && frame.serial == media->frameSerial && generation == media->frameGeneration)
-        return frame.current;
-    struct Making {
-        PrMediaDecoder* decoder;
-        const PrMediaFrame* frame;
-    } making{media->decoder, &frame};
-    PrStatus made = prDrawHostTextureUpdate(device, PrTextureAlpha_Premultiplied, [](void* context, PrGpuDevice* on,
-        PrGpuTexture* texture) {
-            Making& m = *static_cast<Making*>(context);
-            return prMediaFrameTexture(m.decoder, m.frame, on, texture);
-        }, &making, &media->frame);
-    if (made != PrStatus_Ok)
-        return frame.current;
-    media->frameSerial = frame.serial;
-    media->frameGeneration = generation;
-    return frame.current;
+    if (video == nullptr || textures == nullptr)
+        return true;
+    PrClockTime now = prTextureCacheTime(textures);
+    double position = currentPosition(media);
+    double rate = potentiallyPlaying(media) ? media->rate : 0;
+    if (media->timeline.id == 0)
+        media->timeline = prTextureTimelineCreate(now);
+    double strays = prF64Abs(prTextureTimelineAt(&media->timeline, now) - position);
+    if (media->timeline.rate != rate || strays > kTimelineSlack) {
+        prTextureTimelineSeek(&media->timeline, now, position);
+        prTextureTimelineSetRate(&media->timeline, now, rate);
+    }
+    // The frame of the position is shown once the cache holds it whole on the element's timeline, which is what the
+    // element's painting draws. A video that does not realize waits for nothing.
+    const PrTexture* texture = nullptr;
+    PrTextureCacheState state = prTextureCachePlay(textures, video, prTextureCacheAskEncoded(0), &media->timeline, &texture);
+    prTextureRelease(texture);
+    return state == PrTextureCacheState_Ready || state == PrTextureCacheState_Failed;
 }
 
 // Shows the video's picture as the picture of its element. The natural size of the element is the video's natural size
@@ -299,32 +311,23 @@ bool decodeFrame(HtmlMedia* media) {
 // (html/#concept-video-intrinsic-width).
 void showPicture(HtmlMedia* media) {
     DomElementState* state = domElementState(media->element);
-    // The poster is an image, which is the element's picture. A frame is drawn by the element's painter.
-    const PrTextureSource* picture = showsPoster(media) ? media->poster : nullptr;
-    PrDrawHostTexture* frame = showsPoster(media) ? nullptr : media->frame;
+    // The poster is an image, and the video's frames are its video, which plays on the element's timeline.
+    const PrTextureSource* picture = showsPoster(media) ? media->poster : videoOf(media);
+    PrTextureTimeline timeline = picture != nullptr && picture != media->poster ? media->timeline : PrTextureTimeline{};
     PrUVec2 natural{media->videoWidth, media->videoHeight};
     if ((natural.x == 0 || natural.y == 0) && media->poster != nullptr)
         natural = prTextureDescDisplayedExtent(prTextureSourceDesc(media->poster));
     PrDomImageState image = PrDomImageState_Unavailable;
     if (natural.x != 0 && natural.y != 0)
         image = PrDomImageState_CompletelyAvailable;
-    if (state->picture == picture && state->vector.context == frame && state->image == image &&
+    if (state->picture == picture && prTextureTimelineEqual(&state->timeline, &timeline) && state->image == image &&
             state->naturalWidth == natural.x && state->naturalHeight == natural.y)
         return;
     if (picture != nullptr)
         prTextureSourceRetain(picture);
     prTextureSourceRelease(state->picture);
     state->picture = picture;
-    prLayoutPainterRelease(state->vector);
-    state->vector = PrLayoutPainter{};
-    if (frame != nullptr) {
-        prDrawHostTextureRetain(frame);
-        state->vector = prLayoutPainterHostTexture(frame);
-        state->vectorRevision = media->frameSerial ^ media->frameGeneration << 48;
-        state->vectorNatural = prLayoutNaturalSizeNone();
-        state->vectorNatural.width = prLayoutUnitFromPx(float(natural.x));
-        state->vectorNatural.height = prLayoutUnitFromPx(float(natural.y));
-    }
+    state->timeline = timeline;
     state->image = image;
     state->naturalWidth = natural.x;
     state->naturalHeight = natural.y;
@@ -403,7 +406,7 @@ void reachedEnd(HtmlMedia* media) {
         if (!ended->paused) {
             ended->paused = true;
             updateFlags(ended);
-            domEventFire(ended->element, "pause");
+            domEventFire(ended->element, "pause", domDocumentNow(ended->element->document));
             settle(&ended->promises, "AbortError");
         }
     };
@@ -416,7 +419,7 @@ void timerFired(void* PR_NULLABLE context) {
     media->timer = 0;
     settlePosition(media);
     bool end = !prF64IsNan(media->duration) && media->position >= media->duration && media->rate > 0;
-    domEventFire(media->element, "timeupdate");
+    domEventFire(media->element, "timeupdate", domDocumentNow(media->element->document));
     if (end)
         reachedEnd(media);
     if (media->mediaSource != nullptr)
@@ -511,7 +514,7 @@ void sourceFailed(HtmlMedia* media, PrStringView message) {
         HtmlMedia* failed = task->media;
         failed->error = PrHtmlMediaError_SrcNotSupported;
         failed->networkState = PrHtmlMediaNetworkState_NoSource;
-        domEventFire(failed->element, "error");
+        domEventFire(failed->element, "error", domDocumentNow(failed->element->document));
         settle(&failed->promises, "NotSupportedError");
         updateFlags(failed);
     };
@@ -539,6 +542,12 @@ void startAudio(HtmlMedia* media, const PrMediaInfo& info) {
     media->source = prAudioSourceCreate(mixer, read, media->decoder);
 }
 
+// Returns the device that draws the window's page, the device of its texture cache, which a video decodes on, or null.
+PrGpuDevice* PR_NULLABLE drawingDevice(const HtmlMedia* media) {
+    PrTextureCache* textures = media->window != nullptr ? media->window->textures : nullptr;
+    return textures != nullptr ? prTextureCacheDevice(textures) : nullptr;
+}
+
 // Makes the decoder of the element's media source from its active buffers, if it has none, and starts its audio.
 void openSourceDecoder(HtmlMedia* media) {
     PrMediaCodec* codec = media->window != nullptr ? media->window->mediaCodec : nullptr;
@@ -549,17 +558,29 @@ void openSourceDecoder(HtmlMedia* media) {
     if (count == 0)
         return;
     PrMediaInfo info{};
-    if (prMediaDecoderCreateFromSource(codec, buffers, count < 8 ? count : 8, &media->decoder, &info) != PrStatus_Ok)
+    uint32_t used = count < 8 ? count : 8;
+    PrMediaFrameSource sources[8];
+    for (uint32_t i = 0; i < used; ++i)
+        sources[i] = prMediaSourceBufferFrames(buffers[i]);
+    // The element's decoder plays the audio, and its video decodes the frames.
+    if (prMediaDecoderCreateFromFrames(codec, sources, used, PrMediaDecodeFlag_Audio, nullptr, &media->decoder, &info) !=
+            PrStatus_Ok)
         return;
+    if (media->element->tag == PrDomTag_Video)
+        media->video = prMediaVideoCreateFromFrames(codec, sources, used, &info, 0, drawingDevice(media));
     startAudio(media, info);
     pictureChanged(media);
 }
 
-bool resourceArrived(HtmlMedia* media, PrBlob* body) {
+bool resourceArrived(HtmlMedia* media, const PrBlob* body) {
     PrMediaCodec* codec = media->window != nullptr ? media->window->mediaCodec : nullptr;
     PrMediaInfo info{};
-    if (codec == nullptr || prMediaDecoderCreate(codec, body, &media->decoder, &info) != PrStatus_Ok)
+    // The element's decoder plays the audio, and its video decodes the frames.
+    if (codec == nullptr ||
+            prMediaDecoderCreate(codec, body, PrMediaDecodeFlag_Audio, nullptr, &media->decoder, &info) != PrStatus_Ok)
         return false;
+    if (media->element->tag == PrDomTag_Video)
+        media->video = prMediaVideoCreate(codec, body, &info, 0, drawingDevice(media));
     startAudio(media, info);
     media->duration = info.duration;
     queueEvent(media, "durationchange");
@@ -746,10 +767,7 @@ void resourceSelection(HtmlMedia* media) {
     if (media->window == nullptr)
         return;
     media->networkState = PrHtmlMediaNetworkState_NoSource;
-    MediaTask* task = newTask(media);
-    const DomDocumentHost* host = media->element->document->host;
-    if (!host->queueMicrotask(host->context, selectResourceTask, dropTask, task))
-        dropTask(task);
+    domAgentQueueMicrotask(media->window->agent, selectResourceTask, dropTask, newTask(media));
 }
 
 // Queues the end of the latest seek: the media data is at the new position once this task runs, unless a later seek has
@@ -764,8 +782,8 @@ void queueSeekDone(HtmlMedia* media) {
         seeked->seeking = false;
         seeked->since = timelineNow(seeked);
         updateFlags(seeked);
-        domEventFire(seeked->element, "timeupdate");
-        domEventFire(seeked->element, "seeked");
+        domEventFire(seeked->element, "timeupdate", domDocumentNow(seeked->element->document));
+        domEventFire(seeked->element, "seeked", domDocumentNow(seeked->element->document));
         schedule(seeked);
     };
     queueTask(done);
@@ -821,7 +839,7 @@ void initializePlayback(HtmlMedia* media) {
     media->currentSrc = prRawStringEmpty();
     media->errorMessage = prRawStringEmpty();
     media->position = 0;
-    media->since = 0;
+    media->since = prClockTimeNone();
     media->duration = kPrF64Nan;
     media->defaultRate = 1;
     media->rate = 1;
@@ -970,7 +988,7 @@ bool htmlMediaAwaitsPicture(const PrHtmlWindow* window) {
 bool htmlMediaWantsFrame(const PrHtmlWindow* window) {
     for (uint32_t i = 0; i < window->mediaElements.count; ++i) {
         const HtmlMedia* media = window->mediaElements.data[i];
-        if (media->stale || (potentiallyPlaying(media) && media->frame != nullptr))
+        if (media->stale || (potentiallyPlaying(media) && videoOf(media) != nullptr))
             return true;
     }
     return false;
@@ -982,7 +1000,7 @@ void htmlMediaShow(PrHtmlWindow* window) {
         if (media->element->tag != PrDomTag_Video || (!media->stale && !potentiallyPlaying(media)))
             continue;
         // A frame that is not decoded yet leaves the picture out of date, and the last frame shows until it is.
-        media->stale = !decodeFrame(media);
+        media->stale = !showFrame(media);
         showPicture(media);
     }
 }
@@ -1008,10 +1026,7 @@ void htmlMediaChanged(PrDomElement* element, PrStringView attribute) {
         if (media->networkState == PrHtmlMediaNetworkState_Empty)
             resourceSelection(media);
     } else {
-        MediaTask* task = newTask(media);
-        const DomDocumentHost* host = element->document->host;
-        if (!host->queueMicrotask(host->context, removedTask, dropTask, task))
-            dropTask(task);
+        domAgentQueueMicrotask(media->window->agent, removedTask, dropTask, newTask(media));
     }
 }
 
@@ -1239,7 +1254,7 @@ void htmlMediaSourceFailed(HtmlMedia* media, PrHtmlMediaError error) {
     }
     MediaTask* task = newTask(media);
     task->run = [](MediaTask* task) {
-        domEventFire(task->media->element, "error");
+        domEventFire(task->media->element, "error", domDocumentNow(task->media->element->document));
     };
     media->error = error;
     media->networkState = PrHtmlMediaNetworkState_Idle;
@@ -1250,11 +1265,11 @@ void htmlMediaSourceFailed(HtmlMedia* media, PrHtmlMediaError error) {
 void htmlMediaSourceTracksChanging(HtmlMedia* media) {
     prAudioSourceDestroy(media->source);
     media->source = nullptr;
+    // The video's source may stay in the window's texture cache, and shows its last frames from then on.
+    prMediaVideoDestroy(media->video);
+    media->video = nullptr;
     prMediaDecoderDestroy(media->decoder);
     media->decoder = nullptr;
-    prDrawHostTextureRelease(media->frame);
-    media->frame = nullptr;
-    media->frameSerial = 0;
 }
 
 bool htmlMediaSourceHasError(const HtmlMedia* media) {

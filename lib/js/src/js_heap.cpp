@@ -511,7 +511,7 @@ uint32_t findUnits(const JsString* haystack, const JsString* needle, uint32_t fr
 
 void buildIndex(const JsString* string) {
     uint32_t entries = string->length / kJsStringStride + 1;
-    uint32_t* index = static_cast<uint32_t*>(prMemoryAlloc(entries * sizeof(uint32_t)));
+    uint32_t* index = allocArray<uint32_t>(entries);
     PrStringView text = jsStringView(string);
     uint32_t offset = 0;
     uint16_t unit = 0;
@@ -617,7 +617,7 @@ void markWeak(JsHeap* heap, JsWeak* weak) {
 // Makes a root live, and the roots that it owns, as script's edges would.
 void reviveRoot(JsHeap* heap, PrJsOpaqueRoot root) {
     const void* at = root.identity;
-    while (at != nullptr && heap->liveRoots.find(uintptr_t(at)) == kArrayMissing) {
+    while (at != nullptr && !heap->liveRoots.contains(uintptr_t(at))) {
         heap->liveRoots.findOrInsert(uintptr_t(at), 1);
         at = root.kind != nullptr && root.kind->ownerFn != nullptr ? root.kind->ownerFn(at) : nullptr;
     }
@@ -884,7 +884,7 @@ bool markStatefulWrappers(JsHeap* heap, uint32_t first) {
                 continue;
             PrJsOpaqueRoot opaque = rootOf(wrapper);
             uintptr_t root = uintptr_t(opaque.identity);
-            bool alive = heap->liveRoots.find(root) != kArrayMissing;
+            bool alive = heap->liveRoots.contains(root);
             if (!alive && opaque.kind != nullptr && opaque.kind->heldFn != nullptr) {
                 uint32_t* answer = held.findOrInsert(root, 0);
                 if (*answer == 0) {
@@ -962,6 +962,7 @@ void queueCleanup(JsHeap* heap, JsWeak* registry) {
         .realm = registry->realm,
         .fn = heap->registryCleanup,
         .values = {jsCellValue(registry), kJsUndefined},
+        .kind = PrJsJobKind_FinalizationRegistryCleanup,
     });
 }
 
@@ -1415,9 +1416,9 @@ void markRoots(JsHeap* heap, uint32_t scopeFrom) {
         jsMarkCell(heap, heap->asyncWaiters.data[i].promise);
         jsMarkRealm(heap, heap->asyncWaiters.data[i].realm);
     }
-    for (uint32_t i = heap->jobsHead; i < heap->jobs.count; ++i) {
-        jsMarkRealm(heap, heap->jobs.data[i].realm);
-        for (PrJsValue value : heap->jobs.data[i].values)
+    for (const JsJob* job = heap->jobsFirst; job != nullptr; job = job->next) {
+        jsMarkRealm(heap, job->realm);
+        for (PrJsValue value : job->values)
             jsMarkValue(heap, value);
     }
 }
@@ -1497,7 +1498,7 @@ void remark(JsHeap* heap) {
     uint32_t kept = 0;
     for (uint32_t i = 0; i < heap->weakLive.count; ++i) {
         JsWeak* weak = heap->weakLive.data[i];
-        if (listed.find(uintptr_t(weak)) != kArrayMissing)
+        if (listed.contains(uintptr_t(weak)))
             continue;
         listed.findOrInsert(uintptr_t(weak), 0);
         heap->weakLive.data[kept++] = weak;
@@ -1523,7 +1524,7 @@ void markFull(JsHeap* heap) {
 #if PR_ASSERTIONS
 bool verifyMarked(const JsVerify* verify, const JsCell* cell) {
     if (cell->large)
-        return verify->large.find(uintptr_t(cell)) != kArrayMissing;
+        return verify->large.contains(uintptr_t(cell));
     uint32_t found = verify->pages.find(uintptr_t(jsPageOf(cell)));
     size_t bit = jsMarkBit(cell);
     return ((verify->words.data[verify->pages.values.data[found] + bit / 64] >> (bit % 64)) & 1) != 0;
@@ -1615,7 +1616,7 @@ void verifyMarks(JsHeap* heap, PrStringView checked) {
     }
     for (uint32_t i = 0; i < heap->largeCells.count; ++i) {
         JsCell* cell = heap->largeCells.data[i];
-        jsLargeHeaderOf(cell)->marked = verify.large.find(uintptr_t(cell)) != kArrayMissing;
+        jsLargeHeaderOf(cell)->marked = verify.large.contains(uintptr_t(cell));
     }
     verify.words.reset();
     verify.pages.reset();
@@ -1624,8 +1625,9 @@ void verifyMarks(JsHeap* heap, PrStringView checked) {
 #endif
 
 // Records a pause of the collector, a collection or a step of one, which began at `started`.
-void recordPause(JsHeap* heap, PrTimePerf started) {
-    uint64_t took = prTimePerfNanoseconds(started, prTimePerfNow());
+void recordPause(JsHeap* heap, PrClockTime started) {
+    double elapsed = prClockElapsed(heap->clock, started);
+    uint64_t took = elapsed > 0 ? uint64_t(elapsed * 1e6) : 0;
     heap->stats.collectionNanoseconds += took;
     heap->stats.lastCollectionNanoseconds = took;
     if (took > heap->stats.longestCollectionNanoseconds)
@@ -1674,7 +1676,7 @@ void finishSweep(JsHeap* heap) {
 }
 
 // A step of a collection's sweep, which once no page is left ends it.
-void sweepStep(JsHeap* heap, PrTimePerf started) {
+void sweepStep(JsHeap* heap, PrClockTime started) {
     sweepPages(heap, kSweepStepPages);
     if (heap->unsweptCount == 0)
         finishSweep(heap);
@@ -1700,7 +1702,7 @@ void freeUnreachedRealms(JsHeap* heap) {
 
 // A collection, in a pause that began at `started`: a full one, at once or as the final step of an incremental marking,
 // or a minor one, which marks from the roots and the remembered cells, and frees only young cells.
-void collect(JsHeap* heap, CollectionKind kind, PrTimePerf started) {
+void collect(JsHeap* heap, CollectionKind kind, PrClockTime started) {
     bool full = kind != CollectionKind_Minor;
     heap->bytesAtCollection = prMemoryThreadAllocated();
     if (full)
@@ -1795,7 +1797,7 @@ void collect(JsHeap* heap, CollectionKind kind, PrTimePerf started) {
 }
 
 // Starts a full collection that marks in steps (markStep): the marks clear, and the roots are marked.
-void startMarking(JsHeap* heap, PrTimePerf started) {
+void startMarking(JsHeap* heap, PrClockTime started) {
     heap->stats.marked = 0;
     heap->liveRoots.clear();
     prMemZero(heap->numberStrings, sizeof(heap->numberStrings));
@@ -1809,7 +1811,7 @@ void startMarking(JsHeap* heap, PrTimePerf started) {
 
 // A step of a full collection's marking, which traces in proportion to what was allocated since the step before, and
 // finishes the collection once nothing is left to trace.
-void markStep(JsHeap* heap, PrTimePerf started) {
+void markStep(JsHeap* heap, PrClockTime started) {
     uint32_t budget = heap->allocatedSinceCollection * kMarkStepRatio + kMarkStepMinimum;
     retrace(heap);
     if (drainSome(heap, budget)) {
@@ -2153,7 +2155,7 @@ void jsCollect(JsHeap* heap) {
     bool bytesDue = bytes - heap->bytesAtCollection >= kJsCollectionBytes;
     if (bytesDue && heap->collectionThreshold > heap->allocatedSinceCollection)
         heap->collectionThreshold = heap->allocatedSinceCollection;
-    PrTimePerf started = prTimePerfNow();
+    PrClockTime started = prClockNow(heap->clock);
     if (heap->sweeping && !heap->sweepingMinor) {
         sweepStep(heap, started);
         return;
@@ -2189,7 +2191,7 @@ void jsCollectFull(JsHeap* heap) {
         heap->weakLive.clear();
         heap->transitionParents.clear();
     }
-    collect(heap, CollectionKind_Full, prTimePerfNow());
+    collect(heap, CollectionKind_Full, prClockNow(heap->clock));
 }
 
 void jsReviveRootOf(JsHeap* heap, const PrJsHostClass* hostClass, void* handle) {
@@ -2211,7 +2213,29 @@ JsObject* PR_NULLABLE jsHostPrototype(const JsRealm* realm, const PrJsHostClass*
 }
 
 void jsEnqueueJob(JsHeap* heap, const JsJob& job) {
-    heap->jobs.push(job);
+    // What lets go of the heap's jobs or data as it goes may queue a job, which would never run.
+    if (heap->destroying) {
+        if (job.hostDrop != nullptr)
+            job.hostDrop(job.data);
+        return;
+    }
+    JsJob* queued = alloc<JsJob>();
+    *queued = job;
+    queued->heap = heap;
+    queued->previous = heap->jobsLast;
+    queued->next = nullptr;
+    *(heap->jobsLast != nullptr ? &heap->jobsLast->next : &heap->jobsFirst) = queued;
+    heap->jobsLast = queued;
+    if (heap->enqueueJobFn != nullptr)
+        heap->enqueueJobFn(heap->enqueueJobContext, static_cast<PrJsJob*>(queued));
+}
+
+void jsUnlinkJob(JsJob* job) {
+    JsHeap* heap = job->heap;
+    *(job->previous != nullptr ? &job->previous->next : &heap->jobsFirst) = job->next;
+    *(job->next != nullptr ? &job->next->previous : &heap->jobsLast) = job->previous;
+    job->previous = nullptr;
+    job->next = nullptr;
 }
 
 void jsKeepDuringJob(JsHeap* heap, JsCell* cell) {
@@ -2321,7 +2345,6 @@ void jsHeapReset(JsHeap* heap) {
     heap->ephemeronValues.reset();
     heap->transitionParents.reset();
     heap->kept.reset();
-    heap->jobs.reset();
     heap->asyncWaiters.reset();
 }
 

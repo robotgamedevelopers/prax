@@ -17,6 +17,8 @@
 #include "pr/draw_list.h"
 #include "pr/draw_renderer.h"
 #include "pr/draw_select.h"
+#include "pr/file.h"
+#include "pr/file_select.h"
 #include "pr/font_bundle.h"
 #include "pr/font_set.h"
 #include "pr/gpu.h"
@@ -28,6 +30,7 @@
 #include "pr/layout_tree.h"
 #include "pr/net_select.h"
 #include "pr/print.h"
+#include "pr/resource_select.h"
 #include "pr/task.h"
 #include "pr/task_select.h"
 #include "pr/text.h"
@@ -57,9 +60,8 @@ struct Gpu {
     PrDrawPresenter* PR_NULLABLE presenter = nullptr;
 };
 
-// The model and everything main composes for its window. `chrome` holds the title bar, safe area and backdrop that the
-// last frame reported, for the round that builds the window's root (prKitWindow). `pool` creates the GPU device, so
-// that the window shows before the device is ready.
+// The model and everything main composes for its window. `pool` creates the GPU device, so that the window shows before
+// the device is ready.
 struct IntlFeatures {
     Features features;
     PrApp* app = nullptr;
@@ -67,11 +69,14 @@ struct IntlFeatures {
     PrNet* PR_NULLABLE net = nullptr;           // only while automation is asked for
     PrCompressCodecSet* compress = nullptr;
     PrAppHost* host = nullptr;
+    PrFileSystem* PR_NULLABLE files = nullptr;
+    PrClock* PR_NULLABLE clock = nullptr;
+    PrResources* PR_NULLABLE resources = nullptr;
     PrAppWindow* PR_NULLABLE window = nullptr;
     PrTaskPool* PR_NULLABLE pool = nullptr;
     PrFontSet* PR_NULLABLE fonts = nullptr;
     PrTextShaper* PR_NULLABLE shaper = nullptr;
-    UiResources* PR_NULLABLE resources = nullptr;
+    UiResources* PR_NULLABLE uiResources = nullptr;
     PrLayoutTree* PR_NULLABLE tree = nullptr;
     PrLayoutCompositor* PR_NULLABLE compositor = nullptr;
     PrDrawList* PR_NULLABLE list = nullptr;
@@ -79,7 +84,6 @@ struct IntlFeatures {
     PrKit* PR_NULLABLE kit = nullptr;
     UiBuilder* PR_NULLABLE builder = nullptr;
     Gpu gpu;
-    PrKitWindow chrome{};
 };
 
 IntlFeatures& intlOf(void* context) {
@@ -249,20 +253,19 @@ bool openGpu(IntlFeatures& i) {
 // Declares a round: the window's root, and the features in its content.
 void build(void* context, PrUi*, const PrUiRound*) {
     IntlFeatures& i = intlOf(context);
-    PrKitWindowParts parts = prKitWindow(i.kit, &i.chrome);
+    PrKitWindowParts parts = prKitWindow(i.kit, {});
     buildWindow(i.features, *i.builder, parts.content);
 }
 
 // Runs the UI's rounds, records the compositor's frame at the display's pixel ratio, and renders it into the window
 // cleared to the scene's canvas color.
-PrAppOutput frame(void* context, PrAppWindow* window, const PrAppFrame* f) {
+PrAppOutput frame(void* context, PrAppWindow*, const PrAppFrame* f) {
     IntlFeatures& i = intlOf(context);
     // Until its device is ready, the window shows nothing of the application.
     if (!openGpu(i))
         return PrAppOutput{.settling = true};
     // Waits for the swap chain before building the frame, so that the frame reflects the latest input.
     prDrawPresenterWait(i.gpu.presenter);
-    i.chrome = prKitWindowFromAppFrame(f, window, PrAppWindowDecoration_System);
     PrUiFrameDesc desc = prUiFrameDescFromAppFrame(f);
     prUiFrame(i.ui, &desc, build, &i);
     float ratio = f->display.pixelRatio;
@@ -303,46 +306,62 @@ void capture(void* context, PrAppCapturedFn captured, void* capturedContext) {
         captured(capturedContext, PrPixelView{});
 }
 
-// Reads the user's languages and the local time zone, and creates the pool, the fonts, the layout tree, the compositor,
-// the UI context, the kit and the builder that the view builds with, and the window, whose first frame creates the GPU
-// device.
+// Reads the user's languages and the local time zone, and creates the file system and the resources, the host, the
+// pool, the fonts, the layout tree, the compositor, the UI context, the kit and the builder that the view builds with,
+// and the window, whose first frame creates the GPU device.
 bool start(void* context, PrApp* app) {
     IntlFeatures& i = intlOf(context);
     i.app = app;
+    i.files = prFileSystemCreate(PrFileBackend_Default);
+    if (i.files == nullptr) {
+        printError("intl_features: the build has no file system\n");
+        prAppExit(app, 1);
+        return false;
+    }
+    i.clock = prAppClock(app);
+    i.resources = prResourcesCreate(PrResourceBackend_Default);
+    if (i.resources == nullptr) {
+        printError("intl_features: the program has no resources\n");
+        prAppExit(app, 1);
+        return false;
+    }
     i.commands = prCommandRegistryCreate();
-    i.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default) : nullptr;
+    i.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default, i.clock) : nullptr;
     i.compress = prCompressCodecSetCreateDefault();
     PrAppHostDesc hostDesc{
         .app = app,
+        .clock = i.clock,
         .name = "intl_features",
         .commands = i.commands,
         .net = i.net,
+        .files = i.files,
         .compress = i.compress,
     };
     i.host = prAppHostCreate(&hostDesc);
     i.features.app = app;
+    i.features.clock = i.clock;
     refreshLanguages(i.features);
     refreshTimeZone(i.features);
     i.pool = prTaskPoolCreate(PrTaskPoolBackend_Default, 1);
     i.fonts = prFontSetCreate(nullptr);
     const PrFontBundle bundles[] = {PrFontBundle_Complete};
-    if (prFontBundleInstall(i.fonts, bundles, uint32_t(countOf(bundles))) == 0) {
+    if (prFontBundleInstall(i.fonts, i.resources, bundles, uint32_t(countOf(bundles))) == 0) {
         printError("intl_features: the font bundles among its resources could not be installed\n");
         prAppExit(i.app, 1);
         return false;
     }
-    i.resources = create<UiResources>(i.fonts);
+    i.uiResources = create<UiResources>(i.fonts);
     i.shaper = prTextShaperCreate(PrTextShaperBackend_Default);
     PrLayoutTreeDesc treeDesc{.shaper = i.shaper};
     i.tree = prLayoutTreeCreate(&treeDesc);
-    PrLayoutCompositorDesc compositorDesc{.canvasFilled = true};
+    PrLayoutCompositorDesc compositorDesc{.clock = i.clock, .canvasFilled = true};
     i.compositor = prLayoutCompositorCreate(&compositorDesc);
     i.list = prDrawListCreate();
     PrUiDesc uiDesc{.tree = i.tree, .compositor = i.compositor};
     i.ui = prUiCreate(&uiDesc);
     PrKitTheme theme = prKitThemeStudio(PrKitThemeVariant_Light, i.fonts);
     i.kit = prKitCreate(i.ui, &theme);
-    UiBuilderDesc builder{.ui = i.ui, .resources = i.resources, .textColor = kText};
+    UiBuilderDesc builder{.ui = i.ui, .resources = i.uiResources, .textColor = kText};
     i.builder = create<UiBuilder>(builder);
     PrAppWindowDesc desc{
         .title = "Intl Features",
@@ -390,7 +409,7 @@ void shutdown(void* context, PrApp*) {
     prLayoutCompositorDestroy(i.compositor);
     prLayoutTreeDestroy(i.tree);
     prTextShaperDestroy(i.shaper);
-    destroy(i.resources);
+    destroy(i.uiResources);
     prFontSetDestroy(i.fonts);
     prTaskPoolDestroy(i.pool);
     i.features.app = nullptr;
@@ -398,6 +417,8 @@ void shutdown(void* context, PrApp*) {
     prCompressCodecSetDestroy(i.compress);
     prNetDestroy(i.net);
     prCommandRegistryDestroy(i.commands);
+    prResourcesDestroy(i.resources);
+    prFileSystemDestroy(i.files);
 }
 
 } // namespace

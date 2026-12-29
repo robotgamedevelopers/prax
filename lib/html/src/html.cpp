@@ -19,6 +19,7 @@
 #include "css/src/css_hints.h"
 #include "css/src/css_presentation_hooks.h"
 #include "css/src/css_root.h"
+#include "css/src/css_user_agent_style.h"
 #include "css/src/css_view.h"
 #include "dom/src/dom_attribute.h"
 #include "dom/src/dom_collection.h"
@@ -26,6 +27,7 @@
 #include "dom/src/dom_microsyntax.h"
 #include "dom/src/dom_node.h"
 #include "dom/src/dom_slot.h"
+#include "dom/src/dom_top_layer.h"
 #include "html/src/html_canvas.h"
 #include "html/src/html_document.h"
 #include "html/src/html_focus.h"
@@ -76,8 +78,8 @@ void deliverMessage(void* data) {
         prRawStringView(&origin) == prRawStringView(&posted->targetOrigin);
     prRawStringReset(&origin);
     if (matches) {
-        htmlFireMessage(prHtmlWindowAsEventTarget(posted->target), &posted->message, posted->sourceOrigin,
-            posted->source);
+        htmlFireMessage(prHtmlWindowAsEventTarget(posted->target), htmlWindowClockNow(posted->target),
+            &posted->message, posted->sourceOrigin, posted->source);
         posted->sourceOrigin = prRawStringNull();
     }
     dropMessage(posted);
@@ -220,11 +222,11 @@ PrStatus parseXmlFragment(PrDomElement* context, PrStringView markup, PrDomNode*
 // (html/#html-fragment-parsing-algorithm) in an HTML document, and as XML in any other. Writes its children in a
 // fragment of the context's document, whose one reference the caller releases, or returns Syntax for XML that is not
 // well-formed.
-PrStatus parseFragment(PrDomElement* context, PrStringView markup, PrDomNode** out) {
+PrStatus parseFragment(PrDomElement* context, PrStringView markup, PrDomNode** out, HtmlParseFlags flags = 0) {
     if (context->document->kind != DomDocumentKind_Html)
         return parseXmlFragment(context, markup, out);
     HtmlParser parser = {};
-    htmlParserInit(&parser, context->document, 0);
+    htmlParserInit(&parser, context->document, flags);
     *out = htmlParseFragment(&parser, context, markup);
     htmlParserReset(&parser);
     return PrStatus_Ok;
@@ -387,13 +389,14 @@ bool dispatchReport(PrHtmlWindow* window, PrDomEvent* event) {
     return domEventDispatch(window, event);
 }
 
-// The user agent's style sheets (html_style.h).
+// The user agent's style sheets: those that CSS gives every element (css_user_agent_style.h), and those of each
+// language that a page holds (html_style.h, svg_style.h, mathml_style.h).
 constexpr PrCssUserAgentSheet kUserAgentSheets[] = {
+    {.source = kCssUserAgentStyle, .conditions = 0},
     {.source = kHtmlStyle, .conditions = 0},
     {.source = kHtmlStyleBase, .conditions = 0, .appearance = PrCssSheetAppearance_Base},
     {.source = kHtmlStyleQuirks, .conditions = PrCssSheetCondition_Quirks},
     {.source = kHtmlStyleHtmlDocument, .conditions = PrCssSheetCondition_HtmlDocument},
-    {.source = kHtmlStyleMarkers, .conditions = 0},
     {.source = kHtmlStyleMarkdown, .conditions = PrCssSheetCondition_Markdown},
     {.source = kSvgStyle, .conditions = 0},
     {.source = kMathMlStyle, .conditions = 0},
@@ -403,6 +406,27 @@ constexpr PrCssUserAgentSheet kUserAgentSheets[] = {
 int32_t mediaInteger(const PrHtmlWindow* window, PrCssDescriptor feature) {
     double number = window->media.features[feature - kCssDescriptorMediaFirst].number;
     return prF64IsFinite(number) ? int32_t(prF64Floor(number + 0.5)) : 0;
+}
+
+// Replaces the children of `node` with `markup` parsed with `flags`, as prHtmlSetInnerHtml describes.
+PrStatus setHtml(PrDomNode* node, PrStringView markup, HtmlParseFlags flags) {
+    PrDomShadowRoot* shadow = domNodeShadowRoot(node);
+    PrDomElement* context = shadow != nullptr ? shadow->host : domElementFromNode(node);
+    // A template's contents parse in the context of their template, which is their host.
+    if (context == nullptr && node->type == PrDomNodeType_DocumentFragment)
+        context = static_cast<const PrDomDocumentFragment*>(node)->host;
+    if (context == nullptr)
+        return PrStatus_InvalidState;
+    PrDomNode* fragment = nullptr;
+    PrStatus status = parseFragment(context, markup, &fragment, flags);
+    if (status != PrStatus_Ok)
+        return status;
+    PrDomNode* target = node;
+    if (domIsHtml(context, PrDomTag_Template) && shadow == nullptr)
+        target = domElementContents(context);
+    domReplaceAll(target, fragment);
+    domNodeRelease(fragment);
+    return PrStatus_Ok;
 }
 
 } // namespace
@@ -480,23 +504,11 @@ PrStatus prHtmlSerializeFragment(const PrDomNode* node, bool requireWellFormed, 
 }
 
 PrStatus prHtmlSetInnerHtml(PrDomNode* node, PrStringView markup) {
-    PrDomShadowRoot* shadow = domNodeShadowRoot(node);
-    PrDomElement* context = shadow != nullptr ? shadow->host : domElementFromNode(node);
-    // A template's contents parse in the context of their template, which is their host.
-    if (context == nullptr && node->type == PrDomNodeType_DocumentFragment)
-        context = static_cast<const PrDomDocumentFragment*>(node)->host;
-    if (context == nullptr)
-        return PrStatus_InvalidState;
-    PrDomNode* fragment = nullptr;
-    PrStatus status = parseFragment(context, markup, &fragment);
-    if (status != PrStatus_Ok)
-        return status;
-    PrDomNode* target = node;
-    if (domIsHtml(context, PrDomTag_Template) && shadow == nullptr)
-        target = domElementContents(context);
-    domReplaceAll(target, fragment);
-    domNodeRelease(fragment);
-    return PrStatus_Ok;
+    return setHtml(node, markup, 0);
+}
+
+PrStatus prHtmlSetHtmlUnsafe(PrDomNode* node, PrStringView markup) {
+    return setHtml(node, markup, HtmlParseFlag_DeclarativeShadowRoots);
 }
 
 PrStatus prHtmlOuterHtml(const PrDomElement* element, PrRawString* out) {
@@ -743,7 +755,7 @@ bool prHtmlDocumentHasFocus(PrDomDocument* document) {
 
 PrHtmlVisibility prHtmlDocumentVisibilityState(const PrDomDocument* document) {
     const PrHtmlPage* page = htmlDocumentPage(document);
-    return page != nullptr ? page->visibility : PrHtmlVisibility_Hidden;
+    return page != nullptr && !document->unloadHidden ? page->visibility : PrHtmlVisibility_Hidden;
 }
 
 PrDomElement* PR_NULLABLE prHtmlActiveElement(PrDomNode* root) {
@@ -834,6 +846,7 @@ void prHtmlElementClick(PrHtmlElement* element) {
     init.ui.event.bubbles = true;
     init.ui.event.cancelable = true;
     init.ui.event.composed = true;
+    init.ui.event.timeStamp = domDocumentNow(element->document);
     PrDomMouseEvent* event = prDomMouseEventCreate("click", &init);
     domNodeRetain(element);
     state->clicking = true;
@@ -1066,7 +1079,8 @@ PrStatus prHtmlDialogElementShow(PrHtmlDialogElement* element) {
     if (prHtmlDialogElementOpen(element))
         return modal ? PrStatus_InvalidState : PrStatus_Ok;
     prHtmlDialogElementSetOpen(element, true);
-    htmlFocusEndAutofocus(element->document);
+    domRememberFocus(element, htmlFocusedElement(element->document));
+    htmlFocusDialog(element);
     return PrStatus_Ok;
 }
 
@@ -1078,7 +1092,14 @@ PrStatus prHtmlDialogElementShowModal(PrHtmlDialogElement* element) {
         return PrStatus_InvalidState;
     prHtmlDialogElementSetOpen(element, true);
     domElementState(element)->modal = true;
-    htmlFocusEndAutofocus(element->document);
+    // A dialog that the top layer holds, pending removal since it closed, moves to the top
+    // (css-position-4/#add-an-element-to-the-top-layer). It blocks the rest of its document, which is inert
+    // (html/#blocked-by-a-modal-dialog).
+    domTopLayerAdd(element);
+    domRememberFocus(element, htmlFocusedElement(element->document));
+    htmlFocusDialog(element);
+    // The focus that stays outside a dialog that takes none is inert, and leaves at once.
+    htmlFocusFixup(element->document);
     return PrStatus_Ok;
 }
 
@@ -1087,9 +1108,20 @@ void prHtmlDialogElementClose(PrHtmlDialogElement* element, PrStringView result)
         return;
     prHtmlDialogElementSetOpen(element, false);
     DomElementState* state = domElementState(element);
+    // A modal dialog stays rendered in the top layer while a transition of its overlay runs.
+    bool wasModal = state->modal;
+    if (wasModal)
+        domTopLayerRequestRemoval(element);
     state->modal = false;
     if (result.data != nullptr)
         prRawStringReplace(&state->returnValue, result);
+    // The focus returns to where it was before the dialog showed, if the dialog held it or blocked the rest of the
+    // document.
+    if (PrDomElement* previous = domTakeRememberedFocus(element)) {
+        PrDomElement* focused = element->document->focused;
+        if (wasModal || (focused != nullptr && domShadowIncludingContains(element, focused)))
+            htmlFocus(previous, HtmlFocusIndication_Script);
+    }
     const DomDocumentHost* host = element->document->host;
     if (host == nullptr)
         return;
@@ -1097,7 +1129,7 @@ void prHtmlDialogElementClose(PrHtmlDialogElement* element, PrStringView result)
     domNodeHold(element);
     host->queueTask(host->context, [](void* data) {
         PrDomElement* dialog = static_cast<PrDomElement*>(data);
-        domEventFire(dialog, "close");
+        domEventFire(dialog, "close", domDocumentNow(dialog->document));
         domNodeUnhold(dialog);
     }, element, [](void* data) { domNodeUnhold(static_cast<PrDomElement*>(data)); });
 }
@@ -1107,7 +1139,7 @@ void prHtmlDialogElementRequestClose(PrHtmlDialogElement* element, PrStringView 
         return;
     PrDomEventInit init = prDomEventInitDefault();
     init.cancelable = true;
-    if (domEventFire(element, "cancel", init))
+    if (domEventFire(element, "cancel", domDocumentNow(element->document), init))
         prHtmlDialogElementClose(element, result);
 }
 
@@ -1683,8 +1715,8 @@ PrHtmlErrorEvent* PR_NULLABLE prHtmlErrorEventQuery(PrDomEvent* PR_NULLABLE obje
     return object != nullptr && object->error != nullptr ? static_cast<PrHtmlErrorEvent*>(object) : nullptr;
 }
 
-PrHtmlErrorEvent* prHtmlErrorEventCreate(PrStringView type, const PrHtmlErrorEventInit* PR_NULLABLE init) {
-    PrHtmlErrorEventInit values = init != nullptr ? *init : prHtmlErrorEventInitDefault();
+PrHtmlErrorEvent* prHtmlErrorEventCreate(PrStringView type, const PrHtmlErrorEventInit* init) {
+    PrHtmlErrorEventInit values = *init;
     PrHtmlErrorEvent* event = domEventCreate<PrHtmlErrorEvent>(type, values.event, PrDomEventKind_Error);
     domEventSetError(event, values.message, values.filename, values.lineno, values.colno);
     return event;
@@ -1710,8 +1742,8 @@ PrHtmlMessageEvent* PR_NULLABLE prHtmlMessageEventQuery(PrDomEvent* PR_NULLABLE 
     return object != nullptr && object->kind == PrDomEventKind_Message ? static_cast<PrHtmlMessageEvent*>(object) : nullptr;
 }
 
-PrHtmlMessageEvent* prHtmlMessageEventCreate(PrStringView type, const PrHtmlMessageEventInit* PR_NULLABLE init) {
-    PrHtmlMessageEventInit values = init != nullptr ? *init : prHtmlMessageEventInitDefault();
+PrHtmlMessageEvent* prHtmlMessageEventCreate(PrStringView type, const PrHtmlMessageEventInit* init) {
+    PrHtmlMessageEventInit values = *init;
     PrHtmlMessageEvent* event = domEventCreate<PrHtmlMessageEvent>(type, values.event, PrDomEventKind_Message);
     event->message = allocZeroed<DomMessageEventData>();
     *event->message = DomMessageEventData{
@@ -1745,9 +1777,8 @@ PrHtmlPageRevealEvent* PR_NULLABLE prHtmlPageRevealEventQuery(PrDomEvent* PR_NUL
     return object != nullptr && object->kind == PrDomEventKind_PageReveal ? static_cast<PrHtmlPageRevealEvent*>(object) : nullptr;
 }
 
-PrHtmlPageRevealEvent* prHtmlPageRevealEventCreate(PrStringView type, const PrDomEventInit* PR_NULLABLE init) {
-    return domEventCreate<PrHtmlPageRevealEvent>(type, init != nullptr ? *init : prDomEventInitDefault(),
-        PrDomEventKind_PageReveal);
+PrHtmlPageRevealEvent* prHtmlPageRevealEventCreate(PrStringView type, const PrDomEventInit* init) {
+    return domEventCreate<PrHtmlPageRevealEvent>(type, *init, PrDomEventKind_PageReveal);
 }
 
 PrHtmlPromiseRejectionEvent* PR_NULLABLE prHtmlPromiseRejectionEventQuery(PrDomEvent* PR_NULLABLE object) {
@@ -1756,8 +1787,8 @@ PrHtmlPromiseRejectionEvent* PR_NULLABLE prHtmlPromiseRejectionEventQuery(PrDomE
     return nullptr;
 }
 
-PrHtmlPromiseRejectionEvent* prHtmlPromiseRejectionEventCreate(PrStringView type, const PrDomEventInit* PR_NULLABLE init) {
-    PrDomEventInit values = init != nullptr ? *init : prDomEventInitDefault();
+PrHtmlPromiseRejectionEvent* prHtmlPromiseRejectionEventCreate(PrStringView type, const PrDomEventInit* init) {
+    PrDomEventInit values = *init;
     return domEventCreate<PrHtmlPromiseRejectionEvent>(type, values, PrDomEventKind_PromiseRejection);
 }
 
@@ -1802,7 +1833,7 @@ void prHtmlPreferenceObjectClearOverride(PrHtmlPreferenceObject* preference) {
         return;
     cssMediaEnvironmentOverride(environment, feature, PrCssKeyword_Unknown);
     cssPresentationDocumentMediaChanged(preference->window->document);
-    domEventFire(preference, "change");
+    domEventFire(preference, "change", htmlWindowClockNow(preference->window));
 }
 
 PrStatus prHtmlPreferenceObjectRequestOverride(PrHtmlPreferenceObject* preference, PrHtmlPreferenceValue value) {
@@ -1815,7 +1846,7 @@ PrStatus prHtmlPreferenceObjectRequestOverride(PrHtmlPreferenceObject* preferenc
         if (value == feature.values[i]) {
             cssMediaEnvironmentOverride(&preference->window->media, feature.feature, kPreferenceKeywords[value]);
             cssPresentationDocumentMediaChanged(preference->window->document);
-            domEventFire(preference, "change");
+            domEventFire(preference, "change", htmlWindowClockNow(preference->window));
             return PrStatus_Ok;
         }
     }
@@ -1828,6 +1859,14 @@ PrHtmlPerformance* PR_NULLABLE prHtmlPerformanceQuery(PrDomEventTarget* PR_NULLA
 
 double prHtmlPerformanceNow(const PrHtmlPerformance* performance) {
     return htmlWindowNow(performance->window);
+}
+
+double prHtmlPerformanceTimeFromClock(const PrHtmlPerformance* performance, PrClockTime time) {
+    return htmlWindowTimeFromClock(performance->window, time);
+}
+
+double prHtmlRelativeCoarseTime(PrClockTime origin, PrClockTime time) {
+    return htmlCoarsen(time - origin);
 }
 
 double prHtmlPerformanceTimeOrigin(const PrHtmlPerformance* performance) {
@@ -1886,10 +1925,12 @@ PrHtmlPerformance* prHtmlWindowPerformance(PrHtmlWindow* window) {
     return static_cast<PrHtmlPerformance*>(&window->performance);
 }
 
+const PrClock* prHtmlWindowClock(const PrHtmlWindow* window) {
+    return window->clock;
+}
+
 double prHtmlWindowCurrentTime(const PrHtmlWindow* window) {
-    if (window->wallClock != nullptr)
-        return window->wallClock(window->clockContext);
-    return window->timeOriginWall + htmlWindowNow(window);
+    return prTimeSystemToUnixMilliseconds(prClockSystemNow(window->clock));
 }
 
 PrHtmlScreenOrientation* prHtmlWindowScreenOrientation(PrHtmlWindow* window) {
@@ -2077,19 +2118,21 @@ void prHtmlWindowSetName(PrHtmlWindow* window, PrStringView name) {
 }
 
 void prHtmlWindowNotifyUserActivation(PrHtmlWindow* window) {
-    double now = htmlWindowClock(window);
-    for (PrHtmlWindow* at = window; at != nullptr; at = at->parent)
+    PrClockTime now = htmlWindowClockNow(window);
+    for (PrHtmlWindow* at = window; at != nullptr; at = at->parent) {
         at->lastActivation = now;
+        at->activationConsumed = false;
+    }
     htmlWindowNotifyDescendants(window, now);
 }
 
 bool prHtmlWindowHasStickyActivation(const PrHtmlWindow* window) {
-    return htmlWindowClock(window) >= window->lastActivation;
+    return !prClockTimeIsNone(window->lastActivation);
 }
 
 bool prHtmlWindowHasTransientActivation(const PrHtmlWindow* window) {
-    double now = htmlWindowClock(window);
-    return now >= window->lastActivation && now < window->lastActivation + kHtmlTransientActivationDuration;
+    return !prClockTimeIsNone(window->lastActivation) && !window->activationConsumed &&
+        htmlWindowClockNow(window) < window->lastActivation + kHtmlTransientActivationDuration;
 }
 
 uint32_t prHtmlWindowLength(const PrHtmlWindow* window) {
@@ -2167,20 +2210,23 @@ int32_t prHtmlWindowScreenColorDepth(PrHtmlWindow* window) {
 }
 
 double prHtmlWindowScrollX(PrHtmlWindow* window) {
-    return prLayoutUnitToPxDouble(cssViewViewportScroll(window->document).x);
+    return prLayoutScrollVecToPx(cssViewViewportScroll(window->document)).x;
 }
 
 double prHtmlWindowScrollY(PrHtmlWindow* window) {
-    return prLayoutUnitToPxDouble(cssViewViewportScroll(window->document).y);
+    return prLayoutScrollVecToPx(cssViewViewportScroll(window->document)).y;
 }
 
 void prHtmlWindowScroll(PrHtmlWindow* window, const PrCssScrollToOptions* options) {
     PrDomDocument* document = window->document;
-    PrLayoutVec at = cssViewViewportScroll(document);
-    auto units = [](double px) { return prLayoutUnitFromPxDouble(prF64IsFinite(px) ? px : 0); };
-    cssViewScrollViewport(document, PrLayoutVec{
-        options->hasLeft ? units(options->left) : at.x,
-        options->hasTop ? units(options->top) : at.y,
+    PrLayoutScrollVec at = cssViewViewportScroll(document);
+    PrLayoutScrollVec to = prLayoutScrollVecFromPx(PrDVec2{
+        prF64IsFinite(options->left) ? options->left : 0,
+        prF64IsFinite(options->top) ? options->top : 0,
+    });
+    cssViewScrollViewport(document, PrLayoutScrollVec{
+        options->hasLeft ? to.x : at.x,
+        options->hasTop ? to.y : at.y,
     }, options->behavior);
 }
 
@@ -2195,10 +2241,6 @@ void prHtmlWindowScrollBy(PrHtmlWindow* window, const PrCssScrollToOptions* opti
 
 int32_t prHtmlWindowSetTimeout(PrHtmlWindow* window, const PrHtmlTimerHandler* handler, int32_t timeout, bool repeats) {
     return htmlWindowSetTimeout(window, handler, timeout, repeats, false);
-}
-
-void prHtmlWindowSetPerformingMicrotasks(PrHtmlWindow* window, bool performing) {
-    window->performingMicrotasks = performing;
 }
 
 void prHtmlWindowClearTimeout(PrHtmlWindow* window, int32_t id) {
@@ -2225,7 +2267,7 @@ void prHtmlWindowCancelIdleCallback(PrHtmlWindow* window, uint32_t handle) {
     htmlWindowCancelIdleCallback(window, handle);
 }
 
-double prHtmlWindowIdleTimeRemaining(const PrHtmlWindow* window, double deadline) {
+double prHtmlWindowIdleTimeRemaining(const PrHtmlWindow* window, PrClockTime deadline) {
     return htmlWindowIdleTimeRemaining(window, deadline);
 }
 

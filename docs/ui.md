@@ -3,7 +3,7 @@
 `lib/ui` provides the interaction that an immediate-mode UI needs beside layout: input routing, focus, capture,
 scrolling and retained state, and what the component libraries over it share. It works over a layout tree that the
 application declares whole every round (layout.md, Frames). Component libraries are written over `lib/ui` and
-`lib/layout`, and Studio Kit (`lib/components/kit`) is one of them.
+`lib/layout`, and Forma (`lib/forma`) and Studio Kit (`lib/components/kit`) are two of them.
 
 ## One tree
 
@@ -70,7 +70,9 @@ them. Documents take the same events, so one host feeds native UI and documents 
 
 Retained state and tweens are kept on a node, identified by an owner and a key. The owner is an address that its
 library owns, so the keys of different libraries never collide. They are kept as long as every round asks for them,
-and the match carries them from round to round at no cost.
+and the match carries them from round to round at no cost. Content that comes and goes, such as a menu, animates by its presence
+(`prUiPresence`), a tween kept on a node that stays: the build creates the content while it moves in or out, and inert
+while it leaves, so that it takes no input and a portal gives focus back as it starts to leave.
 
 ## What libraries share
 
@@ -90,9 +92,9 @@ another must meet belongs to the context, so that no library owns it:
 - **Edit gestures.** A bound control reports the phases of each edit (`prUiEdit`) to the sink of the nearest node
   above it that set one (`prUiSetEditSink`), so the application records one undo entry for a gesture on any library's
   control.
-- **Records.** The context keeps the groups that libraries' recipes made and a cache of the last frame's records by
-  their place in the round (component_library.md, Records). It ages both by its rounds, so a library needs no call to
-  begin a round.
+- **Records.** The context keeps a cache of the last frame's records by their place in the round, which the element
+  builder reads (component_library.md, Records), and the groups that Studio Kit's recipes made. It ages both by its
+  rounds, so a library needs no call to begin a round.
 - **Keeping subtrees.** A library that knows what a subtree's build reads, such as a memo's inputs, can keep the
   subtree instead of building it (`prUiKeep`), and the context answers for the rest. A tracked build
   (`prUiTrackBegin`, `prUiTrackEnd`) owns its node and the nodes under it that no tracked build inside it owns, and
@@ -101,7 +103,7 @@ another must meet belongs to the context, so that no library owns it:
   drop target; an activation; a scroll); the extents that it read, along the axes that it depends on (`prUiExtent`);
   the contexts from above it, by provider and by a hash of their bytes; the values that are no node's, such as the
   focused node or the pointer; whether it read a value that runs on with time (a tween, a repeating press,
-  `prUiHoverSeconds`); and the tracked builds directly inside it. It also records whether it changed anything outside
+  `prUiHoverMilliseconds`); and the tracked builds directly inside it. It also records whether it changed anything outside
   its node for the round, such as a creation under the overlay or in a portal, or a signal to a node above. A later
   round keeps the subtree while what its build owns holds, and builds again in place each tracked build inside it that
   changed, through the type that its library gave it (`PrUiTrackType`), so a change costs the parts that it reached. A
@@ -129,7 +131,7 @@ another must meet belongs to the context, so that no library owns it:
 
 A widget is a function of its library that takes a parent, its content and its style, and returns a node that the
 caller places, restyles or puts children under. [component_library.md](component_library.md) describes how a library
-is written over `lib/ui` and `lib/layout`, with Studio Kit as its example.
+is written over `lib/ui`'s elements, with Forma as its example.
 
 A component library is opinionated, and its vocabulary is its own. `lib/layout` uses the web's names because it is the
 substrate. A library built on it chooses the concepts it exposes, as each web component library does, and is not
@@ -138,10 +140,15 @@ directly for content the library does not provide, such as a 3D viewport.
 
 ## Elements
 
-lib/ui's C++ layer (`pr/ui_element.h`) styles nodes directly, for views that a component library's widgets do not
-make, and composes with any library's widgets in one tree. A builder creates an element under a parent, and the
-element's chained calls write its style in the vocabulary of Tailwind CSS's utilities:
-`ui.div(row).flexRow().gap(8).px(12).rounded(6).bg(color)`.
+A builder (`pr/ui_builder.h`) styles nodes directly, for views that a component library's widgets do not make, and
+composes with any library's widgets in one tree. It creates an element under a parent and opens it, and each setter
+appends one op of the open element's style, named for the CSS property that it writes. A list of ops is a style kept as
+data, which a call appends at once, as bound or generated code passes styles. The builder is C, so that every language
+binds the same one.
+
+lib/ui's C++ layer (`pr/ui_element.h`) wraps a builder and adds no state: an element's chained calls append its ops in
+short calls, each named for the property or the common group of properties that it sets,
+`ui.div(row).flexRow().gap(8).px(12).rounded(6).bg(color)`, and each inlines to the same append as a setter from C.
 
 - **Immediate.** An element's node exists once `div` returns, so its chain asks about it as it goes: whether it was
   clicked, or is under the pointer (`hover`). Events are queries on nodes, as they are for widgets, and nothing runs
@@ -149,6 +156,14 @@ element's chained calls write its style in the vocabulary of Tailwind CSS's util
 - **Style is complete before children.** The builder turns an element's style into its record once the build creates
   its next element, or returns (`prUiDefer`). So an element's children inherit its text properties as CSS's do. An
   element styled again later opens again, and finds its record once more.
+- **Place.** An op may apply only where the element is first, last, odd or even among its siblings, or not first or
+  last, as CSS's structural pseudo-classes select (`e.notLast().mb(4)`, `PrUiWhere`). An element may give ops to each
+  of its children instead (`e.children().notFirst().roundedS(0)`), which follow the child's own and override them. So
+  a widget styles children that its callers create, as a group joins the buttons in it. What an element's children
+  inherit follows its place. Whether a child is the last is known only at the build's end, so a child takes its place
+  as the last if it was the last before. If another is the last now, the build's end styles the two again with no
+  transition, and builds again, in another round of the frame, what inherits a text property that changed. A memo's
+  kept root takes the ops of a new place with no build unless they change what its descendants inherit.
 - **Records.** An element's style is a part whose bytes are its properties in the order that its chain set them
   (component_library.md, Records). An element unchanged since the last frame costs one comparison.
 - **Motion.** A transition moves an element's colors, opacity and transform toward new values over a duration, through

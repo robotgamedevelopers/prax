@@ -13,28 +13,32 @@
 # A development build makes every warning an error, the linker's too. A build that includes Prax as a dependency keeps
 # the warnings, because a newer compiler's new warnings must not break a consumer's build.
 #
-# The options are chosen by the compiler's command line, not by its name. clang-cl is Clang with MSVC's command line,
-# for which CMake sets MSVC as it does for MSVC itself, and it reads -Wall as MSVC's /Wall, every warning that Clang has.
-set(PR_MSVC_OPTIONS $<BOOL:${MSVC}>)
+# clang-cl takes Clang's warnings, but reads -Wall as MSVC's /Wall, every warning there is, so it takes Clang's own
+# -Wall through /clang:.
+if (CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC" AND NOT MSVC_VERSION STREQUAL "" AND
+        CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    set(_pr_wall /clang:-Wall)
+else()
+    set(_pr_wall -Wall)
+endif()
 add_library(pr_warnings INTERFACE)
 target_compile_options(pr_warnings INTERFACE
-    $<${PR_MSVC_OPTIONS}:/W4 /wd4190 /wd4201 /wd4200 /wd4244 /wd4245 /wd4267 /wd4018 /wd4389 /wd4456 /wd4457
+    $<$<C_COMPILER_ID:MSVC>:/W4 /wd4190 /wd4201 /wd4200 /wd4244 /wd4245 /wd4267 /wd4018 /wd4389 /wd4456 /wd4457
         /wd4458 /wd4701 /wd4703 /wd4702 /wd4146 /wd4310 /wd5054 /wd4223 /wd4324>
-    $<$<AND:$<NOT:${PR_MSVC_OPTIONS}>,$<COMPILE_LANGUAGE:C,CXX,OBJCXX>>:-Wall -Wshadow -Wconversion
+    $<$<AND:$<NOT:$<C_COMPILER_ID:MSVC>>,$<COMPILE_LANGUAGE:C,CXX,OBJCXX>>:${_pr_wall} -Wshadow -Wconversion
         -Wsign-conversion -Wimplicit-fallthrough -Wcast-align -Wcast-qual -Wundef -Wdouble-promotion
         -Wmissing-prototypes -Wunreachable-code -Wformat=2 -Wunused-parameter>
-    $<$<AND:$<NOT:${PR_MSVC_OPTIONS}>,$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>>:-Wzero-as-null-pointer-constant>
-    $<$<AND:$<NOT:${PR_MSVC_OPTIONS}>,$<COMPILE_LANG_AND_ID:CXX,Clang,AppleClang>>:-Wnullability-completeness -Wcomma
-        -Wextra-semi>
-    $<$<AND:$<NOT:${PR_MSVC_OPTIONS}>,$<COMPILE_LANG_AND_ID:C,Clang,AppleClang>>:-Wnullability-completeness -Wcomma>
+    $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wzero-as-null-pointer-constant>
+    $<$<COMPILE_LANG_AND_ID:CXX,Clang,AppleClang>:-Wnullability-completeness -Wcomma -Wextra-semi>
+    $<$<COMPILE_LANG_AND_ID:C,Clang,AppleClang>:-Wnullability-completeness -Wcomma>
 )
 if (PR_DEVELOP)
-    target_compile_options(pr_warnings INTERFACE $<${PR_MSVC_OPTIONS}:/WX>
-        $<$<AND:$<NOT:${PR_MSVC_OPTIONS}>,$<COMPILE_LANGUAGE:C,CXX,OBJCXX>>:-Werror>)
+    target_compile_options(pr_warnings INTERFACE $<$<C_COMPILER_ID:MSVC>:/WX>
+        $<$<AND:$<NOT:$<C_COMPILER_ID:MSVC>>,$<COMPILE_LANGUAGE:C,CXX,OBJCXX>>:-Werror>)
     target_link_options(pr_warnings INTERFACE
-        $<${PR_MSVC_OPTIONS}:/WX>
-        $<$<AND:$<NOT:${PR_MSVC_OPTIONS}>,$<PLATFORM_ID:Darwin,iOS,tvOS,visionOS>>:LINKER:-fatal_warnings>
-        $<$<AND:$<NOT:${PR_MSVC_OPTIONS}>,$<NOT:$<PLATFORM_ID:Darwin,iOS,tvOS,visionOS>>>:LINKER:--fatal-warnings>
+        $<$<C_COMPILER_ID:MSVC>:/WX>
+        $<$<AND:$<NOT:$<C_COMPILER_ID:MSVC>>,$<PLATFORM_ID:Darwin,iOS,tvOS,visionOS>>:LINKER:-fatal_warnings>
+        $<$<AND:$<NOT:$<C_COMPILER_ID:MSVC>>,$<NOT:$<PLATFORM_ID:Darwin,iOS,tvOS,visionOS>>>:LINKER:--fatal-warnings>
     )
 endif()
 
@@ -152,7 +156,7 @@ endfunction()
 
 # Builds third-party targets with their warnings off. Their warnings are their authors' to act on, and a compiler that
 # warns about more than theirs did would otherwise break the build.
-set(PR_NO_WARNINGS $<IF:${PR_MSVC_OPTIONS},/w,-w>)
+set(PR_NO_WARNINGS $<IF:$<C_COMPILER_ID:MSVC>,/w,-w>)
 function(pr_third_party)
     foreach (target IN LISTS ARGN)
         set_target_properties(${target} PROPERTIES COMPILE_WARNING_AS_ERROR OFF)
@@ -386,6 +390,25 @@ function(pr_module_tests module)
     pr_add_tests(${module}_tests ENVIRONMENT ${MODULE_ENVIRONMENT})
 endfunction()
 
+# One stress binary per module, named after it, which ./dev.sh stress <module> runs and the unit tests do not: doctest's
+# cases, of the sources stress_<module>[_<topic>].cpp beside the module's unit tests, that check more than a unit test
+# holds. It links the module, the toolkit, the tests' main() and what the stress tests share (tools/harness/stress.h).
+# The files of the module's tests/fixtures, if it has them, are in PR_FIXTURES_DIR.
+#
+#   pr_module_stress(<module> <source>...)
+function(pr_module_stress module)
+    add_executable(${module}_stress ${ARGN})
+    if (TARGET prax::${module})
+        set(tested prax::${module})
+    else()
+        set(tested ${module})
+    endif()
+    target_link_libraries(${module}_stress PRIVATE ${tested} prax::core_cpp test_main harness_stress pr_warnings)
+    if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures)
+        target_compile_definitions(${module}_stress PRIVATE PR_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+    endif()
+endfunction()
+
 # A module's tests that need a web page, such as those that draw through a page's canvases or on its WebGPU: on the web,
 # a page, <module>_page_tests.html, that `./dev.sh test web` runs in headless Chrome. The page links the module where
 # it is a library, as an example's is not. Each PRELOAD packages a file into the
@@ -452,6 +475,33 @@ endfunction()
 #   pr_sign_bundle(<target>)
 function(pr_sign_bundle target)
     add_custom_command(TARGET ${target} POST_BUILD COMMAND codesign --force --sign - $<TARGET_BUNDLE_DIR:${target}>
+        VERBATIM)
+endfunction()
+
+# The identity that signs the macOS programs that the developer runs (pr_sign_program): the SHA-1 hash of a code signing
+# identity in the keychain, or empty for none. It defaults to the first Apple Development identity in the keychain,
+# found when the build is configured.
+if (APPLE AND NOT PR_UIKIT AND NOT DEFINED PR_MACOS_SIGNING_IDENTITY)
+    execute_process(COMMAND security find-identity -v -p codesigning OUTPUT_VARIABLE identities ERROR_QUIET)
+    string(REGEX MATCH "([0-9A-F]+) \"Apple Development: [^\"]*\"" found "${identities}")
+    set(PR_MACOS_SIGNING_IDENTITY "${CMAKE_MATCH_1}" CACHE STRING
+        "The SHA-1 hash of the identity that signs macOS programs, or empty to leave them signed ad hoc")
+endif()
+
+# Signs the macOS program `target` with the developer's identity (PR_MACOS_SIGNING_IDENTITY), as org.prax.<target>,
+# after it is built. A signature of an identity names the program by its identifier and its team, which a rebuild keeps,
+# where an ad hoc signature names it by the hash of its code, which a rebuild changes. The keychain grants its items by
+# that name, so a program signed this way keeps the access that the user allowed across rebuilds. Without an identity,
+# the program keeps the ad hoc signature that the linker gives it.
+#
+#   pr_sign_program(<target>)
+function(pr_sign_program target)
+    if (NOT APPLE OR PR_UIKIT OR "${PR_MACOS_SIGNING_IDENTITY}" STREQUAL "")
+        return()
+    endif()
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND codesign --force --timestamp=none --sign ${PR_MACOS_SIGNING_IDENTITY} --identifier org.prax.${target}
+                $<TARGET_FILE:${target}>
         VERBATIM)
 endfunction()
 

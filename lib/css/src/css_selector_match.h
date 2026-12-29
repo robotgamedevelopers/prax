@@ -149,8 +149,10 @@ struct CssSelectorMatcher {
     CssMatchPurpose purpose;
     const PrDomDocument* document;           // the document whose elements the matcher matches
 
-    // The scoping root (selectors-4/#the-scope-pseudo), or null if :scope is :root.
-    const PrDomElement* PR_NULLABLE scope;
+    // The scoping root (selectors-4/#the-scope-pseudo), or null if :scope is :root. An element is a root that :scope
+    // matches. A document is a virtual root: the parent of its top elements, which relative selectors and the
+    // combinators of :scope reach, and which no element is. No other node is a root.
+    const PrDomNode* PR_NULLABLE scope;
 
     // The shadow host of the tree that the selectors match in, or null for a document's tree. In a shadow tree's
     // context the host is the parent of the tree's top elements, and it is featureless: only :host, :host() and
@@ -202,10 +204,15 @@ struct CssSelectorMatcher {
 // Initializes a matcher for a script's query, which matches in the tree of `tree`: in a shadow tree's context if its
 // root is a shadow root (css-shadow-1/#selectors-data-model). A null `tree` matches in the document's tree.
 void cssSelectorMatcherInit(CssSelectorMatcher* matcher, const PrCssSelectors* selectors,
-    const PrDomElement* PR_NULLABLE scope, const PrDomDocument* document, const PrDomNode* PR_NULLABLE tree);
+    const PrDomNode* PR_NULLABLE scope, const PrDomDocument* document, const PrDomNode* PR_NULLABLE tree);
 
 // Frees what the matcher caches.
 void cssSelectorMatcherReset(CssSelectorMatcher* matcher);
+
+// Sets the scoping root (CssSelectorMatcher::scope). What the matcher learned of matches under another root is
+// forgotten if its selectors read the root (CssSelectors::readsScope), since :scope, or the :scope that a relative
+// selector is relative to, can decide them.
+void cssSelectorMatcherSetScope(CssSelectorMatcher* matcher, const PrDomNode* PR_NULLABLE scope);
 
 // Forgets what the matcher learned of the tree and its document, which have changed since. Keeps what it knows about
 // its selectors alone.
@@ -217,11 +224,25 @@ bool cssSelectorMatcherMatches(CssSelectorMatcher* matcher, const PrDomElement* 
 // Returns true if `element` matches the selector at `complex` among the list's records.
 bool cssSelectorMatcherMatchesComplex(CssSelectorMatcher* matcher, uint32_t complex, const PrDomElement* element);
 
+// Returns what cssSelectorMatcherMatchesComplex returns, for a match whose result the elements below `element` depend
+// on, such as that of an @scope rule's root or limit. What the match reads of the tree's structure is read on their
+// behalf (CssSelectorMatcher::target), so that a change to it restyles them.
+bool cssSelectorMatcherMatchesComplexForSubtree(CssSelectorMatcher* matcher, uint32_t complex, const PrDomElement* element);
+
 // Returns true if `element`, assigned to `slot` directly or through slots assigned to slots, matches the selector at
 // `complex`, whose subject ends in ::slotted() (css-shadow-1/#slotted-pseudo): `slot` matches the rest of the selector
 // in the matcher's tree, and `element` matches the argument of ::slotted().
 bool cssSelectorMatcherMatchesSlotted(CssSelectorMatcher* matcher, uint32_t complex, const PrDomElement* element,
     const PrDomElement* slot);
+
+// Returns true if `element`, an element of the shadow tree of `host` that the shadow root's part element map holds
+// under each of the `count` names `names` (css-shadow-1/#exposing), matches the selector at `complex`, whose subject
+// compound holds ::part() as `part` describes (css-shadow-1/#part): the map holds the element under every name of
+// ::part(), the element matches the selectors after ::part(), and `host`, as the originating element, matches the rest
+// of the selector in the matcher's tree. The host is an element of that tree, or the tree's own host, which only :host
+// and the selectors of its kind match.
+bool cssSelectorMatcherMatchesPart(CssSelectorMatcher* matcher, uint32_t complex, const CssPartSelector& part,
+    const PrDomElement* element, const PrDomElement* host, const PrStringView* names, uint32_t count);
 
 // Returns the first element after `after` in tree order, among the descendants of `root`, that matches a selector of
 // the list. Returns null if none does (dom/#scope-match-a-selectors-string). `after` is `root` or one of its

@@ -228,7 +228,7 @@ void confirmPaste(Scribe& s, PrTerminal* terminal) {
     PrLayoutNode footer = prKitDialogFooter(kit, body);
     PrLayoutNode cancel = prKitButton(kit, footer, {.text = "Cancel"}, {});
     PrLayoutNode paste = prKitButton(kit, footer, {.text = "Paste"}, {.variant = PrKitButtonVariant_Primary});
-    prKitModalAutofocus(kit, paste);
+    prUiAddFlags(s.ui, paste, PrUiFlag_FocusDefault);
     bool pasted = prKitActivated(kit, paste);
     if (!pasted && !prKitActivated(kit, cancel))
         return;
@@ -373,6 +373,8 @@ void openEditor(Scribe& s) {
         .ui = s.kit->ui,
         .font = s.font,
         .app = s.app,
+        .clock = s.clock,
+        .fs = s.fs,
         .launcher = s.launcher,
         .languages = s.languages,
         .commands = s.commands,
@@ -460,10 +462,12 @@ void openTerminal(Scribe& s) {
         directory = prTextEditorDocumentWorkspace(document);
     PrTerminalDesc desc{
         .app = s.app,
+        .clock = s.clock,
         .font = PrTextFontDesc{.set = s.fonts, .families = &mono, .familyCount = 1, .style = style},
         .shaper = s.shaper,
         .launcher = s.launcher,
         .directory = prRawStringView(&directory),
+        .fs = s.fs,
         .scrollback = kPrTerminalScrollbackDefault,
         .notificationTag = s.nextTerminalTag,
         .openFile = openTerminalFile,

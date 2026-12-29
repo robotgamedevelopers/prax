@@ -5,6 +5,7 @@
 #include "pr/mem.h"
 #include "pr/memory.h"
 #include "pr/string_ops.h"
+#include "pr/url.h"
 #include "pr/utf8.h"
 
 #include "css/src/css_keyword.h"
@@ -16,6 +17,22 @@ namespace pr_impl {
 
 namespace {
 
+// Returns the flags of a Tokens value (CssValueAuxFlag) that the token at `index` gives it.
+CssValueAuxFlags tokenFlags(const CssTokenArray* tokens, uint32_t index) {
+    CssTokenKind kind = cssTokenKind(tokens, index);
+    if (kind == CssTokenKind_Delim)
+        return cssTokenDelim(tokens, index) == '&' ? CssValueAuxFlag_Nests : 0;
+    if (kind != CssTokenKind_Function)
+        return 0;
+    PrCssKeyword keyword = cssTokenKeyword(tokens, index);
+    CssValueAuxFlags flags = 0;
+    if (keyword == PrCssKeyword_Attr)
+        flags |= CssValueAuxFlag_ReadsAttributes;
+    if (cssSubstitutionFunction(keyword) != CssValueDef_Count)
+        flags |= CssValueAuxFlag_Substitutes;
+    return flags;
+}
+
 // Adds a run of the tokens of given values (cssValueTokens) as tokens. If the whole run is one value kept as tokens,
 // that value is added as is. Otherwise the text of each value is added, with a space between each two.
 void addGivenTokens(CssValuePool* pool, const CssTokenStream* ts, CssTokenSpan span) {
@@ -26,18 +43,24 @@ void addGivenTokens(CssValuePool* pool, const CssTokenStream* ts, CssTokenSpan s
         return;
     }
     PrTextBuffer text = {};
+    CssValueNode value = {};
+    value.kind = PrCssValueKind_Tokens;
     for (uint32_t i = span.start; i < span.start + span.count; ++i) {
         if (i != span.start)
             prTextBufferAppendChar(&text, ' ');
-        if (cssTokenKind(tokens, i) == CssTokenKind_Value)
-            cssSerializeValues(&text, cssTokenValue(tokens, i));
-        else
+        if (cssTokenKind(tokens, i) == CssTokenKind_Value) {
+            CssValueRun given = cssTokenValue(tokens, i);
+            cssSerializeValues(&text, given);
+            for (uint32_t k = 0; k < given.count; ++k) {
+                if (given.values[k].kind == PrCssValueKind_Tokens)
+                    value.aux |= given.values[k].aux &
+                        (CssValueAuxFlag_ReadsAttributes | CssValueAuxFlag_Substitutes | CssValueAuxFlag_Nests);
+            }
+        } else {
             cssSerializeToken(&text, ts, i);
+            value.aux |= tokenFlags(tokens, i);
+        }
     }
-    CssValueNode value = {};
-    value.kind = PrCssValueKind_Tokens;
-    if (prStringContains(prTextBufferView(&text), "attr("))
-        value.aux = CssValueAuxFlag_ReadsAttributes;
     value.text.start = cssValuePoolAddText(pool, prTextBufferView(&text));
     value.text.length = text.size;
     cssValuePoolAdd(pool, value);
@@ -194,12 +217,29 @@ void writeTree(TokenWriter* w, uint32_t index) {
             writeColor(w, index);
             break;
         case PrCssValueKind_Longhand:
+        case PrCssValueKind_TreeScoped:
             writeChildren(w, index);
             break;
         default:
             addGiven(w, index);
             break;
     }
+}
+
+// Returns the text of the URL that the value at `index` names, if it is a url() or a src() (css-values-4/#urls), and
+// writes the index of the value that holds the text to `at`. Returns the null view for any other value.
+PrStringView urlText(CssValueRun run, uint32_t index, uint32_t* at) {
+    const CssValueNode* value = &run.values[index];
+    if (value->kind == PrCssValueKind_Url) {
+        *at = index;
+        return cssValueText(run, value);
+    }
+    bool function = value->kind == PrCssValueKind_Function &&
+        (cssValueKeyword(value) == PrCssKeyword_Url || cssValueKeyword(value) == PrCssKeyword_Src);
+    if (!function || value->next < 2 || value[1].kind != PrCssValueKind_String)
+        return PrStringView{};
+    *at = index + 1;
+    return cssValueText(run, &value[1]);
 }
 
 } // namespace
@@ -281,6 +321,42 @@ void cssValuePoolReset(CssValuePool* pool) {
     pool->text.reset();
 }
 
+bool cssValueRunHasNonLocalUrl(CssValueRun run) {
+    for (uint32_t i = 0; i < run.count; ++i) {
+        uint32_t at = 0;
+        PrStringView text = urlText(run, i, &at);
+        if (text.size != 0 && text.data[0] != '#')
+            return true;
+    }
+    return false;
+}
+
+void cssValueResolveUrls(CssValuePool* pool, CssValueSpan span, PrStringView base) {
+    PrUrl* baseUrl = nullptr;
+    if (prUrlCreate(base, nullptr, PrCharset_Utf8, &baseUrl) != PrStatus_Ok) {
+        prUrlDestroy(baseUrl);
+        return;
+    }
+    for (uint32_t i = 0; i < span.count; ++i) {
+        uint32_t at = 0;
+        PrStringView text = urlText(cssValuePoolRun(pool, span), i, &at);
+        if (text.size == 0 || text.data[0] == '#')
+            continue;
+        PrUrl* url = nullptr;
+        if (prUrlCreate(text, baseUrl, PrCharset_Utf8, &url) == PrStatus_Ok) {
+            PrRawString resolved = prUrlSerialize(url, PrUrlSerialization_Whole);
+            PrStringView view = prRawStringView(&resolved);
+            uint32_t start = cssValuePoolAddText(pool, view);
+            CssValueNode& node = pool->values.data[span.start + at];
+            node.text.start = start;
+            node.text.length = uint32_t(view.size);
+            prRawStringReset(&resolved);
+        }
+        prUrlDestroy(url);
+    }
+    prUrlDestroy(baseUrl);
+}
+
 uint32_t cssValuePoolAdd(CssValuePool* pool, CssValueNode value) {
     value.next = 1;
     pool->values.push(value);
@@ -300,6 +376,65 @@ CssValueSpan cssValuePoolAddRun(CssValuePool* pool, CssValueRun run) {
     pool->values.count += run.count;
     pool->text.count += copied;
     return span;
+}
+
+bool cssPropertyTakesTreeScoped(PrCssProperty property) {
+    switch (property) {
+        case PrCssProperty_AnimationName:
+        case PrCssProperty_ListStyleType:
+        case PrCssProperty_Content:
+        case PrCssProperty_FontFamily:
+        case PrCssProperty_AnimationTimeline:
+        case PrCssProperty_ScrollTimelineName:
+        case PrCssProperty_ViewTimelineName:
+        case PrCssProperty_TimelineScope:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool cssValuePoolScopeTree(CssValuePool* pool, uint32_t start, PrCssProperty property, const PrDomNode* tree) {
+    uint32_t count = pool->values.count - start;
+    const CssValueNode* values = pool->values.data + start;
+    bool names = false;
+    switch (property) {
+        case PrCssProperty_AnimationName:
+            // Each name of the list, which none is not.
+            for (uint32_t i = 0; i < count && !names; i += values[i].next)
+                names = values[i].kind == PrCssValueKind_Ident || values[i].kind == PrCssValueKind_String;
+            break;
+        case PrCssProperty_ListStyleType:
+            // A counter style's name, which a predefined style's keyword is too, and which none, a string and symbols()
+            // are not.
+            names = count != 0 && (values[0].kind == PrCssValueKind_Ident ||
+                (values[0].kind == PrCssValueKind_Keyword && cssValueKeyword(values) != PrCssKeyword_None));
+            break;
+        case PrCssProperty_AnimationTimeline:
+        case PrCssProperty_ScrollTimelineName:
+        case PrCssProperty_ViewTimelineName:
+        case PrCssProperty_TimelineScope:
+            // A timeline's name, a <dashed-ident> of the list (scroll-animations-1/#timeline-scoping).
+            for (uint32_t i = 0; i < count && !names; i += values[i].next)
+                names = values[i].kind == PrCssValueKind_Ident;
+            break;
+        case PrCssProperty_Content:
+            // The counter style of a counter() or a counters().
+            for (uint32_t i = 0; i < count && !names; ++i)
+                names = cssValueIsFunction(&values[i], PrCssKeyword_Counter) ||
+                    cssValueIsFunction(&values[i], PrCssKeyword_Counters);
+            break;
+        default:
+            break;
+    }
+    if (!names)
+        return false;
+    CssValueNode scoped = {};
+    scoped.kind = PrCssValueKind_TreeScoped;
+    scoped.next = count + 1;
+    scoped.tree = tree;
+    pool->values.insert(start, scoped);
+    return true;
 }
 
 CssValueSpan cssValuePoolRepeat(CssValuePool* pool, CssValueSpan span) {
@@ -343,7 +478,8 @@ uint32_t cssValuePoolAddValueText(CssValuePool* pool, PrStringView text, uint32_
 
 // Adds a run of tokens, kept as the source that it covers. css-variables-1/#serializing-custom-props writes it exactly
 // as the author did, including comments and whitespace. A last token that the input ended inside, such as `foo\` or
-// `"foo`, is written as it was read (css-syntax-3/#consume-escaped-code-point).
+// `"foo`, is written as it was read (css-syntax-3/#consume-escaped-code-point), and a last `\` delim keeps the newline
+// after it that made it one (css-syntax-3/#serialization).
 void cssValuePoolAddTokens(CssValuePool* pool, const CssTokenStream* ts, CssTokenSpan span) {
     const CssTokenArray* tokens = ts->tokens;
     if (tokens->values != nullptr) {
@@ -352,10 +488,8 @@ void cssValuePoolAddTokens(CssValuePool* pool, const CssTokenStream* ts, CssToke
     }
     CssValueNode value = {};
     value.kind = PrCssValueKind_Tokens;
-    for (uint32_t i = span.start; i < span.start + span.count; ++i) {
-        if (cssTokenKind(tokens, i) == CssTokenKind_Function && cssTokenKeyword(tokens, i) == PrCssKeyword_Attr)
-            value.aux = CssValueAuxFlag_ReadsAttributes;
-    }
+    for (uint32_t i = span.start; i < span.start + span.count; ++i)
+        value.aux |= tokenFlags(tokens, i);
     uint32_t text = pool->text.count;
     if (span.count != 0) {
         uint32_t last = span.start + span.count - 1;
@@ -369,6 +503,8 @@ void cssValuePoolAddTokens(CssValuePool* pool, const CssTokenStream* ts, CssToke
             cssSerializeToken(&read, ts, last);
             cssValuePoolAddText(pool, prTextBufferView(&read));
             prTextBufferReset(&read);
+        } else if (cssTokenKind(tokens, last) == CssTokenKind_Delim && cssSpanText(tokens, CssTokenSpan{last, 1}) == "\\") {
+            cssValuePoolAddText(pool, "\n");
         }
     }
     value.text.start = text;
@@ -414,6 +550,7 @@ bool cssValueShapeValid(CssValueRun run, uint32_t index) {
         case PrCssValueKind_Function:
         case PrCssValueKind_Longhand:
         case PrCssValueKind_Production:
+        case PrCssValueKind_TreeScoped:
             return true;
         default:
             return count == 0;

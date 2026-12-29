@@ -9,9 +9,14 @@
 #include "pr/texture.h"
 #include "pr/texture_cache.h"
 
+#include "tools/harness/harness_clock.h"
+#include "tools/harness/texture_await.h"
+
 #include "tools/harness/test.h"
 
 namespace pr_impl {
+
+using namespace harness;
 
 namespace {
 
@@ -105,21 +110,16 @@ struct Revised {
 };
 
 // Returns the first byte of the region's texels on the memory device.
-uint8_t firstByte(PrGpuDevice* device, const PrTextureRegion& region) {
+uint8_t firstByte(PrGpuDevice* device, const PrTextureView& region) {
     PrGpuNativeTexture native{};
-    REQUIRE(prGpuTextureNative(device, region.texture.texture, PrGpuNativeTextureKind_Pixels, &native));
+    REQUIRE(prGpuTextureNative(device, region.texture, PrGpuNativeTextureKind_Pixels, &native));
     return native.pixels.pixels.data[size_t(region.rect.top) * native.pixels.pixels.stride + size_t(region.rect.left) * 4];
 }
 
-// Asks to play `source` on `timeline`, and lets go of the picture that the answer names. Returns the state and the
-// region.
-PrTextureCacheState playOf(PrTextureCache* cache, const PrTextureSource* source, PrTextureRegion* region,
+// Asks to play `source` on `timeline`. Returns the state and what the answer's texture holds.
+PrTextureCacheState playOf(PrTextureCache* cache, const PrTextureSource* source, PrTextureView* region,
         const PrTextureTimeline* PR_NULLABLE timeline = nullptr) {
-    const PrTextureSource* picture = nullptr;
-    PrTextureCacheState state = prTextureCachePlay(cache, source, prTextureCacheAskEncoded(0), timeline, region, &picture);
-    CHECK((picture != nullptr) == (state == PrTextureCacheState_Ready || state == PrTextureCacheState_Partial));
-    prTextureSourceRelease(picture);
-    return state;
+    return textureCachePlayView(cache, source, prTextureCacheAskEncoded(0), timeline, region);
 }
 
 // Counts the arrivals that a cache reports to its host.
@@ -148,20 +148,20 @@ using namespace pr_impl;
 TEST_SUITE_BEGIN("texture cache plays");
 
 TEST_CASE("a timeline is a time that runs at a rate from a time of the host") {
-    PrTextureTimeline a = prTextureTimelineCreate(10);
-    PrTextureTimeline b = prTextureTimelineCreate(10);
+    PrTextureTimeline a = prTextureTimelineCreate(manualTime(10000));
+    PrTextureTimeline b = prTextureTimelineCreate(manualTime(10000));
     CHECK(a.id != 0);
     CHECK(a.id != b.id);
-    CHECK(prTextureTimelineAt(&a, 12.5) == 2.5);
-    CHECK(prTextureTimelineHostTime(&a, 4) == 14);
-    prTextureTimelineSetRate(&a, 12, 0);
-    CHECK(prTextureTimelineAt(&a, 20) == 2);
-    CHECK(prTextureTimelineHostTime(&a, 3) == kPrF64Infinity);
-    CHECK(prTextureTimelineHostTime(&a, 1) == 12);
-    prTextureTimelineSetRate(&a, 20, 2);
-    CHECK(prTextureTimelineAt(&a, 21) == 4);
-    prTextureTimelineSeek(&a, 30, 0.5);
-    CHECK(prTextureTimelineAt(&a, 30.25) == 1);
+    CHECK(prTextureTimelineAt(&a, manualTime(12500)) == 2.5);
+    CHECK(prTextureTimelineHostTime(&a, 4) == manualTime(14000));
+    prTextureTimelineSetRate(&a, manualTime(12000), 0);
+    CHECK(prTextureTimelineAt(&a, manualTime(20000)) == 2);
+    CHECK(prClockTimeIsNone(prTextureTimelineHostTime(&a, 3)));
+    CHECK(prTextureTimelineHostTime(&a, 1) == manualTime(12000));
+    prTextureTimelineSetRate(&a, manualTime(20000), 2);
+    CHECK(prTextureTimelineAt(&a, manualTime(21000)) == 4);
+    prTextureTimelineSeek(&a, manualTime(30000), 0.5);
+    CHECK(prTextureTimelineAt(&a, manualTime(30250)) == 1);
 }
 
 TEST_CASE("a cache answers an ask to play with the picture that the source shows at the time of the timeline") {
@@ -171,17 +171,21 @@ TEST_CASE("a cache answers an ask to play with the picture that the source shows
     const PrTextureSource* source = flip.source();
     CHECK(prTextureSourceChanges(source));
     PrTextureCacheAsk ask = prTextureCacheAskEncoded(0);
-    PrTextureRegion region{};
+    PrTextureView region{};
 
-    // The cache's own timeline starts at the first ask. A cache whose time was never set is at time zero.
+    // A cache whose time was never set stands still, so no picture is due.
     REQUIRE(playOf(cache, source, &region) == PrTextureCacheState_Ready);
     CHECK(firstByte(device, region) == 10);
-    CHECK(region.playing);
     CHECK(flip.asked == 1);
-    CHECK(prTextureCacheNextFrame(cache) == 1);
+    CHECK(prClockTimeIsNone(prTextureCacheNextFrame(cache)));
+
+    // The cache's own timeline starts at the first ask once the cache has a time.
+    prTextureCacheSetTime(cache, manualTime(0));
+    REQUIRE(playOf(cache, source, &region) == PrTextureCacheState_Ready);
+    CHECK(prTextureCacheNextFrame(cache) == manualTime(1000));
 
     // The source is asked once for a picture, however often consumers ask before the next is due.
-    prTextureCacheSetTime(cache, 0.25);
+    prTextureCacheSetTime(cache, manualTime(250));
     REQUIRE(playOf(cache, source, &region) == PrTextureCacheState_Ready);
     REQUIRE(playOf(cache, source, &region) == PrTextureCacheState_Ready);
     CHECK(flip.asked == 1);
@@ -189,30 +193,29 @@ TEST_CASE("a cache answers an ask to play with the picture that the source shows
 
     // A time before the next picture is no arrival. The time of the next picture is one, so that consumers ask.
     uint64_t arrivals = prTextureCacheArrivals(cache);
-    prTextureCacheSetTime(cache, 0.75);
+    prTextureCacheSetTime(cache, manualTime(750));
     CHECK(prTextureCacheArrivals(cache) == arrivals);
     REQUIRE(playOf(cache, source, &region) == PrTextureCacheState_Ready);
     prTextureCacheTrim(cache);
-    prTextureCacheSetTime(cache, 1.5);
+    prTextureCacheSetTime(cache, manualTime(1500));
     CHECK(prTextureCacheArrivals(cache) != arrivals);
     REQUIRE(playOf(cache, source, &region) == PrTextureCacheState_Ready);
     CHECK(firstByte(device, region) == 20);
-    CHECK(prTextureCacheNextFrame(cache) == 2);
+    CHECK(prTextureCacheNextFrame(cache) == manualTime(2000));
     prTextureCacheTrim(cache);
 
     // An ask that does not play gets the source's own picture, and does not ask the source.
     uint32_t asked = flip.asked;
-    REQUIRE(prTextureCacheRealize(cache, source, ask, &region) == PrTextureCacheState_Ready);
+    REQUIRE(textureCacheView(cache, source, ask, &region) == PrTextureCacheState_Ready);
     CHECK(firstByte(device, region) == 10);
-    CHECK(!region.playing);
     CHECK(flip.asked == asked);
 
     // After the last picture, the first shows again.
-    prTextureCacheSetTime(cache, 2.5);
+    prTextureCacheSetTime(cache, manualTime(2500));
     REQUIRE(playOf(cache, source, &region) == PrTextureCacheState_Ready);
     CHECK(firstByte(device, region) == 30);
     prTextureCacheTrim(cache);
-    prTextureCacheSetTime(cache, 3.5);
+    prTextureCacheSetTime(cache, manualTime(3500));
     REQUIRE(playOf(cache, source, &region) == PrTextureCacheState_Ready);
     CHECK(firstByte(device, region) == 10);
 
@@ -226,40 +229,40 @@ TEST_CASE("one source plays on two timelines at once, which pause and seek apart
     PrTextureCache* cache = cacheOn(device);
     Flip flip;
     const PrTextureSource* source = flip.source();
-    PrTextureRegion region{};
+    PrTextureView region{};
     PrTextureCacheAsk ask = prTextureCacheAskEncoded(0);
 
     // Two timelines started a second apart show different pictures at the same time of the cache.
-    PrTextureTimeline early = prTextureTimelineCreate(0);
-    PrTextureTimeline late = prTextureTimelineCreate(1);
-    prTextureCacheSetTime(cache, 1.5);
+    PrTextureTimeline early = prTextureTimelineCreate(manualTime(0));
+    PrTextureTimeline late = prTextureTimelineCreate(manualTime(1000));
+    prTextureCacheSetTime(cache, manualTime(1500));
     REQUIRE(playOf(cache, source, &region, &early) == PrTextureCacheState_Ready);
     CHECK(firstByte(device, region) == 20);
-    PrGpuTexture earlyTexture = region.texture.texture;
+    PrGpuTexture earlyTexture = region.texture;
     REQUIRE(playOf(cache, source, &region, &late) == PrTextureCacheState_Ready);
     CHECK(firstByte(device, region) == 10);
     // A row of thumbnails, which does not play, shows the first picture whatever the timelines show.
-    REQUIRE(prTextureCacheRealize(cache, source, ask, &region) == PrTextureCacheState_Ready);
+    REQUIRE(textureCacheView(cache, source, ask, &region) == PrTextureCacheState_Ready);
     CHECK(firstByte(device, region) == 10);
     prTextureCacheTrim(cache);
 
     // Pausing the early timeline holds its picture while the late one plays on.
-    prTextureTimelineSetRate(&early, 1.5, 0);
-    prTextureCacheSetTime(cache, 2.5);
+    prTextureTimelineSetRate(&early, manualTime(1500), 0);
+    prTextureCacheSetTime(cache, manualTime(2500));
     REQUIRE(playOf(cache, source, &region, &early) == PrTextureCacheState_Ready);
     CHECK(firstByte(device, region) == 20);
-    CHECK(region.texture.texture.id == earlyTexture.id);
+    CHECK(region.texture.id == earlyTexture.id);
     // The late timeline now shows the picture that the early one shows. The two share its texture, though the source
     // made the picture again for the second timeline.
     REQUIRE(playOf(cache, source, &region, &late) == PrTextureCacheState_Ready);
     CHECK(firstByte(device, region) == 20);
-    CHECK(region.texture.texture.id == earlyTexture.id);
+    CHECK(region.texture.id == earlyTexture.id);
     // A paused timeline adds no time at which the cache draws again.
-    CHECK(prTextureCacheNextFrame(cache) == 3);
+    CHECK(prTextureCacheNextFrame(cache) == manualTime(3000));
     prTextureCacheTrim(cache);
 
     // Seeking back shows the earlier picture, however far the timeline had played.
-    prTextureTimelineSeek(&late, 2.5, 0.25);
+    prTextureTimelineSeek(&late, manualTime(2500), 0.25);
     REQUIRE(playOf(cache, source, &region, &late) == PrTextureCacheState_Ready);
     CHECK(firstByte(device, region) == 10);
     REQUIRE(playOf(cache, source, &region, &early) == PrTextureCacheState_Ready);
@@ -276,12 +279,12 @@ TEST_CASE("a source that notifies is asked again, and once it says that it never
     PrTextureCache* cache = cacheOn(device, &arrived);
     Revised revised;
     const PrTextureSource* source = revised.source();
-    PrTextureRegion region{};
+    PrTextureView region{};
 
     // A picture that is not complete is answered as Partial, and adds no time at which the cache draws again.
     REQUIRE(playOf(cache, source, &region) == PrTextureCacheState_Partial);
     CHECK(firstByte(device, region) == 1);
-    CHECK(prTextureCacheNextFrame(cache) == 0);
+    CHECK(prClockTimeIsNone(prTextureCacheNextFrame(cache)));
     REQUIRE(playOf(cache, source, &region) == PrTextureCacheState_Partial);
     CHECK(revised.asked == 1);
 
@@ -300,21 +303,21 @@ TEST_CASE("a source that notifies is asked again, and once it says that it never
     revised.advance(true);
     REQUIRE(playOf(cache, source, &region) == PrTextureCacheState_Ready);
     CHECK(firstByte(device, region) == 200);
-    PrTextureRegion still{};
-    REQUIRE(prTextureCacheRealize(cache, source, prTextureCacheAskEncoded(0), &still) == PrTextureCacheState_Ready);
-    CHECK(still.texture.texture.id == region.texture.texture.id);
+    PrTextureView still{};
+    REQUIRE(textureCacheView(cache, source, prTextureCacheAskEncoded(0), &still) == PrTextureCacheState_Ready);
+    CHECK(still.texture.id == region.texture.id);
 
     // From then on, asks and frames cost the source nothing, and the cache wakes the host for nothing.
     uint32_t asked = revised.asked;
     arrivals = prTextureCacheArrivals(cache);
     for (uint32_t frame = 0; frame < 100; ++frame) {
-        prTextureCacheSetTime(cache, frame * 0.1);
+        prTextureCacheSetTime(cache, manualTime(frame * 100));
         REQUIRE(playOf(cache, source, &region) == PrTextureCacheState_Ready);
         prTextureCacheTrim(cache);
     }
     CHECK(revised.asked == asked);
     CHECK(prTextureCacheArrivals(cache) == arrivals);
-    CHECK(prTextureCacheNextFrame(cache) == 0);
+    CHECK(prClockTimeIsNone(prTextureCacheNextFrame(cache)));
 
     prTextureCacheDestroy(cache);
     prTextureSourceRelease(source);
@@ -326,11 +329,11 @@ TEST_CASE("a source that nothing asks for any more stops, and the textures of th
     PrTextureCache* cache = cacheOn(device);
     Flip flip;
     const PrTextureSource* source = flip.source();
-    PrTextureRegion region{};
-    PrTextureTimeline timeline = prTextureTimelineCreate(0);
+    PrTextureView region{};
+    PrTextureTimeline timeline = prTextureTimelineCreate(manualTime(0));
     // The source plays through four pictures, a frame for each.
     for (uint32_t second = 0; second < 4; ++second) {
-        prTextureCacheSetTime(cache, second + 0.5);
+        prTextureCacheSetTime(cache, manualTime(second * 1000 + 500));
         REQUIRE(playOf(cache, source, &region, &timeline) == PrTextureCacheState_Ready);
         prTextureCacheTrim(cache);
     }
@@ -338,26 +341,26 @@ TEST_CASE("a source that nothing asks for any more stops, and the textures of th
     // others: the cache is far under it.
     CHECK(flip.made == 2);
     CHECK(prTextureCacheInfo(cache).textures <= 3);
-    CHECK(prTextureCacheNextFrame(cache) == 4);
+    CHECK(prTextureCacheNextFrame(cache) == manualTime(4000));
 
     // The source plays for a second after the last ask for it, so a frame without an ask does not stop it.
-    prTextureCacheSetTime(cache, 3.75);
+    prTextureCacheSetTime(cache, manualTime(3750));
     prTextureCacheTrim(cache);
     prTextureCacheTrim(cache);
-    CHECK(prTextureCacheNextFrame(cache) == 4);
+    CHECK(prTextureCacheNextFrame(cache) == manualTime(4000));
     // After that second it stops. Nothing is due any more, and a later time is no arrival.
-    prTextureCacheSetTime(cache, 5);
+    prTextureCacheSetTime(cache, manualTime(5000));
     prTextureCacheTrim(cache);
-    CHECK(prTextureCacheNextFrame(cache) == 0);
+    CHECK(prClockTimeIsNone(prTextureCacheNextFrame(cache)));
     uint64_t arrivals = prTextureCacheArrivals(cache);
-    prTextureCacheSetTime(cache, 9);
+    prTextureCacheSetTime(cache, manualTime(9000));
     CHECK(prTextureCacheArrivals(cache) == arrivals);
     prTextureCacheTrim(cache);
     CHECK(prTextureCacheInfo(cache).textures == 1);
 
     // The cache moves to another device with a source playing, and plays it there at the same picture, without asking
     // the source again.
-    prTextureCacheSetTime(cache, 10.5);
+    prTextureCacheSetTime(cache, manualTime(10500));
     REQUIRE(playOf(cache, source, &region, &timeline) == PrTextureCacheState_Ready);
     CHECK(firstByte(device, region) == 20);
     uint32_t asked = flip.asked;
@@ -370,6 +373,87 @@ TEST_CASE("a source that nothing asks for any more stops, and the textures of th
     prTextureCacheDestroy(cache);
     prTextureSourceRelease(source);
     prGpuDeviceDestroy(next);
+    prGpuDeviceDestroy(device);
+}
+
+TEST_CASE("a picture in fewer texels than its source plays in the texels of the source, as a preview does") {
+    PrGpuDevice* device = prGpuMemoryCreate(nullptr);
+    PrTextureCacheDesc desc = prTextureCacheDescDefault(device);
+    PrTextureCache* cache = prTextureCacheCreate(&desc);
+    // A source of 8 by 8 texels, as a video displays, whose picture comes in 4 by 4, as a smaller rendition does.
+    PrTextureSourceDesc sourceDesc{
+        .texture = prTextureDesc2d(PrGpuFormat_Rgba8, PrUVec2{8, 8}, PrTextureAlpha_Premultiplied),
+        .read = [](void* PR_NULLABLE, PrTextureRead* read) { prTextureReadComplete(read, PrStatus_NotSupported); },
+        .show = [](void* PR_NULLABLE, double, PrTextureShow* out) {
+            out->picture = filled(30);
+            out->serial = 1;
+        },
+    };
+    const PrTextureSource* source = prTextureSourceCreate(&sourceDesc);
+    PrTextureView region{};
+    REQUIRE(playOf(cache, source, &region) == PrTextureCacheState_Ready);
+    CHECK(region.source == PrUVec2{8, 8});
+    // The whole of the source is the whole of the picture's texels.
+    PrRect whole = prTextureViewRect(&region, PrRect{0, 0, 8, 8}, 0);
+    CHECK(prMemEquals(&whole, &region.rect, sizeof(PrRect)));
+    CHECK(region.rect.right - region.rect.left == 4);
+    prTextureSourceRelease(source);
+    prTextureCacheDestroy(cache);
+    prGpuDeviceDestroy(device);
+}
+
+TEST_CASE("a texture that a consumer keeps follows the picture of its timeline, and animates, without another ask") {
+    PrGpuDevice* device = prGpuMemoryCreate(nullptr);
+    PrTextureCache* cache = cacheOn(device);
+    Flip flip;
+    const PrTextureSource* source = flip.source();
+    const PrTexture* kept = nullptr;
+    REQUIRE(prTextureCachePlay(cache, source, prTextureCacheAskEncoded(0), nullptr, &kept) ==
+        PrTextureCacheState_Ready);
+    PrTextureView view{};
+    prTextureView(kept, &view);
+    CHECK(firstByte(device, view) == 10);
+    CHECK((prTextureFlags(kept) & PrTextureFlag_Animates) != 0);
+    uint64_t arrivals = prTextureCacheArrivals(cache);
+    // The host's frames move the time on. Nothing asks again, and the texture holds the next picture, which is an
+    // arrival, so that the host draws again.
+    prTextureCacheSetTime(cache, manualTime(500));
+    CHECK(prTextureCacheArrivals(cache) == arrivals);
+    prTextureCacheTrim(cache);
+    prTextureCacheSetTime(cache, manualTime(1500));
+    prTextureView(kept, &view);
+    CHECK(firstByte(device, view) == 20);
+    CHECK(prTextureCacheArrivals(cache) != arrivals);
+    // The same ask answers with the same texture.
+    const PrTexture* again = nullptr;
+    REQUIRE(prTextureCachePlay(cache, source, prTextureCacheAskEncoded(0), nullptr, &again) ==
+        PrTextureCacheState_Ready);
+    CHECK(again == kept);
+    prTextureRelease(again);
+    // A texture that outlives the cache holds nothing, and no GPU texture of the device.
+    prTextureCacheDestroy(cache);
+    prTextureView(kept, &view);
+    CHECK(view.texture.id == 0);
+    prTextureRelease(kept);
+    prTextureSourceRelease(source);
+    prGpuDeviceDestroy(device);
+}
+
+TEST_CASE("a texture of a source whose picture never changes does not animate, played or realized") {
+    PrGpuDevice* device = prGpuMemoryCreate(nullptr);
+    PrTextureCache* cache = cacheOn(device);
+    const PrTextureSource* still = filled(30);
+    const PrTexture* played = nullptr;
+    REQUIRE(prTextureCachePlay(cache, still, prTextureCacheAskEncoded(0), nullptr, &played) ==
+        PrTextureCacheState_Ready);
+    CHECK((prTextureFlags(played) & PrTextureFlag_Animates) == 0);
+    const PrTexture* realized = nullptr;
+    REQUIRE(prTextureCacheRealize(cache, still, prTextureCacheAskEncoded(0), &realized) == PrTextureCacheState_Ready);
+    CHECK((prTextureFlags(realized) & PrTextureFlag_Animates) == 0);
+    prTextureRelease(realized);
+    prTextureRelease(played);
+    prTextureCacheDestroy(cache);
+    prTextureSourceRelease(still);
     prGpuDeviceDestroy(device);
 }
 

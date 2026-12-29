@@ -13,8 +13,11 @@
 #include "pr/float_convert.h"
 #include "pr/html.h"
 #include "pr/html_forms.h"
+#include "pr/layout_query.h"
 #include "pr/mem.h"
 #include "pr/raw_array.h"
+#include "pr/search.h"
+#include "pr/sort.h"
 #include "pr/string_ops.h"
 #include "pr/time.h"
 #include "pr/url.h"
@@ -27,6 +30,7 @@
 #include "html/src/html_focus.h"
 #include "html/src/html_forms.h"
 #include "html/src/html_page.h"
+#include "html/src/html_pdf.h"
 
 namespace pr_impl {
 
@@ -56,6 +60,13 @@ struct Owned {
     const PrDomElement* element;
 };
 
+// A cell whose headers attribute names its header cells (html/#attr-tdth-headers), which the pass finds once every cell
+// has its node.
+struct HeadedCell {
+    PrSemanticNode node;
+    const PrDomElement* element;
+};
+
 struct StructurePass {
     PrSemanticTree* structure;
     PrCssPresentation* presentation;
@@ -66,6 +77,7 @@ struct StructurePass {
     PrRawString documentUrl;            // without its fragment
     RawArray<Owned> owned;
     RawArray<const PrDomElement*> walked;   // the owned elements already walked, each walked once
+    RawArray<HeadedCell> headed;
 };
 
 uint64_t keyOf(const PrDomNode* node) {
@@ -179,19 +191,22 @@ StructureRole explicitRole(PrStringView token, const PrDomElement* element) {
         {"term", StructureKind_Node, PrSemanticStructure_Lbl},
     };
     if (token == "heading") {
-        // A heading's level is its aria-level, or the rank of an h1 to h6, or 2 (wai-aria-1.2/#heading).
+        // A heading's level is its aria-level, an integer from 1, or the rank of an h1 to h6, or 2
+        // (wai-aria-1.2/#heading).
         uint32_t level = 2;
         PrDomTag tag = prDomElementTag(element);
         if (tag >= PrDomTag_H1 && tag <= PrDomTag_H6)
             level = uint32_t(tag - PrDomTag_H1) + 1;
         PrStringView value = prDomElementGetAttribute(element, "aria-level");
-        if (value.size == 1 && value.data[0] >= '1' && value.data[0] <= '9')
-            level = uint32_t(value.data[0] - '0');
-        level = level > 6 ? 6 : level;
-        return StructureRole{
-            StructureKind_Node, PrSemanticStructure(PrSemanticStructure_H1 + level - 1),
-            PrSemanticRole_Heading, uint8_t(level),
-        };
+        uint32_t given = 0;
+        size_t digits = 0;
+        for (; value.data != nullptr && digits < value.size && prAsciiIsDigit(value.data[digits]); ++digits) {
+            given = given * 10 + uint32_t(value.data[digits] - '0');
+            given = given > kPrSemanticMaxLevel ? kPrSemanticMaxLevel : given;
+        }
+        if (digits != 0 && digits == value.size && given != 0)
+            level = given;
+        return StructureRole{StructureKind_Node, PrSemanticStructure_Hn, PrSemanticRole_Heading, uint8_t(level)};
     }
     for (const Entry& entry : kRoles) {
         if (entry.name != token)
@@ -240,6 +255,17 @@ StructureRole inputRole(const PrDomElement* element) {
         default: break;
     }
     return StructureRole{StructureKind_Leaf, PrSemanticStructure_Form, role};
+}
+
+// Returns true if a table element holds the element, so that a cell, a row or a group of rows of it is a part of a
+// table, as HTML-AAM maps them, and not of no corresponding role (html-aam-1.0/#el-td).
+bool inTable(const PrDomElement* element) {
+    for (PrDomNode* up = prDomNodeParentNode(asNode(element)); up != nullptr; up = prDomNodeParentNode(up)) {
+        PrDomElement* ancestor = asElement(up);
+        if (ancestor != nullptr && isHtml(ancestor) && prDomElementTag(ancestor) == PrDomTag_Table)
+            return true;
+    }
+    return false;
 }
 
 // Returns the role of an HTML element that states none, as HTML-AAM maps it.
@@ -294,10 +320,7 @@ StructureRole implicitRole(const PrDomElement* element) {
         case PrDomTag_H5:
         case PrDomTag_H6: {
             uint8_t level = uint8_t(tag - PrDomTag_H1 + 1);
-            return StructureRole{
-                StructureKind_Node, PrSemanticStructure(PrSemanticStructure_H1 + level - 1),
-                PrSemanticRole_Heading, level,
-            };
+            return StructureRole{StructureKind_Node, PrSemanticStructure_Hn, PrSemanticRole_Heading, level};
         }
         case PrDomTag_Img:
         case PrDomTag_Svg:
@@ -313,12 +336,24 @@ StructureRole implicitRole(const PrDomElement* element) {
         case PrDomTag_Ruby: return generic(PrSemanticStructure_Ruby);
         case PrDomTag_Strong: return node(PrSemanticStructure_Strong, PrSemanticRole_Strong);
         case PrDomTag_Table: return node(PrSemanticStructure_Table, PrSemanticRole_Table);
-        case PrDomTag_Tbody: return node(PrSemanticStructure_TBody, PrSemanticRole_RowGroup);
-        case PrDomTag_Td: return node(PrSemanticStructure_TD, PrSemanticRole_Cell);
-        case PrDomTag_Tfoot: return node(PrSemanticStructure_TFoot, PrSemanticRole_RowGroup);
-        case PrDomTag_Th: return node(PrSemanticStructure_TH, PrSemanticRole_ColumnHeader);
-        case PrDomTag_Thead: return node(PrSemanticStructure_THead, PrSemanticRole_RowGroup);
-        case PrDomTag_Tr: return node(PrSemanticStructure_TR, PrSemanticRole_Row);
+        // The parts of a table outside one have no corresponding role, and their content is their parent's.
+        case PrDomTag_Tbody:
+        case PrDomTag_Td:
+        case PrDomTag_Tfoot:
+        case PrDomTag_Th:
+        case PrDomTag_Thead:
+        case PrDomTag_Tr: {
+            if (!inTable(element))
+                return StructureRole{StructureKind_Contents, PrSemanticStructure_Span};
+            switch (tag) {
+                case PrDomTag_Tbody: return node(PrSemanticStructure_TBody, PrSemanticRole_RowGroup);
+                case PrDomTag_Td: return node(PrSemanticStructure_TD, PrSemanticRole_Cell);
+                case PrDomTag_Tfoot: return node(PrSemanticStructure_TFoot, PrSemanticRole_RowGroup);
+                case PrDomTag_Th: return node(PrSemanticStructure_TH, PrSemanticRole_ColumnHeader);
+                case PrDomTag_Thead: return node(PrSemanticStructure_THead, PrSemanticRole_RowGroup);
+                default: return node(PrSemanticStructure_TR, PrSemanticRole_Row);
+            }
+        }
         // Form controls, which are PDF's form fields: a control whose content is its label holds it, and one that shows
         // a value of its own is a leaf.
         case PrDomTag_Button: return node(PrSemanticStructure_Form, PrSemanticRole_Button);
@@ -432,6 +467,20 @@ bool isBlockLevel(const PrDomElement* element) {
         default:
             return false;
     }
+}
+
+// Returns true if the element is block-level, or holds a block-level element through elements that are not: content
+// that a paragraph cannot hold, which splits the paragraph around it, as a block splits the inline box that holds it
+// (CSS2/visuren.html#anonymous-block-level).
+bool breaksParagraph(const PrDomElement* element) {
+    if (isBlockLevel(element))
+        return true;
+    for (PrDomNode* child = prDomNodeFirstChild(asNode(element)); child != nullptr; child = prDomNodeNextSibling(child)) {
+        const PrDomElement* inner = asElement(child);
+        if (inner != nullptr && breaksParagraph(inner))
+            return true;
+    }
+    return false;
 }
 
 // Returns true if content of the type holds paragraphs, so that text directly in it takes a paragraph of its own.
@@ -761,7 +810,7 @@ void textAlternative(NameComputation& c, const PrDomElement* element, NameStep s
     // Each element is consulted once, except that aria-labelledby may name the element whose name is computed, or one
     // that the computation passed through.
     if (!step.labelledBy || step.content) {
-        if (c.visited.find(element) != kArrayMissing)
+        if (c.visited.contains(element))
             return;
     }
     c.visited.push(element);
@@ -865,6 +914,25 @@ uint64_t firstTextKey(const StructurePass& pass, PrDomNode* node) {
     return 0;
 }
 
+// Returns the key of the first element that `ids`, a list of ids that whitespace separates, names, or zero if it names
+// none, as aria-controls and aria-activedescendant name the elements that an element relates to.
+uint64_t referencedKey(const StructurePass& pass, PrStringView ids) {
+    for (size_t at = 0; at < ids.size;) {
+        while (at < ids.size && prAsciiIsSpace(ids.data[at]))
+            ++at;
+        size_t start = at;
+        while (at < ids.size && !prAsciiIsSpace(ids.data[at]))
+            ++at;
+        if (at == start)
+            break;
+        PrDomElement* target =
+            prDomNodeGetElementById(prDomDocumentAsNode(pass.document), PrStringView{ids.data + start, at - start});
+        if (target != nullptr)
+            return keyOf(asNode(target));
+    }
+    return 0;
+}
+
 // Fills in what a node of the element's type carries beyond its content.
 void describe(StructurePass& pass, const PrDomElement* element, PrSemanticNodeDesc& desc, RawArray<char>& name,
         RawArray<char>& title, PrRawString& uri) {
@@ -877,15 +945,24 @@ void describe(StructurePass& pass, const PrDomElement* element, PrSemanticNodeDe
         while (hash < href.size && href.data[hash] != '#')
             ++hash;
         PrStringView base = prRawStringView(&pass.documentUrl);
+        desc.uri = href;
         if (hash < href.size && hash == base.size && prMemEquals(href.data, base.data, hash)) {
             PrStringView fragment{href.data + hash + 1, href.size - hash - 1};
             PrDomElement* target = prDomNodeGetElementById(prDomDocumentAsNode(pass.document), fragment);
             if (target != nullptr)
-                desc.destination = firstTextKey(pass, asNode(target));
-            if (desc.destination != 0)
-                prRawStringClear(&uri);
+                desc.destination.key = firstTextKey(pass, asNode(target));
+            if (desc.destination.key != 0) {
+                desc.destination.name = fragment;
+                desc.uri = PrStringView{};
+            }
         }
-        desc.uri = prRawStringView(&uri);
+    }
+    desc.controls = referencedKey(pass, prDomElementGetAttribute(element, "aria-controls"));
+    // aria-activedescendant names one element, which its value is the id of.
+    PrStringView active = prDomElementGetAttribute(element, "aria-activedescendant");
+    if (active.size != 0) {
+        PrDomElement* target = prDomNodeGetElementById(prDomDocumentAsNode(pass.document), active);
+        desc.activeDescendant = target != nullptr ? keyOf(asNode(target)) : 0;
     }
     nameOf(pass, element, name);
     if (name.count != 0)
@@ -895,7 +972,7 @@ void describe(StructurePass& pass, const PrDomElement* element, PrSemanticNodeDe
         if (expansion.data != nullptr)
             desc.expansion = expansion;
     }
-    if (prSemanticStructureHeadingLevel(type) != 0) {
+    if (type == PrSemanticStructure_Hn || type == PrSemanticStructure_H) {
         PrRawString text = prDomNodeTextContent(asNode(element));
         collapse(prRawStringView(&text), title);
         prRawStringReset(&text);
@@ -921,9 +998,8 @@ void describe(StructurePass& pass, const PrDomElement* element, PrSemanticNodeDe
     }
 }
 
-// Returns the element's bounds in the viewport, clipped to it, or empty if it shows none of itself there.
-PrRect viewportBounds(const StructurePass& pass, const PrDomElement* element) {
-    PrDomRect box = prCssElementGetBoundingClientRect(const_cast<PrDomElement*>(element));
+// Returns `box`, in CSS px of the viewport as painted, clipped to the viewport, or empty if none of it is there.
+PrRect inViewport(const StructurePass& pass, PrDomRect box) {
     double width = prHtmlWindowInnerWidth(pass.window);
     double height = prHtmlWindowInnerHeight(pass.window);
     double left = box.x > 0 ? box.x : 0;
@@ -933,6 +1009,52 @@ PrRect viewportBounds(const StructurePass& pass, const PrDomElement* element) {
     if (right <= left || bottom <= top)
         return PrRect{};
     return PrRect{float(left), float(top), float(right), float(bottom)};
+}
+
+// Returns the element's bounds in the viewport, clipped to it, or empty if it shows none of itself there.
+PrRect viewportBounds(const StructurePass& pass, const PrDomElement* element) {
+    return inViewport(pass, prCssElementGetBoundingClientRect(const_cast<PrDomElement*>(element)));
+}
+
+// Returns the bounds of a text's own boxes, its parts on lines, in the viewport, clipped to it, or empty if it shows
+// none of itself there. A paged view's boxes are where its pages show them.
+PrRect textBounds(const StructurePass& pass, PrDomNode* text) {
+    PrLayoutNode node = prCssPresentationLayoutNode(pass.presentation, text);
+    if (node == kPrLayoutNodeNone)
+        return PrRect{};
+    PrRect box = prLayoutRectToPx(
+        prLayoutNodeBounds(prCssPresentationTree(pass.presentation), node, PrLayoutCoordinates_Viewport));
+    PrDomRect rect{double(box.left), double(box.top), double(prRectWidth(box)), double(prRectHeight(box))};
+    return inViewport(pass, rect);
+}
+
+// Gives each node that the pass appended from `first` on without an element of its own, as a paragraph that gathers
+// inline content or a list item's body, the bounds of what it holds: its keys' and its descendants', so that it shows
+// where its content does.
+void boundContainers(PrSemanticTree* tree, PrSemanticNode first) {
+    uint32_t count = prSemanticTreeNodeCount(tree);
+    if (first >= count)
+        return;
+    RawArray<PrRect> held;
+    held.resizeZeroed(count - first);
+    // A node comes after its parent, so each node's content is gathered before its parent takes it.
+    for (PrSemanticNode node = count; node-- > first;) {
+        PrSemanticNodeDesc desc = prSemanticTreeNodeDesc(tree, node);
+        PrRect shown = prRectUnion(desc.bounds, held.data[node - first]);
+        for (uint32_t i = 0, items = prSemanticTreeItemCount(tree, node); i < items; ++i) {
+            PrSemanticItem item = prSemanticTreeItem(tree, node, i);
+            if (item.node == kPrSemanticNodeNone)
+                shown = prRectUnion(shown, item.bounds);
+        }
+        if (desc.key == 0 && prRectIsEmpty(desc.bounds) && !prRectIsEmpty(shown)) {
+            desc.bounds = shown;
+            prSemanticTreeNodeSetDesc(tree, node, &desc);
+        }
+        PrSemanticNode parent = prSemanticTreeNodeParent(tree, node);
+        if (parent != kPrSemanticNodeNone && parent >= first)
+            held.data[parent - first] = prRectUnion(held.data[parent - first], shown);
+    }
+    held.reset();
 }
 
 // Gives the node of `element` what a user finds of it beside its structure: its key, the states that the element and
@@ -983,6 +1105,8 @@ void describeState(const StructurePass& pass, const PrDomElement* element, PrSem
     }
     if (attributeIs(element, "aria-modal", "true"))
         states |= PrSemanticStateFlag_Modal;
+    if (attributeIs(element, "aria-orientation", "vertical"))
+        states |= PrSemanticStateFlag_Vertical;
     if (attributeIs(element, "aria-busy", "true"))
         states |= PrSemanticStateFlag_Busy;
 
@@ -1038,11 +1162,51 @@ void describeState(const StructurePass& pass, const PrDomElement* element, PrSem
         value = prHtmlSelectElementValue(select);
     if (!prRawStringIsNull(&value))
         desc.value = prRawStringView(&value);
+    // A text control's placeholder, or else aria-placeholder (html-aam-1.0/#att-placeholder).
+    bool hinted = area != nullptr || (input != nullptr && (typedInput(type) || type == PrDomInputType_Number));
+    PrStringView placeholder = hinted ? prDomElementGetAttribute(element, "placeholder") : PrStringView{};
+    if (placeholder.data == nullptr)
+        placeholder = prDomElementGetAttribute(element, "aria-placeholder");
+    desc.placeholder = placeholder;
     if (input != nullptr || area != nullptr) {
         if (!ranged && (textual || area != nullptr) && !domElementReadWrite(element))
             states |= PrSemanticStateFlag_ReadOnly;
     }
     desc.states = states;
+
+    // aria-sort's token is the order of a header cell's column or row. Another value, or none, leaves it unsorted.
+    if (desc.role == PrSemanticRole_ColumnHeader || desc.role == PrSemanticRole_RowHeader) {
+        PrStringView sort = prDomElementGetAttribute(element, "aria-sort");
+        for (uint8_t order = PrSemanticSort_Ascending; sort.size != 0 && order < PrSemanticSort_Count; ++order) {
+            if (prAsciiEqualsFold(sort, prSemanticSortName(order)))
+                desc.sort = order;
+        }
+    }
+
+    // aria-haspopup's token is the kind of popup that the element opens, true says a menu, and false says none. Any
+    // other value leaves the role's own: a combobox opens a listbox, and any other role none.
+    if (desc.role == PrSemanticRole_Combobox)
+        desc.popup = PrSemanticPopup_Listbox;
+    PrStringView popup = prDomElementGetAttribute(element, "aria-haspopup");
+    if (prAsciiEqualsFold(popup, "false"))
+        desc.popup = PrSemanticPopup_None;
+    if (prAsciiEqualsFold(popup, "true"))
+        desc.popup = PrSemanticPopup_Menu;
+    for (uint8_t kind = PrSemanticPopup_Menu; popup.size != 0 && kind < PrSemanticPopup_Count; ++kind) {
+        if (prAsciiEqualsFold(popup, prSemanticPopupName(kind)))
+            desc.popup = kind;
+    }
+
+    // aria-current's token is the kind of item that the element is the current one of. False and the empty value say
+    // that it is not, and any value that is no token says that it is, of no kind more specific.
+    PrStringView current = prDomElementGetAttribute(element, "aria-current");
+    if (current.size != 0 && !prAsciiEqualsFold(current, "false")) {
+        desc.current = PrSemanticCurrent_True;
+        for (uint8_t kind = PrSemanticCurrent_Page; kind < PrSemanticCurrent_Count; ++kind) {
+            if (prAsciiEqualsFold(current, prSemanticCurrentName(kind)))
+                desc.current = kind;
+        }
+    }
 
     // The actions of the node's role.
     PrSemanticActionFlags actions = 0;
@@ -1099,13 +1263,13 @@ PrDomElement* PR_NULLABLE elementOfKey(PrDomNode* node, uint64_t key) {
 }
 
 // Dispatches an event that the act made to the view, as the system delivers its input, at `time`.
-void dispatch(PrHtmlView* view, PrAppEvent event, double time) {
+void dispatch(PrHtmlView* view, PrAppEvent event, PrClockTime time) {
     event.time = time;
     prHtmlViewEvent(view, &event);
 }
 
 // Dispatches the press and release of `key` with `modifiers`.
-void dispatchKey(PrHtmlView* view, PrAppKey key, PrAppModifierFlags modifiers, double time) {
+void dispatchKey(PrHtmlView* view, PrAppKey key, PrAppModifierFlags modifiers, PrClockTime time) {
     PrAppEvent down{.kind = PrAppEventKind_KeyDown, .modifiers = modifiers};
     down.keyboard = PrAppKeyboardEvent{.key = key};
     dispatch(view, down, time);
@@ -1115,7 +1279,7 @@ void dispatchKey(PrHtmlView* view, PrAppKey key, PrAppModifierFlags modifiers, d
 }
 
 // Types `text` a character at a time, each as a key that goes down, types it and comes up, as a keyboard does.
-void dispatchText(PrHtmlView* view, PrStringView text, double time) {
+void dispatchText(PrHtmlView* view, PrStringView text, PrClockTime time) {
     for (size_t at = 0; at < text.size;) {
         uint32_t codePoint = 0;
         uint32_t length = prWtf8Decode(text, at, &codePoint);
@@ -1134,7 +1298,7 @@ void dispatchText(PrHtmlView* view, PrStringView text, double time) {
 }
 
 // Dispatches a primary press and release at `position`, after a move there.
-void dispatchPress(PrHtmlView* view, PrVec2 position, double time) {
+void dispatchPress(PrHtmlView* view, PrVec2 position, PrClockTime time) {
     auto pointer = [&](PrAppEventKind kind, uint32_t clicks) {
         PrAppEvent event{.kind = kind};
         event.pointer = PrAppPointerEvent{
@@ -1179,6 +1343,20 @@ PrSemanticNode paragraphOf(StructurePass& pass, PrSemanticNode parent, PrSemanti
     return *slot;
 }
 
+// Appends a text node to `target` as a key whose text is its data, unless it shows nothing.
+void appendText(StructurePass& pass, PrDomNode* child, PrSemanticNode target) {
+    PrDomCharacterData* text = prDomCharacterDataQuery(prDomNodeAsEventTarget(child));
+    if (text == nullptr)
+        return;
+    if (pass.presentation != nullptr && prCssPresentationLayoutNode(pass.presentation, child) == kPrLayoutNodeNone)
+        return;
+    // Text shows where its own boxes do.
+    PrRect bounds{};
+    if ((pass.flags & PrHtmlSemanticsFlag_Bounds) != 0 && pass.presentation != nullptr)
+        bounds = textBounds(pass, child);
+    prSemanticTreeAppendKey(pass.structure, target, keyOf(child), prDomCharacterDataData(text), kPrSemanticPageNone, bounds);
+}
+
 // Appends the content of `node`'s children, then of the elements that it owns, to `parent`. Text and inline content
 // directly in a node that holds paragraphs is gathered into a paragraph, which starts when its first content does. The
 // paragraph is in `shared` for the content of an element that adds no node of its own, so that it continues past the
@@ -1193,26 +1371,18 @@ void walkChildren(StructurePass& pass, PrDomNode* node, PrSemanticNode parent, P
     auto walkOne = [&](PrDomNode* child) {
         PrDomNodeType type = prDomNodeType(child);
         if (type == PrDomNodeType_Text) {
-            PrDomCharacterData* text = prDomCharacterDataQuery(prDomNodeAsEventTarget(child));
-            if (text == nullptr)
-                return;
-            if (pass.presentation != nullptr &&
-                    prCssPresentationLayoutNode(pass.presentation, child) == kPrLayoutNodeNone)
-                return;
             // White space between words belongs to their paragraph, and white space alone starts none.
-            if (isBlank(prDomCharacterDataData(text)) && grouping && paragraph == kPrSemanticNodeNone)
+            PrDomCharacterData* text = prDomCharacterDataQuery(prDomNodeAsEventTarget(child));
+            bool blank = text != nullptr && isBlank(prDomCharacterDataData(text));
+            if (blank && grouping && paragraph == kPrSemanticNodeNone)
                 return;
-            // Text shows where its element does.
-            PrRect bounds{};
-            if ((pass.flags & PrHtmlSemanticsFlag_Bounds) != 0 && asElement(node) != nullptr)
-                bounds = viewportBounds(pass, asElement(node));
-            prSemanticTreeAppendKey(pass.structure, target(), keyOf(child), prDomCharacterDataData(text), bounds);
+            appendText(pass, child, target());
             return;
         }
         PrDomElement* element = asElement(child);
         if (element == nullptr || isOwned(pass, element))
             return;
-        if (isBlockLevel(element)) {
+        if (breaksParagraph(element)) {
             paragraph = kPrSemanticNodeNone;
             walkElement(pass, element, parent, language, nullptr);
             paragraph = kPrSemanticNodeNone;
@@ -1229,13 +1399,67 @@ void walkChildren(StructurePass& pass, PrDomNode* node, PrSemanticNode parent, P
         walkOne(child);
     PrDomElement* owner = asElement(node);
     for (uint32_t i = 0; owner != nullptr && i < pass.owned.count; ++i) {
-        if (pass.owned.data[i].owner != owner || pass.walked.find(pass.owned.data[i].element) != kArrayMissing)
+        if (pass.owned.data[i].owner != owner || pass.walked.contains(pass.owned.data[i].element))
             continue;
         pass.walked.push(pass.owned.data[i].element);
         PrDomElement* owned = const_cast<PrDomElement*>(pass.owned.data[i].element);
-        if (isBlockLevel(owned))
+        if (breaksParagraph(owned))
             paragraph = kPrSemanticNodeNone;
-        walkElement(pass, owned, parent, language, isBlockLevel(owned) || !grouping ? nullptr : &paragraph);
+        walkElement(pass, owned, parent, language, breaksParagraph(owned) || !grouping ? nullptr : &paragraph);
+    }
+}
+
+// Appends the content of a ruby element to `ruby`, which `parent` holds, as PDF's ruby structure holds it (ISO 32000-2,
+// 14.8.4.7.4, and ISO 14289-2, 8.2.5.23): each base text and its annotation in a ruby of their own, the base in an RB,
+// as an rb element is, and the annotation in its RT, between the RP of its parentheses if it has them. A ruby element
+// of HTML pairs each run of its base with the rt element that follows it (html/#the-ruby-element), so a run that
+// follows an annotation starts the next Ruby, beside `ruby` in `parent`. A base's further annotations, which HTML shows
+// as further levels of it, join its RT, since a Ruby has one. White space alone is no base.
+void walkRuby(StructurePass& pass, const PrDomElement* element, PrSemanticNode parent, PrSemanticNode ruby,
+        PrStringView language) {
+    PrSemanticNodeDesc rubyDesc = prSemanticTreeNodeDesc(pass.structure, ruby);
+    rubyDesc.language = {};
+    PrSemanticNode base = kPrSemanticNodeNone;
+    PrSemanticNode annotation = kPrSemanticNodeNone;
+    bool annotated = false;
+    for (PrDomNode* child = prDomNodeFirstChild(asNode(element)); child != nullptr; child = prDomNodeNextSibling(child)) {
+        PrDomElement* childElement = asElement(child);
+        PrDomTag tag = childElement != nullptr && isHtml(childElement) ? prDomElementTag(childElement) : PrDomTag_Count;
+        if (tag == PrDomTag_Rt && annotated && !isHidden(pass, childElement)) {
+            walkChildren(pass, child, annotation, language);
+            continue;
+        }
+        if (tag == PrDomTag_Rt || tag == PrDomTag_Rp) {
+            uint32_t before = prSemanticTreeItemCount(pass.structure, ruby);
+            walkElement(pass, childElement, ruby, language, nullptr);
+            if (tag == PrDomTag_Rt && prSemanticTreeItemCount(pass.structure, ruby) != before) {
+                annotation = prSemanticTreeItem(pass.structure, ruby, before).node;
+                annotated = annotation != kPrSemanticNodeNone;
+            }
+            continue;
+        }
+        PrDomCharacterData* text = prDomCharacterDataQuery(prDomNodeAsEventTarget(child));
+        if (text != nullptr && isBlank(prDomCharacterDataData(text)))
+            continue;
+        if (text == nullptr && (childElement == nullptr || isOwned(pass, childElement) || isHidden(pass, childElement)))
+            continue;
+        if (annotated) {
+            ruby = prSemanticTreeAppendNode(pass.structure, parent, &rubyDesc);
+            base = kPrSemanticNodeNone;
+            annotated = false;
+        }
+        if (tag == PrDomTag_Rb) {
+            walkElement(pass, childElement, ruby, language, nullptr);
+            continue;
+        }
+        if (base == kPrSemanticNodeNone) {
+            PrSemanticNodeDesc desc = describedAs(PrSemanticRole_Generic, PrSemanticStructure_RB);
+            base = prSemanticTreeAppendNode(pass.structure, ruby, &desc);
+        }
+        if (text != nullptr)
+            appendText(pass, child, base);
+        else
+            walkElement(pass, childElement, base, language, nullptr);
     }
 }
 
@@ -1276,7 +1500,7 @@ void walkElement(StructurePass& pass, const PrDomElement* element, PrSemanticNod
             if (paragraph != nullptr)
                 parent = paragraphOf(pass, parent, paragraph);
             PrSemanticNode leaf = prSemanticTreeAppendNode(pass.structure, parent, &desc);
-            prSemanticTreeAppendKey(pass.structure, leaf, keyOf(asNode(element)), {}, desc.bounds);
+            prSemanticTreeAppendKey(pass.structure, leaf, keyOf(asNode(element)), {}, kPrSemanticPageNone, desc.bounds);
         }
         name.reset();
         title.reset();
@@ -1289,15 +1513,65 @@ void walkElement(StructurePass& pass, const PrDomElement* element, PrSemanticNod
     title.reset();
     prRawStringReset(&uri);
     prRawStringReset(&value);
-    // A list item's content is its body, beside the marker, which is generated content and an artifact.
     PrDomTag tag = prDomElementTag(element);
+    bool cell = role.type == PrSemanticStructure_TD || role.type == PrSemanticStructure_TH;
+    if (cell && isHtml(element) && prDomElementGetAttribute(element, "headers").data != nullptr)
+        pass.headed.push(HeadedCell{node, element});
+    // A list item's content is its body, beside the marker, which is generated content and an artifact.
     if (role.type == PrSemanticStructure_LI) {
         bool term = tag == PrDomTag_Dt && isHtml(element);
         PrSemanticNodeDesc body =
             describedAs(PrSemanticRole_Generic, term ? PrSemanticStructure_Lbl : PrSemanticStructure_LBody);
         node = prSemanticTreeAppendNode(pass.structure, node, &body);
     }
+    if (role.type == PrSemanticStructure_Ruby && isHtml(element)) {
+        walkRuby(pass, element, parent, node, inherited);
+        return;
+    }
     walkChildren(pass, asNode(element), node, inherited);
+}
+
+// Gives each cell that names its header cells by its headers attribute those of them that the pass appended from
+// `first` on as header cells, in the attribute's order (html/#attr-tdth-headers). An ID that names no header cell, or
+// one that is not in the tree, names none.
+void assignHeaders(StructurePass& pass, PrSemanticNode first) {
+    if (pass.headed.count == 0)
+        return;
+    struct Keyed {
+        uint64_t key;
+        PrSemanticNode node;
+    };
+    RawArray<Keyed> headerCells;
+    for (PrSemanticNode node = first; node < prSemanticTreeNodeCount(pass.structure); ++node) {
+        PrSemanticNodeDesc desc = prSemanticTreeNodeDesc(pass.structure, node);
+        if (desc.key != 0 && desc.structure == PrSemanticStructure_TH)
+            headerCells.push(Keyed{desc.key, node});
+    }
+    sortItems(headerCells.span(), [](const Keyed& a, const Keyed& b) { return a.key < b.key; });
+    RawArray<PrSemanticNode> headers;
+    for (const HeadedCell& cell : pass.headed) {
+        headers.clear();
+        PrStringView ids = prDomElementGetAttribute(cell.element, "headers");
+        for (size_t at = 0; at < ids.size;) {
+            while (at < ids.size && prAsciiIsSpace(ids.data[at]))
+                ++at;
+            size_t start = at;
+            while (at < ids.size && !prAsciiIsSpace(ids.data[at]))
+                ++at;
+            if (at == start)
+                break;
+            PrDomElement* named = prDomNodeGetElementById(prDomDocumentAsNode(pass.document),
+                PrStringView{ids.data + start, at - start});
+            uint64_t key = named != nullptr ? keyOf(asNode(named)) : 0;
+            uint32_t found = partitionPoint(0, headerCells.count, [&](uint32_t i) { return headerCells.data[i].key < key; });
+            if (key != 0 && found < headerCells.count && headerCells.data[found].key == key &&
+                    headerCells.data[found].node != cell.node)
+                headers.push(headerCells.data[found].node);
+        }
+        prSemanticTreeNodeSetHeaders(pass.structure, cell.node, headers.data, headers.count);
+    }
+    headers.reset();
+    headerCells.reset();
 }
 
 // Collects the elements that aria-owns attributes name, each owned by the first element that names it.
@@ -1348,11 +1622,48 @@ void appendMarginLinks(StructurePass& pass, PrSemanticNode parent) {
             describe(pass, link.link, desc, name, title, uri);
             node = prSemanticTreeAppendNode(pass.structure, parent, &desc);
         }
-        prSemanticTreeAppendKey(pass.structure, node, link.key, {}, PrRect{});
+        prSemanticTreeAppendKey(pass.structure, node, link.key, {}, kPrSemanticPageNone, PrRect{});
     }
     prRawStringReset(&uri);
     name.reset();
     title.reset();
+}
+
+// Appends the semantics of a PDF viewer document, whose tree is `pdf`, to `parent`: a document whose key is the body's,
+// which is the scope of the PDF's keys, and below it the PDF's tree, each page placed where its embed shows it. The
+// pages that show in the viewport are read, and the others keep what was read of them.
+void appendPdf(StructurePass& pass, PrSemanticNode parent, PrSemanticTree* pdf) {
+    PrDomElement* body = prDomDocumentBody(pass.document);
+    PrSemanticNodeDesc root = prSemanticTreeNodeDesc(pdf, kPrSemanticRoot);
+    PrSemanticNodeDesc desc = prSemanticNodeDescDefault(PrSemanticRole_Document);
+    desc.name = root.name;
+    desc.language = root.language;
+    desc.key = body != nullptr ? keyOf(asNode(body)) : 0;
+    bool bounded = (pass.flags & PrHtmlSemanticsFlag_Bounds) != 0;
+    if (bounded && body != nullptr)
+        desc.bounds = viewportBounds(pass, body);
+    PrSemanticNode node = prSemanticTreeAppendNode(pass.structure, parent, &desc);
+    uint32_t pages = prSemanticTreePageCount(pdf);
+    RawArray<PrSemanticPlacement> placements;
+    for (uint32_t i = 0; i < pages; ++i) {
+        PrVec2 extent{};
+        PrDomElement* embed = htmlPdfPageElement(pass.window, i, &extent);
+        PrSemanticPlacement placement{.offset = {}, .scale = 1, .clip = PrRect{}};
+        if (embed != nullptr && extent.x > 0) {
+            PrDomRect box = prCssElementGetBoundingClientRect(embed);
+            PrRect shown = inViewport(pass, box);
+            if (!prRectIsEmpty(shown))
+                prSemanticTreeReadPage(pdf, i + 1);
+            placement.offset = PrVec2{float(box.x), float(box.y)};
+            placement.scale = float(box.width / double(extent.x));
+            placement.clip = bounded ? shown : PrRect{};
+        }
+        placements.push(placement);
+    }
+    if (pages == 0)
+        placements.push(PrSemanticPlacement{.offset = {}, .scale = 1, .clip = PrRect{}});
+    prSemanticTreeAppendTree(pass.structure, node, pdf, placements.data, placements.count);
+    placements.reset();
 }
 
 } // namespace
@@ -1377,25 +1688,35 @@ void prHtmlSemanticsAppend(PrHtmlPage* page, PrSemanticTree* tree, PrSemanticNod
     pass.documentUrl = prRawStringCopy(PrStringView{view.data, hash});
     prRawStringReset(&url);
     PrDomElement* root = prDomDocumentElement(pass.document);
-    if (root != nullptr) {
+    PrSemanticTree* pdf = htmlPdfSemantics(pass.window);
+    if (pdf != nullptr) {
+        appendPdf(pass, parent, pdf);
+    } else if (root != nullptr) {
         collectOwned(pass, prDomDocumentAsNode(pass.document));
-        PrStringView language = prDomElementGetAttribute(root, "lang");
-        if (language.data != nullptr && language.size != 0) {
+        // The document's language is its root's (html/#language): the one that the root declares, or else the
+        // document's default, which a content-language pragma or the Content-Language header gives.
+        PrStringView language = domElementLanguage(root);
+        if (language.size != 0) {
             PrSemanticNodeDesc desc = prSemanticTreeNodeDesc(tree, parent);
             desc.language = language;
             prSemanticTreeNodeSetDesc(tree, parent, &desc);
         }
         PrStringView inherited = language.data != nullptr ? language : PrStringView{};
+        PrSemanticNode first = prSemanticTreeNodeCount(tree);
         walkChildren(pass, asNode(root), parent, inherited);
         appendMarginLinks(pass, parent);
+        assignHeaders(pass, first);
+        if ((flags & PrHtmlSemanticsFlag_Bounds) != 0)
+            boundContainers(tree, first);
     }
     prRawStringReset(&pass.documentUrl);
     pass.owned.reset();
     pass.walked.reset();
+    pass.headed.reset();
 }
 
 bool prHtmlSemanticsAct(PrHtmlPage* page, PrHtmlView* view, uint64_t key, PrSemanticActionFlags action, PrStringView value,
-        double time) {
+        PrClockTime time) {
     PrDomDocument* document = prHtmlWindowDocument(prHtmlPageWindow(page));
     PrDomElement* element = key != 0 ? elementOfKey(prDomDocumentAsNode(document), key) : nullptr;
     if (element == nullptr || domElementDisabled(element))

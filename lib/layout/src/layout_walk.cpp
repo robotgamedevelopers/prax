@@ -139,8 +139,7 @@ PrDMatrix3 layoutBoxPlane(const LayoutTree* tree, const LayoutFragment* fragment
     return layoutPlaneHomography(map, offset);
 }
 
-bool layoutEllipsisShows(const LayoutTree* tree, LayoutNodeIndex node) {
-    LayoutNodeIndex block = layoutTextContainer(tree, node);
+bool layoutEllipsisShows(const LayoutTree* tree, LayoutNodeIndex block) {
     if (block == kPrLayoutNodeNone)
         return true;
     if (layoutTreeNode(tree, block).scroll.x != kLayoutUnitZero)
@@ -168,7 +167,7 @@ bool layoutFragmentPaintsWhole(const LayoutTree* tree, const LayoutFragment* fra
 }
 
 const PrLayoutBoxStyle* PR_NULLABLE layoutOverflowBox(const LayoutTree* tree, const LayoutFragment* fragment) {
-    if (fragment->node == kPrLayoutNodeNone || layoutTreeNode(tree, fragment->node).parent == kPrLayoutNodeNone ||
+    if (fragment->node == kPrLayoutNodeNone || layoutIsDocumentRoot(tree, fragment->node) ||
             fragment->kind != LayoutFragmentKind_Box)
         return nullptr;
     return &layoutBoxStyle(tree->styles, layoutTreeNode(tree, fragment->node).style);
@@ -197,6 +196,16 @@ PrLayoutRect layoutScrollClip(const LayoutTree* tree, const LayoutFragment* frag
     if (layoutFragmentClipped(tree, fragment))
         clip = layoutRectIntersect(clip, layoutClipRect(tree, fragment->node, layoutRectAt(corner, fragment->extent)));
     return clip;
+}
+
+PrLayoutRect layoutScrollClipLaid(const LayoutTree* tree, const LayoutFragment* fragment, PrLayoutRect port) {
+    PrLayoutRect clip = kLayoutClipNone;
+    if (!layoutFragmentClipped(tree, fragment))
+        return clip;
+    const PrLayoutBoxStyle& box = layoutBoxStyle(tree->styles, layoutTreeNode(tree, fragment->node).style);
+    PrLayoutRect inner = layoutPaddingBox(tree, fragment, box);
+    PrLayoutVec corner{port.left - inner.left, port.top - inner.top};
+    return layoutClipRect(tree, fragment->node, layoutRectAt(corner, fragment->extent));
 }
 
 PrLayoutVec layoutViewportScroll(const LayoutTree* tree, const LayoutFragment* viewport) {
@@ -247,18 +256,21 @@ bool layoutInOwningInline(const LayoutTree* tree, LayoutNodeIndex node) {
     return false;
 }
 
-void layoutContainerChain(const LayoutTree* tree, LayoutNodeIndex container, RawArray<LayoutNodeIndex>& out) {
-    if (container == kLayoutContainerOutside)
+void layoutContainerChain(const LayoutTree* tree, LayoutContainerAt at, RawArray<LayoutContainerAt>& out) {
+    if (at.container == kLayoutContainerOutside)
         return;
-    if (container == kLayoutContainerViewport) {
-        out.push(kLayoutContainerViewport);
+    if (at.container == kLayoutContainerViewport) {
+        out.push(LayoutContainerAt{kLayoutContainerViewport, 0});
         return;
     }
-    if (layoutContainerIsSticky(container))
-        layoutContainerChain(tree, layoutStickyOuterContainer(tree, layoutContainerBox(container)), out);
+    LayoutNodeIndex box = layoutContainerBox(at.container);
+    if (layoutContainerIsSticky(at.container))
+        layoutContainerChain(tree, layoutStickyOuterContainer(tree, box, at.piece), out);
+    else if (layoutContainerIsFloats(at.container) && layoutNodeClips(tree, box))
+        layoutContainerChain(tree, LayoutContainerAt{box, at.piece}, out);
     else
-        layoutContainerChain(tree, layoutBoxPositioned(tree, container).container, out);
-    out.push(container);
+        layoutContainerChain(tree, layoutBoxContainerAt(tree, box, at.piece), out);
+    out.push(at);
 }
 
 } // namespace pr_impl

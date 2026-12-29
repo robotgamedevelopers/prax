@@ -21,8 +21,8 @@ namespace {
 
 // How long a frame waits for Present's notice of the refresh before it runs anyway, as for a window that the compositor
 // does not show, and the period of the frames that nothing paces.
-constexpr double kPresentTimeout = 0.1;
-constexpr double kFallbackPeriod = 1.0 / 60.0;
+constexpr double kPresentTimeout = 100;
+constexpr double kFallbackPeriod = 1000.0 / 60.0;
 
 // The title bar of a custom title bar, in logical pixels, where the program draws the window's buttons.
 constexpr float kCustomTitleBarHeight = 32;
@@ -177,7 +177,7 @@ void changeState(X11Window* window, bool add, xcb_atom_t first, xcb_atom_t secon
 }
 
 // The parameters of the window's frame now.
-PrAppFrame frameAt(X11Window* window, double now) {
+PrAppFrame frameAt(X11Window* window, PrClockTime now) {
     X11App* app = appOf(window);
     PrAppFrame frame{};
     frame.time = now;
@@ -199,7 +199,7 @@ void scheduleFrame(X11Window* window) {
     X11App* app = appOf(window);
     if (!window->shown || !window->frameRequested)
         return;
-    double now = appLinuxSecondsNow();
+    PrClockTime now = appLinuxNow();
     if (app->present && window->mapped && hasWindow(window)) {
         if (!window->presentPending) {
             xcb_present_notify_msc(app->connection, window->window, uint32_t(window->serial), window->msc + 1, 0, 0);
@@ -208,9 +208,9 @@ void scheduleFrame(X11Window* window) {
         }
         return;
     }
-    if (window->fallbackAt == 0) {
-        double next = window->lastFrame + kFallbackPeriod;
-        window->fallbackAt = next > now ? next : now;
+    if (prClockTimeIsNone(window->fallbackAt)) {
+        bool early = window->framed && window->lastFrame + kFallbackPeriod > now;
+        window->fallbackAt = early ? window->lastFrame + kFallbackPeriod : now;
     }
 }
 
@@ -262,7 +262,7 @@ void placePopup(X11Window* window) {
     PrRect work = prRectAt(PrVec2{float(workX - originX) / scale, float(workY - originY) / scale},
         PrVec2{float(workWidth) / scale, float(workHeight) / scale});
     PrVec2 extent{float(window->width) / scale, float(window->height) / scale};
-    PrRect placed = prAppPopupRect(&window->popup, extent, work, PrAppLayoutDirection_LeftToRight);
+    PrRect placed = prAppPopupRect(window->popup, extent, work);
     int32_t x = originX + int32_t(placed.left * scale);
     int32_t y = originY + int32_t(placed.top * scale);
     uint32_t width = devicePixels(placed.right - placed.left, scale);
@@ -639,7 +639,7 @@ void requestUnpacedFrame(PrAppWindow* base) {
     if (!appOf(window)->running)
         return;
     window->frameRequested = true;
-    window->fallbackAt = appLinuxSecondsNow();
+    window->fallbackAt = appLinuxNow();
 }
 
 // Reads _NET_WM_STATE, which the window manager keeps, into the window's state.
@@ -856,7 +856,7 @@ void x11WindowDestroy(PrAppWindow* base) {
 }
 
 PrAppFrame x11FrameState(PrAppWindow* base) {
-    return frameAt(windowOf(base), appLinuxSecondsNow());
+    return frameAt(windowOf(base), appLinuxNow());
 }
 
 void x11RequestFrame(PrAppWindow* base) {
@@ -939,20 +939,21 @@ void x11SetHidden(PrApp* base, bool hidden) {
 }
 
 void x11RunDueFrames(X11App* app) {
-    double now = appLinuxSecondsNow();
+    PrClockTime now = appLinuxNow();
     RawArray<X11Window*> due;
     RawArray<uint64_t> serials;
     for (uint32_t i = 0; i < app->windows.count; ++i) {
         X11Window* window = static_cast<X11Window*>(app->windows.data[i]);
         if (appLinuxWindowFrameAtDue(window, now)) {
-            window->frameAt = 0;
+            window->frameAt = prClockTimeNone();
             x11RequestFrame(window);
         }
         if (!window->frameRequested || !window->shown)
             continue;
         bool timedOut = window->presentPending && now >= window->presentSince + kPresentTimeout;
-        bool fallback = window->fallbackAt != 0 && now >= window->fallbackAt;
-        bool refreshed = !window->presentPending && window->fallbackAt == 0 && window->mapped && app->present;
+        bool fallback = !prClockTimeIsNone(window->fallbackAt) && now >= window->fallbackAt;
+        bool refreshed = !window->presentPending && !fallback && prClockTimeIsNone(window->fallbackAt) &&
+            window->mapped && app->present;
         if (timedOut)
             window->presentPending = false;
         if (timedOut || fallback || refreshed) {
@@ -964,8 +965,8 @@ void x11RunDueFrames(X11App* app) {
         X11Window* window = due.data[i];
         if (!appLinuxWindowIsOpen(app, window, serials.data[i]))
             continue;
-        window->fallbackAt = 0;
-        appLinuxWindowRunFrame(window, frameAt(window, appLinuxSecondsNow()));
+        window->fallbackAt = prClockTimeNone();
+        appLinuxWindowRunFrame(window, frameAt(window, appLinuxNow()));
     }
     due.reset();
     serials.reset();
@@ -974,12 +975,9 @@ void x11RunDueFrames(X11App* app) {
         scheduleFrame(static_cast<X11Window*>(app->windows.data[i]));
 }
 
-double x11FrameDeadline(const X11App* app) {
-    double deadline = -1;
-    auto earliest = [&](double time) {
-        if (time > 0 && (deadline < 0 || time < deadline))
-            deadline = time;
-    };
+PrClockTime x11FrameDeadline(const X11App* app) {
+    PrClockTime deadline = prClockTimeNone();
+    auto earliest = [&](PrClockTime time) { deadline = prClockTimeEarliest(deadline, time); };
     for (uint32_t i = 0; i < app->windows.count; ++i) {
         const X11Window* window = static_cast<const X11Window*>(app->windows.data[i]);
         earliest(window->frameAt);
@@ -1024,8 +1022,8 @@ void x11ConfigureNotify(X11App* app, const xcb_configure_notify_event_t* event) 
     window->height = event->height;
     // A resize runs a frame at the new extent at once, so that the content follows the window.
     if (window->shown && app->running && !app->inCallback) {
-        window->fallbackAt = 0;
-        appLinuxWindowRunFrame(window, frameAt(window, appLinuxSecondsNow()));
+        window->fallbackAt = prClockTimeNone();
+        appLinuxWindowRunFrame(window, frameAt(window, appLinuxNow()));
     } else {
         x11RequestFrame(window);
     }
@@ -1077,7 +1075,7 @@ void x11ClientMessage(X11App* app, const xcb_client_message_event_t* event) {
         return;
     PrAppEvent close{};
     close.kind = PrAppEventKind_CloseRequested;
-    close.time = appLinuxSecondsNow();
+    close.time = appLinuxNow();
     appLinuxDeliver(window, close);
 }
 

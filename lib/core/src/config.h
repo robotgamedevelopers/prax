@@ -32,8 +32,14 @@
 #if defined(PR_PLATFORM_FAIL) != defined(PR_PLATFORM_CRASH_HANDLER)
 #error "PR_PLATFORM_FAIL and PR_PLATFORM_CRASH_HANDLER are defined together or not at all"
 #endif
+#if defined(PR_PLATFORM_STACK_TRACE_WRITE) != defined(PR_PLATFORM_STACK_TRACE_WRITE_THREADS)
+#error "PR_PLATFORM_STACK_TRACE_WRITE and PR_PLATFORM_STACK_TRACE_WRITE_THREADS are defined together or not at all"
+#endif
 #if defined(PR_PLATFORM_THREAD_START) != defined(PR_PLATFORM_THREAD_JOIN)
 #error "PR_PLATFORM_THREAD_START and PR_PLATFORM_THREAD_JOIN are defined together or not at all"
+#endif
+#if defined(PR_PLATFORM_THREAD_START) != defined(PR_PLATFORM_THREAD_DETACH)
+#error "PR_PLATFORM_THREAD_START and PR_PLATFORM_THREAD_DETACH are defined together or not at all"
 #endif
 #if defined(PR_PLATFORM_THREAD_START) != defined(PR_PLATFORM_THREAD_HARDWARE_COUNT)
 #error "PR_PLATFORM_THREAD_START and PR_PLATFORM_THREAD_HARDWARE_COUNT are defined together or not at all"
@@ -74,47 +80,8 @@
 #if defined(PR_PLATFORM_THREAD_START) != defined(PR_PLATFORM_CONDITION_BROADCAST)
 #error "PR_PLATFORM_THREAD_START and PR_PLATFORM_CONDITION_BROADCAST are defined together or not at all"
 #endif
-#if defined(PR_PLATFORM_FILE_OPEN) != defined(PR_PLATFORM_FILE_INFO)
-#error "PR_PLATFORM_FILE_OPEN and PR_PLATFORM_FILE_INFO are defined together or not at all"
-#endif
-#if defined(PR_PLATFORM_FILE_OPEN) != defined(PR_PLATFORM_FILE_SAME)
-#error "PR_PLATFORM_FILE_OPEN and PR_PLATFORM_FILE_SAME are defined together or not at all"
-#endif
-#if defined(PR_PLATFORM_FILE_OPEN) != defined(PR_PLATFORM_FILE_EACH_ENTRY)
-#error "PR_PLATFORM_FILE_OPEN and PR_PLATFORM_FILE_EACH_ENTRY are defined together or not at all"
-#endif
-#if defined(PR_PLATFORM_FILE_OPEN) != defined(PR_PLATFORM_FILE_WRITE)
-#error "PR_PLATFORM_FILE_OPEN and PR_PLATFORM_FILE_WRITE are defined together or not at all"
-#endif
-#if defined(PR_PLATFORM_FILE_OPEN) != defined(PR_PLATFORM_FILE_REMOVE)
-#error "PR_PLATFORM_FILE_OPEN and PR_PLATFORM_FILE_REMOVE are defined together or not at all"
-#endif
-#if defined(PR_PLATFORM_FILE_OPEN) != defined(PR_PLATFORM_FILE_CREATE_DIRECTORY)
-#error "PR_PLATFORM_FILE_OPEN and PR_PLATFORM_FILE_CREATE_DIRECTORY are defined together or not at all"
-#endif
-#if defined(PR_PLATFORM_FILE_OPEN) != defined(PR_PLATFORM_FILE_USER_DIRECTORY)
-#error "PR_PLATFORM_FILE_OPEN and PR_PLATFORM_FILE_USER_DIRECTORY are defined together or not at all"
-#endif
-#if defined(PR_PLATFORM_FILE_OPEN) != defined(PR_PLATFORM_FILE_STREAM_WRITE)
-#error "PR_PLATFORM_FILE_OPEN and PR_PLATFORM_FILE_STREAM_WRITE are defined together or not at all"
-#endif
-#if defined(PR_PLATFORM_FILE_OPEN) != defined(PR_PLATFORM_FILE_STREAM_READ)
-#error "PR_PLATFORM_FILE_OPEN and PR_PLATFORM_FILE_STREAM_READ are defined together or not at all"
-#endif
-#if defined(PR_PLATFORM_FILE_OPEN) != defined(PR_PLATFORM_FILE_WORKING_DIRECTORY)
-#error "PR_PLATFORM_FILE_OPEN and PR_PLATFORM_FILE_WORKING_DIRECTORY are defined together or not at all"
-#endif
-#if defined(PR_PLATFORM_FILE_OPEN) != defined(PR_PLATFORM_FILE_MOVE)
-#error "PR_PLATFORM_FILE_OPEN and PR_PLATFORM_FILE_MOVE are defined together or not at all"
-#endif
-#if defined(PR_PLATFORM_FILE_OPEN) != defined(PR_PLATFORM_FILE_COPY)
-#error "PR_PLATFORM_FILE_OPEN and PR_PLATFORM_FILE_COPY are defined together or not at all"
-#endif
-#if defined(PR_PLATFORM_FILE_OPEN) != defined(PR_PLATFORM_FILE_WATCH_CREATE)
-#error "PR_PLATFORM_FILE_OPEN and PR_PLATFORM_FILE_WATCH_CREATE are defined together or not at all"
-#endif
-#if defined(PR_PLATFORM_FILE_OPEN) != defined(PR_PLATFORM_FILE_WATCH_DESTROY)
-#error "PR_PLATFORM_FILE_OPEN and PR_PLATFORM_FILE_WATCH_DESTROY are defined together or not at all"
+#if defined(PR_PLATFORM_STDIO_STREAM_WRITE) != defined(PR_PLATFORM_STDIO_STREAM_READ)
+#error "PR_PLATFORM_STDIO_STREAM_WRITE and PR_PLATFORM_STDIO_STREAM_READ are defined together or not at all"
 #endif
 #if defined(PR_PLATFORM_VMEM_RESERVE) != defined(PR_PLATFORM_VMEM_COMMIT)
 #error "PR_PLATFORM_VMEM_RESERVE and PR_PLATFORM_VMEM_COMMIT are defined together or not at all"
@@ -125,14 +92,8 @@
 #if defined(PR_PLATFORM_VMEM_RESERVE) != defined(PR_PLATFORM_VMEM_FREE)
 #error "PR_PLATFORM_VMEM_RESERVE and PR_PLATFORM_VMEM_FREE are defined together or not at all"
 #endif
-#if defined(PR_PLATFORM_TIME_PERF_NOW) != defined(PR_PLATFORM_TIME_PERF_NANOSECONDS)
-#error "PR_PLATFORM_TIME_PERF_NOW and PR_PLATFORM_TIME_PERF_NANOSECONDS are defined together or not at all"
-#endif
-#if defined(PR_PLATFORM_TIME_PERF_NOW) != defined(PR_PLATFORM_TIME_PERF_MILLISECONDS)
-#error "PR_PLATFORM_TIME_PERF_NOW and PR_PLATFORM_TIME_PERF_MILLISECONDS are defined together or not at all"
-#endif
-#if defined(PR_PLATFORM_TIME_PERF_NOW) != defined(PR_PLATFORM_TIME_MONOTONIC_MILLISECONDS)
-#error "PR_PLATFORM_TIME_PERF_NOW and PR_PLATFORM_TIME_MONOTONIC_MILLISECONDS are defined together or not at all"
+#if defined(PR_PLATFORM_PERF_NOW) != defined(PR_PLATFORM_PERF_MILLISECONDS)
+#error "PR_PLATFORM_PERF_NOW and PR_PLATFORM_PERF_MILLISECONDS are defined together or not at all"
 #endif
 
 // The default backends of each target. The C library serves memory on every target, or mimalloc if the build chooses it
@@ -176,6 +137,17 @@
 #define PR_PLATFORM_CRASH_HANDLER() prCorePosixCrashHandler()
 #endif
 
+// The default stack traces, from Windows or POSIX, if the build binds none.
+#if !defined(PR_PLATFORM_STACK_TRACE_WRITE) && defined(PR_CORE_WINDOWS_TARGET)
+#include "pr/core_windows_stack_trace.h"
+#define PR_PLATFORM_STACK_TRACE_WRITE(skip) prCoreWindowsStackTraceWrite(skip)
+#define PR_PLATFORM_STACK_TRACE_WRITE_THREADS() prCoreWindowsStackTraceWriteThreads()
+#elif !defined(PR_PLATFORM_STACK_TRACE_WRITE) && defined(PR_CORE_POSIX_TARGET)
+#include "pr/core_posix_stack_trace.h"
+#define PR_PLATFORM_STACK_TRACE_WRITE(skip) prCorePosixStackTraceWrite(skip)
+#define PR_PLATFORM_STACK_TRACE_WRITE_THREADS() prCorePosixStackTraceWriteThreads()
+#endif
+
 // The default threads, mutexes and conditions, if the build binds none. A build without threads
 // (PR_PLATFORM_NO_THREADS) takes the no_threads family, with the target's own sleep. Any other takes Windows or POSIX.
 #if !defined(PR_PLATFORM_THREAD_START) && defined(PR_PLATFORM_NO_THREADS)
@@ -183,6 +155,7 @@
 #define PR_PLATFORM_THREAD_SUPPORTED() false
 #define PR_PLATFORM_THREAD_START(thread, run, context) prCoreNoThreadsThreadStart(thread, run, context)
 #define PR_PLATFORM_THREAD_JOIN(thread) prCoreNoThreadsThreadJoin(thread)
+#define PR_PLATFORM_THREAD_DETACH(thread) prCoreNoThreadsThreadDetach(thread)
 #define PR_PLATFORM_THREAD_HARDWARE_COUNT() prCoreNoThreadsThreadHardwareCount()
 #if defined(PR_CORE_WINDOWS_TARGET)
 #include "pr/core_windows_thread.h"
@@ -206,6 +179,7 @@
 #define PR_PLATFORM_THREAD_SUPPORTED() true
 #define PR_PLATFORM_THREAD_START(thread, run, context) prCoreWindowsThreadStart(thread, run, context)
 #define PR_PLATFORM_THREAD_JOIN(thread) prCoreWindowsThreadJoin(thread)
+#define PR_PLATFORM_THREAD_DETACH(thread) prCoreWindowsThreadDetach(thread)
 #define PR_PLATFORM_THREAD_HARDWARE_COUNT() prCoreWindowsThreadHardwareCount()
 #define PR_PLATFORM_THREAD_SLEEP(milliseconds) prCoreWindowsThreadSleep(milliseconds)
 #define PR_PLATFORM_MUTEX_INIT(mutex) prCoreWindowsMutexInit(mutex)
@@ -223,6 +197,7 @@
 #define PR_PLATFORM_THREAD_SUPPORTED() true
 #define PR_PLATFORM_THREAD_START(thread, run, context) prCorePosixThreadStart(thread, run, context)
 #define PR_PLATFORM_THREAD_JOIN(thread) prCorePosixThreadJoin(thread)
+#define PR_PLATFORM_THREAD_DETACH(thread) prCorePosixThreadDetach(thread)
 #define PR_PLATFORM_THREAD_HARDWARE_COUNT() prCorePosixThreadHardwareCount()
 #define PR_PLATFORM_THREAD_SLEEP(milliseconds) prCorePosixThreadSleep(milliseconds)
 #define PR_PLATFORM_MUTEX_INIT(mutex) prCorePosixMutexInit(mutex)
@@ -237,41 +212,15 @@
 #define PR_PLATFORM_CONDITION_BROADCAST(condition) prCorePosixConditionBroadcast(condition)
 #endif
 
-// The default files, from Windows or POSIX, if the build binds none.
-#if !defined(PR_PLATFORM_FILE_OPEN) && defined(PR_CORE_WINDOWS_TARGET)
-#include "pr/core_windows_file.h"
-#define PR_PLATFORM_FILE_OPEN(path) prCoreWindowsFileOpen(path)
-#define PR_PLATFORM_FILE_INFO(path, out) prCoreWindowsFileInfo(path, out)
-#define PR_PLATFORM_FILE_SAME(a, b) prCoreWindowsFileSame(a, b)
-#define PR_PLATFORM_FILE_EACH_ENTRY(path, fn, context) prCoreWindowsFileEachEntry(path, fn, context)
-#define PR_PLATFORM_FILE_WRITE(path, bytes, owned) prCoreWindowsFileWrite(path, bytes, owned)
-#define PR_PLATFORM_FILE_REMOVE(path) prCoreWindowsFileRemove(path)
-#define PR_PLATFORM_FILE_CREATE_DIRECTORY(path) prCoreWindowsFileCreateDirectory(path)
-#define PR_PLATFORM_FILE_MOVE(from, to) prCoreWindowsFileMove(from, to)
-#define PR_PLATFORM_FILE_COPY(from, to) prCoreWindowsFileCopy(from, to)
-#define PR_PLATFORM_FILE_WATCH_CREATE(path, fn, context) prCoreWindowsFileWatchCreate(path, fn, context)
-#define PR_PLATFORM_FILE_WATCH_DESTROY(watch) prCoreWindowsFileWatchDestroy(watch)
-#define PR_PLATFORM_FILE_USER_DIRECTORY(directory) prCoreWindowsFileUserDirectory(directory)
-#define PR_PLATFORM_FILE_WORKING_DIRECTORY() prCoreWindowsFileWorkingDirectory()
-#define PR_PLATFORM_FILE_STREAM_WRITE(stream, bytes) prCoreWindowsFileStreamWrite(stream, bytes)
-#define PR_PLATFORM_FILE_STREAM_READ(stream, out, capacity) prCoreWindowsFileStreamRead(stream, out, capacity)
-#elif !defined(PR_PLATFORM_FILE_OPEN) && defined(PR_CORE_POSIX_TARGET)
-#include "pr/core_posix_file.h"
-#define PR_PLATFORM_FILE_OPEN(path) prCorePosixFileOpen(path)
-#define PR_PLATFORM_FILE_INFO(path, out) prCorePosixFileInfo(path, out)
-#define PR_PLATFORM_FILE_SAME(a, b) prCorePosixFileSame(a, b)
-#define PR_PLATFORM_FILE_EACH_ENTRY(path, fn, context) prCorePosixFileEachEntry(path, fn, context)
-#define PR_PLATFORM_FILE_WRITE(path, bytes, owned) prCorePosixFileWrite(path, bytes, owned)
-#define PR_PLATFORM_FILE_REMOVE(path) prCorePosixFileRemove(path)
-#define PR_PLATFORM_FILE_CREATE_DIRECTORY(path) prCorePosixFileCreateDirectory(path)
-#define PR_PLATFORM_FILE_MOVE(from, to) prCorePosixFileMove(from, to)
-#define PR_PLATFORM_FILE_COPY(from, to) prCorePosixFileCopy(from, to)
-#define PR_PLATFORM_FILE_WATCH_CREATE(path, fn, context) prCorePosixFileWatchCreate(path, fn, context)
-#define PR_PLATFORM_FILE_WATCH_DESTROY(watch) prCorePosixFileWatchDestroy(watch)
-#define PR_PLATFORM_FILE_USER_DIRECTORY(directory) prCorePosixFileUserDirectory(directory)
-#define PR_PLATFORM_FILE_WORKING_DIRECTORY() prCorePosixFileWorkingDirectory()
-#define PR_PLATFORM_FILE_STREAM_WRITE(stream, bytes) prCorePosixFileStreamWrite(stream, bytes)
-#define PR_PLATFORM_FILE_STREAM_READ(stream, out, capacity) prCorePosixFileStreamRead(stream, out, capacity)
+// The default standard streams, from Windows or POSIX, if the build binds none.
+#if !defined(PR_PLATFORM_STDIO_STREAM_WRITE) && defined(PR_CORE_WINDOWS_TARGET)
+#include "pr/core_windows_stdio.h"
+#define PR_PLATFORM_STDIO_STREAM_WRITE(stream, bytes) prCoreWindowsStdioStreamWrite(stream, bytes)
+#define PR_PLATFORM_STDIO_STREAM_READ(stream, out, capacity) prCoreWindowsStdioStreamRead(stream, out, capacity)
+#elif !defined(PR_PLATFORM_STDIO_STREAM_WRITE) && defined(PR_CORE_POSIX_TARGET)
+#include "pr/core_posix_stdio.h"
+#define PR_PLATFORM_STDIO_STREAM_WRITE(stream, bytes) prCorePosixStdioStreamWrite(stream, bytes)
+#define PR_PLATFORM_STDIO_STREAM_READ(stream, out, capacity) prCorePosixStdioStreamRead(stream, out, capacity)
 #endif
 
 // The default address space, from Windows or POSIX, if the build binds none.
@@ -289,34 +238,19 @@
 #define PR_PLATFORM_VMEM_FREE(base, size) prCorePosixVmemFree(base, size)
 #endif
 
-// The default clocks, from Windows, Apple or POSIX, if the build binds none.
-#if !defined(PR_PLATFORM_TIME_PERF_NOW) && defined(PR_CORE_WINDOWS_TARGET)
-#include "pr/core_windows_time.h"
-#define PR_PLATFORM_TIME_PERF_NOW() prCoreWindowsTimePerfNow()
-#define PR_PLATFORM_TIME_PERF_NANOSECONDS(ticks) prCoreWindowsTimePerfNanoseconds(ticks)
-#define PR_PLATFORM_TIME_PERF_MILLISECONDS(ticks) prCoreWindowsTimePerfMilliseconds(ticks)
-#define PR_PLATFORM_TIME_MONOTONIC_MILLISECONDS() prCoreWindowsTimeMonotonicMilliseconds()
-#elif !defined(PR_PLATFORM_TIME_PERF_NOW) && defined(__APPLE__)
-#include "pr/core_apple_time.h"
-#define PR_PLATFORM_TIME_PERF_NOW() prCoreAppleTimePerfNow()
-#define PR_PLATFORM_TIME_PERF_NANOSECONDS(ticks) prCoreAppleTimePerfNanoseconds(ticks)
-#define PR_PLATFORM_TIME_PERF_MILLISECONDS(ticks) prCoreAppleTimePerfMilliseconds(ticks)
-#define PR_PLATFORM_TIME_MONOTONIC_MILLISECONDS() prCoreAppleTimeMonotonicMilliseconds()
-#elif !defined(PR_PLATFORM_TIME_PERF_NOW) && defined(PR_CORE_POSIX_TARGET)
-#include "pr/core_posix_time.h"
-#define PR_PLATFORM_TIME_PERF_NOW() prCorePosixTimePerfNow()
-#define PR_PLATFORM_TIME_PERF_NANOSECONDS(ticks) prCorePosixTimePerfNanoseconds(ticks)
-#define PR_PLATFORM_TIME_PERF_MILLISECONDS(ticks) prCorePosixTimePerfMilliseconds(ticks)
-#define PR_PLATFORM_TIME_MONOTONIC_MILLISECONDS() prCorePosixTimeMonotonicMilliseconds()
-#endif
-
-// The default system time, from Windows or POSIX, if the build binds none.
-#if !defined(PR_PLATFORM_TIME_SYSTEM_NOW) && defined(PR_CORE_WINDOWS_TARGET)
-#include "pr/core_windows_time.h"
-#define PR_PLATFORM_TIME_SYSTEM_NOW() prCoreWindowsTimeSystemNow()
-#elif !defined(PR_PLATFORM_TIME_SYSTEM_NOW) && defined(PR_CORE_POSIX_TARGET)
-#include "pr/core_posix_time.h"
-#define PR_PLATFORM_TIME_SYSTEM_NOW() prCorePosixTimeSystemNow()
+// The default performance counter, from Windows, Apple or POSIX, if the build binds none.
+#if !defined(PR_PLATFORM_PERF_NOW) && defined(PR_CORE_WINDOWS_TARGET)
+#include "pr/core_windows_perf.h"
+#define PR_PLATFORM_PERF_NOW() prCoreWindowsPerfNow()
+#define PR_PLATFORM_PERF_MILLISECONDS(ticks) prCoreWindowsPerfMilliseconds(ticks)
+#elif !defined(PR_PLATFORM_PERF_NOW) && defined(__APPLE__)
+#include "pr/core_apple_perf.h"
+#define PR_PLATFORM_PERF_NOW() prCoreApplePerfNow()
+#define PR_PLATFORM_PERF_MILLISECONDS(ticks) prCoreApplePerfMilliseconds(ticks)
+#elif !defined(PR_PLATFORM_PERF_NOW) && defined(PR_CORE_POSIX_TARGET)
+#include "pr/core_posix_perf.h"
+#define PR_PLATFORM_PERF_NOW() prCorePosixPerfNow()
+#define PR_PLATFORM_PERF_MILLISECONDS(ticks) prCorePosixPerfMilliseconds(ticks)
 #endif
 
 // The default environment, from Windows or POSIX, if the build binds none.
@@ -332,22 +266,6 @@
 #define PR_PLATFORM_ENVIRONMENT_SET_VARIABLE(name, value) prCorePosixEnvironmentSetVariable(name, value)
 #define PR_PLATFORM_ENVIRONMENT_HOST_NAME() prCorePosixEnvironmentHostName()
 #define PR_PLATFORM_ENVIRONMENT_PROCESS_ID() prCorePosixEnvironmentProcessId()
-#endif
-
-// The default resources, if the build binds none: the Apple family's on Apple's targets, the web's on the web, and
-// Windows' or POSIX's elsewhere.
-#if !defined(PR_PLATFORM_RESOURCE_OPEN) && defined(PR_CORE_WINDOWS_TARGET)
-#include "pr/core_windows_resource.h"
-#define PR_PLATFORM_RESOURCE_OPEN(name) prCoreWindowsResourceOpen(name)
-#elif !defined(PR_PLATFORM_RESOURCE_OPEN) && defined(__APPLE__)
-#include "pr/core_apple_resource.h"
-#define PR_PLATFORM_RESOURCE_OPEN(name) prCoreAppleResourceOpen(name)
-#elif !defined(PR_PLATFORM_RESOURCE_OPEN) && defined(__EMSCRIPTEN__)
-#include "pr/core_web_resource.h"
-#define PR_PLATFORM_RESOURCE_OPEN(name) prCoreWebResourceOpen(name)
-#elif !defined(PR_PLATFORM_RESOURCE_OPEN) && defined(PR_CORE_POSIX_TARGET)
-#include "pr/core_posix_resource.h"
-#define PR_PLATFORM_RESOURCE_OPEN(name) prCorePosixResourceOpen(name)
 #endif
 
 // The default random bytes, from Windows or POSIX, if the build binds none.

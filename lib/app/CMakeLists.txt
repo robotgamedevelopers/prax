@@ -7,14 +7,15 @@ pr_library(app INCLUDE include
     src/app_event.cpp
     src/app_input.cpp
     src/app_keymap.cpp
+    src/app_mac_keys.cpp
     src/app_menu.cpp
     src/app_popup.cpp
     src/app_shell.cpp
     src/app_user_preferences.cpp
     src/app_window.cpp
 )
-target_link_libraries(pr_app PUBLIC prax::core prax::color prax::command prax::geom prax::semantic prax::surface
-    PRIVATE prax::core_cpp)
+target_link_libraries(pr_app PUBLIC prax::core prax::clock prax::color prax::command prax::geom prax::semantic
+    prax::surface PRIVATE prax::core_cpp)
 
 # What the backends share: the delivery of a window's callbacks, the events and answers that wait for a callback, the
 # displays that they have reported, the reads of the clipboard and of drops that wait for their answer, the content of
@@ -26,7 +27,7 @@ pr_backend_shared(app shared SOURCES
     backends/shared/src/app_shared_drag.cpp
     backends/shared/src/app_shared_events.cpp
     backends/shared/src/app_shared_title_bar.cpp
-    LINK prax::app
+    LINK prax::app prax::clock
 )
 
 # The AppKit backend: AppKit's windows and its run loop, on macOS.
@@ -42,7 +43,8 @@ set(appkit_sources
 pr_backend(app appkit SHARED shared INCLUDE backends/appkit/include SOURCES ${appkit_sources})
 if (TARGET pr_app_appkit)
     set_source_files_properties(${appkit_sources} PROPERTIES COMPILE_OPTIONS -fobjc-arc)
-    target_link_libraries(pr_app_appkit PUBLIC "-framework AppKit" "-framework Carbon" "-framework IOKit"
+    target_link_libraries(pr_app_appkit PUBLIC "-framework AppKit" "-framework Carbon" "-framework CoreServices"
+                                        "-framework IOKit"
                                         "-framework QuartzCore" "-framework UniformTypeIdentifiers"
                                         "-framework UserNotifications")
 endif()
@@ -96,7 +98,7 @@ pr_backend_shared(app linux SOURCES
     backends/shared/src/app_shared_linux.cpp
     backends/shared/src/app_shared_xkb.cpp
     backends/shared/src/app_shared_freedesktop.cpp
-    LINK prax::app prax::app_shared PkgConfig::PrAppLinux
+    LINK prax::app prax::app_shared prax::clock PkgConfig::PrAppLinux
 )
 
 # The X11 backend: X11 windows over xcb, with XKB's keyboard, RandR's monitors and Present's pacing.
@@ -160,7 +162,7 @@ if (TARGET pr_app_android)
     target_sources(pr_app_android PRIVATE ${android_glue}/android_native_app_glue.c)
     set_source_files_properties(${android_glue}/android_native_app_glue.c PROPERTIES COMPILE_OPTIONS "${PR_NO_WARNINGS}")
     target_include_directories(pr_app_android SYSTEM PUBLIC $<BUILD_INTERFACE:${android_glue}>)
-    target_link_libraries(pr_app_android PUBLIC android log)
+    target_link_libraries(pr_app_android PUBLIC prax::clock prax::color android log)
     # The glue's ANativeActivity_onCreate is the activity's entry, which nothing in the program calls, so the shared
     # library of a program keeps it.
     target_link_options(pr_app_android INTERFACE
@@ -195,7 +197,7 @@ if (PR_DEVELOP)
         set_source_files_properties(backends/appkit/tests/test_app_appkit_window.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
     endif()
     if (TARGET pr_app_android)
-        target_link_libraries(app_tests PRIVATE prax::app_android)
+        target_link_libraries(app_tests PRIVATE prax::app_android prax::clock prax::color)
         target_sources(app_tests PRIVATE
             backends/android/tests/test_app_android_input.cpp
             backends/android/tests/test_app_android_lifecycle.cpp

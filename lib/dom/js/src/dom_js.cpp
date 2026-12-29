@@ -74,6 +74,8 @@ struct DomJs {
     void* PR_NULLABLE documentRealmContext;
     PrDomJsReportFn PR_NULLABLE reportFn;
     void* PR_NULLABLE reportContext;
+    PrDomJsTimeFromClockFn timeFromClockFn;
+    void* PR_NULLABLE timeFromClockContext;
 };
 
 // The key under which a realm keeps its binding (prDomJsFromRealm).
@@ -85,8 +87,9 @@ constexpr uint32_t kInternalChildNodes = 0;     // Node.childNodes
 constexpr uint32_t kInternalChildren = 1;       // ParentNode.children
 constexpr uint32_t kInternalClassList = 2;      // Element.classList
 constexpr uint32_t kInternalAttributes = 3;     // Element.attributes
+constexpr uint32_t kInternalPart = 4;           // Element.part
 constexpr uint32_t kInternalImplementation = 1; // Document.implementation
-static_assert(kInternalAttributes < kPrDomJsInternalCount);
+static_assert(kInternalPart < kPrDomJsInternalCount);
 constexpr uint32_t kInternalReason = 0;         // AbortSignal.reason
 constexpr uint32_t kInternalCallback = 0;       // the MutationObserver callback
 constexpr uint32_t kInternalDetail = 0;         // CustomEvent.detail
@@ -156,7 +159,8 @@ struct Listener {
 };
 
 void listenerInvoke(void* PR_NULLABLE context, PrDomEvent* event);
-PrDomEventHandlerResult handlerInvoke(void* PR_NULLABLE context, PrDomEvent* event, bool error);
+PrDomEventHandlerResult handlerInvoke(void* PR_NULLABLE context, PrDomEvent* event, PrDomEventHandlerCall how,
+    PrRawString* string);
 
 void listenerRetain(void* PR_NULLABLE context) {
     ++static_cast<Listener*>(context)->references;
@@ -579,8 +583,11 @@ void listenerInvoke(void* PR_NULLABLE context, PrDomEvent* event) {
 
 // Calls an event handler's function with the event, as html/#the-event-handler-processing-algorithm does. A Window's
 // handler of an ErrorEvent of type error receives the event's message, filename, lineno, colno and error instead. An
-// exception that the function throws is reported, and the dispatch goes on.
-PrDomEventHandlerResult handlerInvoke(void* PR_NULLABLE context, PrDomEvent* event, bool error) {
+// OnBeforeUnloadEventHandler's value is converted to a DOMString?, which runs script for an object. An exception that
+// the function or the conversion throws is reported, and the dispatch goes on. A handler that is an object but not a
+// function does nothing (webidl/#invoke-a-callback-function, for [LegacyTreatNonObjectAsNull]).
+PrDomEventHandlerResult handlerInvoke(void* PR_NULLABLE context, PrDomEvent* event, PrDomEventHandlerCall how,
+        PrRawString* string) {
     Listener* handler = static_cast<Listener*>(context);
     DomJs* binding = handler->binding;
     PrJsRealm* realm = binding->realm;
@@ -594,7 +601,7 @@ PrDomEventHandlerResult handlerInvoke(void* PR_NULLABLE context, PrDomEvent* eve
     PrJsValue args[5] = {eventValue, prJsUndefined(), prJsUndefined(), prJsUndefined(), prJsUndefined()};
     uint32_t count = 1;
     bool ok = true;
-    if (error) {
+    if (how == PrDomEventHandlerCall_Error) {
         constexpr PrStringView kMembers[] = {"message", "filename", "lineno", "colno", "error"};
         for (uint32_t i = 0; ok && i < countOf(kMembers); ++i)
             ok = prJsValueProperty(realm, eventValue, kMembers[i], &args[i]);
@@ -603,12 +610,23 @@ PrDomEventHandlerResult handlerInvoke(void* PR_NULLABLE context, PrDomEvent* eve
     PrJsValue value = prJsUndefined();
     PrDomEventHandlerResult answer = PrDomEventHandlerResult_Other;
     PrJsRealm* reporter = callbackRealm(binding, function);
-    if (ok && prJsCall(realm, function, receiver, args, count, &value)) {
-        if (prJsValueIsBool(value))
-            answer = prJsValueBool(value) ? PrDomEventHandlerResult_True : PrDomEventHandlerResult_False;
-    } else {
-        reportCallbackException(binding, reporter);
+    bool callable = prJsValueIsCallable(function);
+    ok = ok && (!callable || prJsCall(realm, function, receiver, args, count, &value));
+    if (ok && callable && how == PrDomEventHandlerCall_BeforeUnload) {
+        answer = PrDomEventHandlerResult_Null;
+        PrStringView text = {};
+        if (!prJsValueIsNull(value) && !prJsValueIsUndefined(value)) {
+            ok = prJsValueToString(realm, value, &text);
+            if (ok) {
+                *string = prRawStringCopy(text);
+                answer = PrDomEventHandlerResult_String;
+            }
+        }
+    } else if (ok && prJsValueIsBool(value)) {
+        answer = prJsValueBool(value) ? PrDomEventHandlerResult_True : PrDomEventHandlerResult_False;
     }
+    if (!ok)
+        reportCallbackException(binding, reporter);
     prJsScopeEnd(binding->heap, scope);
     return answer;
 }
@@ -1248,6 +1266,20 @@ T pointerMember(PrDomPointerEvent* event) {
     return prDomPointerEventMembers(event).*Field;
 }
 
+// dom/#dom-event-timestamp: the milliseconds from the time origin of the event's relevant global to the event's
+// creation.
+bool eventTimeStamp(void* PR_NULLABLE, PrJsCall* call) {
+    void* handle = self(call, &kDomJsEventClass);
+    if (handle == nullptr)
+        return false;
+    // The event's relevant global is its wrapper's realm's, whichever realm's getter reads it.
+    PrJsRealm* realm = prJsWrapperRealm(prJsCallThisWrapper(call));
+    PR_ASSERT(realm != nullptr);
+    const DomJs* binding = realmBinding(realm);
+    PrClockTime time = prDomEventTimeStamp(static_cast<PrDomEvent*>(handle));
+    return prJsCallReturn(call, prJsNumber(binding->timeFromClockFn(binding->timeFromClockContext, time)));
+}
+
 template <float PrDomPointerEventInit::* Field>
 double pointerFloat(PrDomPointerEvent* event) {
     return double(prDomPointerEventMembers(event).*Field);
@@ -1611,6 +1643,18 @@ bool elementClassList(void* PR_NULLABLE context, PrJsCall* call) {
         }, prDomElementAsNode(element)));
 }
 
+// Returns the element's parts, the tokens of its part attribute (css-shadow-1/#idl).
+bool elementPart(void* PR_NULLABLE context, PrJsCall* call) {
+    (void)context;
+    PrDomElement* element = thisElement(call);
+    if (element == nullptr)
+        return false;
+    PrJsObject* wrapper = prJsCallThisWrapper(call);
+    return prJsCallReturn(call, sameCollection(wrapper, kInternalPart, CollectionKind_TokenList, [](PrDomNode* node) -> void* {
+        return prDomTokenListCreate(prDomElementQuery(prDomNodeAsEventTarget(node)), "part", nullptr);
+    }, prDomElementAsNode(element)));
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Collections
 
@@ -1769,7 +1813,7 @@ bool abortControllerAbort(void* PR_NULLABLE context, PrJsCall* call) {
     PrJsValue reason = prJsCallArg(call, 0);
     if (prJsValueIsUndefined(reason) && !abortError(binding, &reason))
         return false;
-    prDomAbortControllerAbort(controller, &reason);
+    prDomAbortControllerAbort(controller, &reason, prClockNow(prJsRealmClock(binding->realm)));
     return true;
 }
 
@@ -1925,11 +1969,12 @@ bool observerObserve(void* PR_NULLABLE context, PrJsCall* call) {
                 return true;
             }, &gather);
         }
-        ok = ok && boolProperty(realm, options, "attributeOldValue", &init.attributeOldValue, nullptr) &&
+        ok =
+            ok && boolProperty(realm, options, "attributeOldValue", &init.attributeOldValue, &init.hasAttributeOldValue) &&
             boolProperty(realm, options, "attributes", &init.attributes, &init.hasAttributes) &&
             boolProperty(realm, options, "characterData", &init.characterData, &init.hasCharacterData) &&
-            boolProperty(realm, options, "characterDataOldValue", &init.characterDataOldValue, nullptr) &&
-            boolProperty(realm, options, "childList", &init.childList, nullptr) &&
+            boolProperty(realm, options, "characterDataOldValue", &init.characterDataOldValue,
+                &init.hasCharacterDataOldValue) && boolProperty(realm, options, "childList", &init.childList, nullptr) &&
             boolProperty(realm, options, "subtree", &init.subtree, nullptr);
     }
     PrStatus status = PrStatus_Ok;
@@ -2730,13 +2775,24 @@ bool documentConstruct(void* PR_NULLABLE context, PrJsCall* call) {
     return madeNode(bindingOf(context), call, prDomDocumentAsNode(document));
 }
 
-// Document.createEvent(interface): creates an uninitialized event of the named interface
-// (dom/#dom-document-createevent).
-PrStatus documentCreateEvent(PrDomDocument*, PrStringView interface, PrDomEvent** out) {
+// Document.createEvent(interface): creates an uninitialized event of the named interface, created now on the realm's
+// clock (dom/#dom-document-createevent).
+bool documentCreateEvent(void* PR_NULLABLE context, PrJsCall* call) {
+    DomJs* binding = bindingOf(context);
+    PrStringView interface = {};
+    if (thisDocument(call) == nullptr || !argText(call, 0, &interface))
+        return false;
     PrDomEventKind kind = PrDomEventKind_Event;
     if (!prDomEventKindFromInterface(interface, &kind))
-        return PrStatus_NotSupported;
-    return prDomEventCreateUninitialized(kind, out);
+        return webIdlJsThrowStatus(call, PrStatus_NotSupported);
+    PrDomEvent* event = nullptr;
+    PrClockTime now = prClockNow(prJsRealmClock(binding->realm));
+    PrStatus status = prDomEventCreateUninitialized(kind, now, &event);
+    if (status != PrStatus_Ok)
+        return webIdlJsThrowStatus(call, status);
+    prJsCallReturn(call, prJsObjectValue(prJsWrap(binding->realm, eventClassOf(binding, event), event)));
+    prDomEventRelease(event);
+    return true;
 }
 
 // The steps of the members that are not one call of the DOM's.
@@ -2909,17 +2965,7 @@ constexpr PrJsMember kDocumentTypeMembers[] = {
 //
 // The selection refers to its range only weakly, so the wrapper keeps the range alive: it stores the range's wrapper in
 // internal slot kInternalSelectionRange. Every member that can change the range updates that slot.
-PrDomEventTarget* selectionDocument(void* handle) {
-    PrDomDocument* document = prDomSelectionDocument(static_cast<PrDomSelection*>(handle));
-    return prDomNodeAsEventTarget(prDomDocumentAsNode(document));
-}
-
-constexpr PrJsHostClass kSelectionClass = {
-    .name = "Selection",
-    .retainFn = [](void* handle) { prDomEventTargetRetain(selectionDocument(handle)); },
-    .releaseFn = [](void* handle) { prDomEventTargetRelease(selectionDocument(handle)); },
-    .rootFn = [](void* handle) { return prDomJsNodeTargetRoot(selectionDocument(handle)); },
-};
+constexpr const PrJsHostClass& kSelectionClass = kDomJsSelectionClass;
 
 struct SelectionTraits : WebIdlJsTraits {
     using Native = PrDomSelection*;
@@ -3087,7 +3133,7 @@ constexpr PrJsMember kEventMembers[] = {
     jsAttribute("composed", jsBind<prDomEventComposed, idl::Boolean, EventTraits>),
     // [LegacyUnforgeable] (dom/#dom-event-istrusted): no script makes an event pass for the user agent's.
     jsUnforgeableAttribute("isTrusted", jsBind<prDomEventIsTrusted, idl::Boolean, EventTraits>),
-    jsAttribute("timeStamp", jsBind<prDomEventTimeStamp, idl::Double, EventTraits>),
+    jsAttribute("timeStamp", eventTimeStamp),
     jsOperation("initEvent", 1,
         jsBind<eventInitEvent, JsUndefined, EventTraits, idl::DomString, idl::Boolean, idl::Boolean>),
 };
@@ -3368,7 +3414,7 @@ constexpr PrJsMember kDocumentMembers[] = {
         jsBind<prDomAttrCreateNs, JsNew<AttrTraits>, NamespaceErrors<DocumentTraits>, idl::Nullable<idl::DomString>,
         idl::DomString>),
     jsOperation("createRange", 0, documentCreateRange),
-    jsOperation("createEvent", 1, jsBind<documentCreateEvent, JsNew<EventTraits>, DocumentTraits, idl::DomString>),
+    jsOperation("createEvent", 1, documentCreateEvent),
     jsOperation("createNodeIterator", 1, documentCreateTraversal<false>),
     jsOperation("createTreeWalker", 1, documentCreateTraversal<true>),
     // The partial interface of HTML (html/#the-document-object).
@@ -3533,6 +3579,7 @@ constexpr PrJsMember kElementMembers[] = {
     jsAttribute("className", jsBind<prDomElementClassName, idl::DomString, ElementTraits>,
         jsBindSetter<prDomElementSetClassName, ElementTraits, idl::DomString>),
     jsAttribute("classList", elementClassList, jsPutForwards<elementClassList, "value">),
+    jsAttribute("part", elementPart, jsPutForwards<elementPart, "value">),
     jsAttribute("assignedSlot", jsBind<prDomSlottableAssignedSlot, idl::Nullable<ElementTraits>, NodeTraits>),
     jsAttribute("slot", jsBind<prDomElementSlot, idl::DomString, ElementTraits>,
         jsBindSetter<prDomElementSetSlot, ElementTraits, idl::DomString>),
@@ -3768,7 +3815,6 @@ constexpr PrJsMember kSelectionMembers[] = {
     jsOperation("deleteFromDocument", 0, selectionChange<selectionDeleteFromDocument>),
     jsOperation("containsNode", 1,
         jsBind<prDomSelectionContainsNode, idl::Boolean, SelectionTraits, NodeTraits, idl::Boolean>),
-    jsOperation("toString", 0, jsBind<prDomSelectionToString, idl::DomString, SelectionTraits>),
 };
 
 constexpr PrJsClassDesc kSelection = {
@@ -3913,9 +3959,12 @@ using namespace pr_impl;
 
 struct PrDomJs : DomJs {};
 
-PrDomJs* prDomJsCreate(PrJsRealm* realm, PrDomDocument* PR_NULLABLE document) {
+PrDomJs* prDomJsCreate(PrJsRealm* realm, PrDomDocument* PR_NULLABLE document, PrDomJsTimeFromClockFn timeFromClock,
+        void* PR_NULLABLE context) {
     PrDomJs* binding = allocZeroed<PrDomJs>();
     binding->realm = realm;
+    binding->timeFromClockFn = timeFromClock;
+    binding->timeFromClockContext = context;
     // The realm keeps the binding for prDomJsFromRealm. The binding's owner destroys it, as it frees the realm.
     prJsRealmSetData(realm, &kRealmKey, static_cast<DomJs*>(binding), [](void*) {}, nullptr);
     binding->heap = prJsRealmHeap(realm);
@@ -4248,6 +4297,7 @@ PrJsObject* prDomJsAbortSignalAny(PrDomJs* binding, PrDomAbortSignal* PR_NONNULL
 
 bool prDomJsEventInitRead(PrJsRealm* realm, PrJsValue dictionary, PrDomEventInit* out) {
     *out = prDomEventInitDefault();
+    out->timeStamp = prClockNow(prJsRealmClock(realm));
     if (prJsValueIsUndefined(dictionary) || prJsValueIsNull(dictionary))
         return true;
     if (prJsValueObject(dictionary) == nullptr)

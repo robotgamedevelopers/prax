@@ -15,7 +15,7 @@ void waylandInputReset(WaylandApp* app);
 
 // Repeats the key that is held, if its next repeat is due, and returns when the next is, or a negative time.
 void waylandRepeatKeys(WaylandApp* app);
-double waylandRepeatDeadline(const WaylandApp* app);
+PrClockTime waylandRepeatDeadline(const WaylandApp* app);
 
 // Shows the window's cursor where the pointer is over it.
 void waylandApplyCursor(AppLinuxWindow* base, PrAppCursor cursor);

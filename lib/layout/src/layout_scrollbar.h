@@ -13,14 +13,14 @@ namespace pr_impl {
 
 // An overlay's scrollbar, which takes no room: the band along the box's edge that the pointer finds it in and that its
 // track fills while it shows wide, and its thumb's thickness when thin and when wide, in px.
-constexpr float kLayoutOverlayBand = 12;
+constexpr float kLayoutOverlayBand = kPrLayoutScrollbarOverlayBand;
 constexpr float kLayoutOverlayThin = 6;
 constexpr float kLayoutOverlayWide = 8;
 
 // A scroll container's scrollbars, in px: its inner border edge `inner`, the room that each scrollbar takes at the
 // sides `gutters`, or zero for an overlay, the axes along which they show, whether the vertical one stands at the left,
-// the overlay's axes that show wide, and the scrollport's extent, the content's extent, the scroll range and the offset
-// that place the thumbs.
+// the overlay's axes that show wide, and the scrollport's extent, the scroll range and the offset that place the
+// thumbs. The content that the range scrolls over is as long as the range and the scrollport together.
 struct LayoutScrollbarShape {
     PrRect inner;
     float room;
@@ -29,7 +29,6 @@ struct LayoutScrollbarShape {
     bool left;
     PrLayoutScrollFlags wide;
     PrVec2 port;
-    PrVec2 content;
     PrRect range;
     PrVec2 offset;
 };

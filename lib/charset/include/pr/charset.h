@@ -1,4 +1,5 @@
-// Charsets: the encodings of the Encoding Standard, decoded to UTF-8 and encoded from it.
+// Charsets: the encodings of the Encoding Standard, and PDFDocEncoding, the single-byte encoding of PDF's text strings
+// (ISO 32000-2, Annex D), decoded to UTF-8 and encoded from it. PDFDocEncoding has no label, and every build has it.
 //
 // encoding - https://encoding.spec.whatwg.org/
 
@@ -21,15 +22,11 @@ extern "C" {
 
 // Returns the charset that `label` names, or PrCharset_None if it names none (encoding/#concept-encoding-get) or the
 // build lacks it (prCharsetIsBuilt). Leading and trailing ASCII whitespace is ignored, and ASCII letters match in
-// either case.
+// either case. No label names PDFDocEncoding.
 PrCharset prCharsetFromLabel(PrStringView label);
 
-// Returns the charset that the charset parameter of the MIME type `type` names (fetch/#legacy-extract-an-encoding), or
-// PrCharset_None if the type does not parse, has no charset parameter, or names no charset.
-PrCharset prCharsetFromMimeType(PrStringView type);
-
 // Returns true if the build includes `charset`. A build without the legacy charsets (README.md) has only UTF-8,
-// UTF-16BE, UTF-16LE, replacement and x-user-defined.
+// UTF-16BE, UTF-16LE, replacement, x-user-defined and PDFDocEncoding.
 bool prCharsetIsBuilt(PrCharset charset);
 
 // Returns the canonical name of `charset` (encoding/#name), or the null view for PrCharset_None.

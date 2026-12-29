@@ -79,7 +79,7 @@ CssValueSpan initialValue(CssParser* parser, PrCssProperty longhand) {
     if (held.count == 0) {
         cssTokenize(&parser->asideTokens, &parser->asideScratch, cssPropertyInitial(longhand));
         CssTokenStream ts = cssStream(&parser->asideTokens);
-        bool parsed = cssParsePropertyValue(longhand, &ts, &parser->initials, &parser->match, &held);
+        bool parsed = cssParsePropertyValue(longhand, CssValueOwner_Element, &ts, &parser->initials, &parser->match, &held);
         PR_ASSERT(parsed);
         (void)parsed;
         parser->initialOf.data[longhand] = held;
@@ -327,6 +327,32 @@ bool boxEntry(const Expansion* e, Items layer, PrCssProperty longhand) {
     return false;
 }
 
+// Returns the <timeline-range-name> that an entry of animation-range-start begins with, or PrCssKeyword_Count if it
+// begins with none.
+PrCssKeyword rangeNameOf(const CssValueNode* first, const CssValueNode* end) {
+    if (first == end || first->kind != PrCssValueKind_Keyword || cssValueKeyword(first) == PrCssKeyword_Normal)
+        return PrCssKeyword_Count;
+    return cssValueKeyword(first);
+}
+
+// scroll-animations-1/#propdef-animation-range: a layer that leaves out its end ends at the end of the named timeline
+// range that its start names, and otherwise at the initial value.
+bool rangeEntry(const Expansion* e, Items layer, PrCssProperty longhand) {
+    if (componentEntry(e, layer, longhand))
+        return true;
+    if (longhand != PrCssProperty_AnimationRangeEnd)
+        return false;
+    CssValuePool* pool = poolOf(e);
+    Items start = componentIn(pool, layer, PrCssProperty_AnimationRangeStart);
+    if (start.end == 0)
+        return false;
+    PrCssKeyword name = rangeNameOf(pool->values.data + start.first, pool->values.data + start.end);
+    if (name == PrCssKeyword_Count)
+        return false;
+    addValue(pool, cssKeywordValue(name));
+    return true;
+}
+
 // css-backgrounds-3/#propdef-background: the color belongs to the final layer.
 bool expandBackground(const Expansion* e, Items value) {
     uint64_t color = uint64_t(1) << indexOf(e, PrCssProperty_BackgroundColor);
@@ -477,6 +503,72 @@ bool expandTextAlign(const Expansion* e, Items value) {
             setKeyword(e, 1, PrCssKeyword_Auto);
             break;
     }
+    return true;
+}
+
+// Sets the longhands of line-clamp to what its none sets them to: max-lines to auto, block-ellipsis to no-ellipsis and
+// continue to normal.
+void clampNone(const Expansion* e) {
+    setKeyword(e, 0, PrCssKeyword_Auto);
+    setKeyword(e, 1, PrCssKeyword_NoEllipsis);
+    setKeyword(e, 2, PrCssKeyword_Normal);
+}
+
+// css-overflow-4/#propdef-line-clamp: none sets the longhands as clampNone does. Any other value sets continue to
+// collapse, or to -webkit-legacy if it ends in that keyword, block-ellipsis to the value given or else to ellipsis, and
+// max-lines to the integer, auto or both given, or else to auto.
+bool expandLineClamp(const Expansion* e, Items value) {
+    CssValuePool* pool = poolOf(e);
+    if (soleKeyword(pool, value) == PrCssKeyword_None) {
+        clampNone(e);
+        return true;
+    }
+    uint32_t integer = UINT32_MAX;
+    bool automatic = false;
+    uint32_t ellipsis = UINT32_MAX;
+    bool legacy = false;
+    for (uint32_t i = value.first; i < value.end; i += pool->values.data[i].next) {
+        const CssValueNode* item = &pool->values.data[i];
+        if (item->kind == PrCssValueKind_Integer || item->kind == PrCssValueKind_Number)
+            integer = i;
+        else if (cssValueIsKeyword(item, PrCssKeyword_Auto))
+            automatic = true;
+        else if (cssValueIsKeyword(item, PrCssKeyword_WebkitLegacy))
+            legacy = true;
+        else
+            ellipsis = i;
+    }
+    // max-lines writes its integer before auto. The pool grows as values are added, so each is copied out first.
+    uint32_t start = pool->values.count;
+    if (integer != UINT32_MAX) {
+        CssValueNode copy = pool->values.data[integer];
+        addValue(pool, copy);
+    }
+    if (automatic || integer == UINT32_MAX)
+        addValue(pool, cssKeywordValue(PrCssKeyword_Auto));
+    slot(e, 0) = CssValueSpan{start, pool->values.count - start};
+    if (ellipsis != UINT32_MAX) {
+        CssValueNode copy = pool->values.data[ellipsis];
+        slot(e, 1) = addValue(pool, copy);
+    } else {
+        setKeyword(e, 1, PrCssKeyword_Ellipsis);
+    }
+    setKeyword(e, 2, legacy ? PrCssKeyword_WebkitLegacy : PrCssKeyword_Collapse);
+    return true;
+}
+
+// css-overflow-4/#propdef--webkit-line-clamp: none sets the longhands as clampNone does, and an integer sets max-lines
+// to it, block-ellipsis to ellipsis and continue to -webkit-legacy.
+bool expandWebkitLineClamp(const Expansion* e, Items value) {
+    CssValuePool* pool = poolOf(e);
+    if (soleKeyword(pool, value) == PrCssKeyword_None) {
+        clampNone(e);
+        return true;
+    }
+    CssValueNode copy = pool->values.data[value.first];
+    slot(e, 0) = addValue(pool, copy);
+    setKeyword(e, 1, PrCssKeyword_Ellipsis);
+    setKeyword(e, 2, PrCssKeyword_WebkitLegacy);
     return true;
 }
 
@@ -764,10 +856,13 @@ bool expand(const Expansion* e, Items value) {
         case CssShorthand_TextBox:       return expandTextBox(e, value);
         case CssShorthand_WhiteSpace:    return expandWhiteSpace(e, value);
         case CssShorthand_TextAlign:     return expandTextAlign(e, value);
+        case CssShorthand_LineClamp:     return expandLineClamp(e, value);
+        case CssShorthand_WebkitLineClamp: return expandWebkitLineClamp(e, value);
         case CssShorthand_GlyphOrientationVertical: return expandGlyphOrientationVertical(e, value);
         case CssShorthand_Same:          return expandSame(e, value);
         case CssShorthand_RuleInset:     return expandRuleInset(e, value);
         case CssShorthand_GapRule:       return expandGapRule(e, value);
+        case CssShorthand_AnimationRange: return expandLayers(e, value, 0, rangeEntry);
         case CssShorthand_All:           return expandSame(e, value);
         default:                         return false;
     }
@@ -1083,10 +1178,12 @@ void layerReset(Layer* layer) {
 }
 
 // Returns the grammar that a layer is walked with: the root, or, for background, the grammar of its final layer or of
-// the other layers.
+// the other layers. A root that repeats with commas is the grammar of every layer, as scroll-timeline's `[
+// <'scroll-timeline-name'> <'scroll-timeline-axis'>? ]#` is.
 CssGrammarIndex layerGrammar(PrCssProperty shorthand, bool final) {
     CssGrammarIndex root = kCssPropertyGrammarRoot[shorthand];
-    if (cssGrammarType(kCssGrammarNodes[root]) != CssGrammarType_Sequence)
+    CssGrammarNode node = kCssGrammarNodes[root];
+    if (cssGrammarType(node) != CssGrammarType_Sequence || (cssGrammarModifier(node)->flags & CssGrammarFlag_Comma) != 0)
         return root;
     CssGrammarIndex layers = CssGrammarIndex(root + 1);
     return final ? cssGrammarAfter(cssGrammarAfter(layers)) : layers;
@@ -1150,11 +1247,20 @@ void writeShadowLengths(Walk* w, const Longhands* l, uint32_t k) {
     }
 }
 
+// css-animations-1/#animation: the first <time> of an animation is its duration, so an animation that writes its delay
+// writes its duration too.
+void writeAnimationTimes(Walk* w) {
+    uint64_t delay = uint64_t(1) << longhandIndex(w->l, PrCssProperty_AnimationDelay);
+    if ((w->valued & delay) != 0)
+        w->force |= uint64_t(1) << longhandIndex(w->l, PrCssProperty_AnimationDuration);
+}
+
 // What the layers of a layered shorthand hold, beyond the components that its grammar writes.
 enum {
     LayerKind_Plain,
     LayerKind_Boxes,            // an origin and a clip, which one box can write (writeBoxes)
     LayerKind_Shadows,          // shadows, which keep the lengths that they wrote (writeShadowLengths)
+    LayerKind_Animations,       // animations, whose delay follows their duration (writeAnimationTimes)
 };
 typedef uint8_t LayerKind;
 
@@ -1190,6 +1296,8 @@ bool serializeLayers(const Longhands* l, PrTextBuffer* out, uint64_t last, Layer
             writeBoxes(&w);
         else if (kind == LayerKind_Shadows)
             writeShadowLengths(&w, l, k);
+        else if (kind == LayerKind_Animations)
+            writeAnimationTimes(&w);
         if (!final)
             w.skip |= last;
         written = walkGrammar(&w, layerGrammar(l->shorthand, final));
@@ -1423,6 +1531,46 @@ bool serializeWhiteSpace(const Longhands* l, PrTextBuffer* out) {
     return serializeComponents(l, out);
 }
 
+// Returns true if the longhands of line-clamp are those that its none sets (clampNone).
+bool clampIsNone(const Longhands* l) {
+    return textIs(l, 0, "auto") && textIs(l, 1, "no-ellipsis") && textIs(l, 2, "normal");
+}
+
+// css-overflow-4/#propdef-line-clamp: writes none for the longhands that none sets. Longhands that continue collapses,
+// or that -webkit-legacy collapses, write max-lines, then block-ellipsis unless it is ellipsis, then -webkit-legacy.
+// Other longhands have no value of the shorthand.
+bool serializeLineClamp(const Longhands* l, PrTextBuffer* out) {
+    if (clampIsNone(l)) {
+        prTextBufferAppend(out, "none");
+        return true;
+    }
+    bool legacy = textIs(l, 2, "-webkit-legacy");
+    if (!legacy && !textIs(l, 2, "collapse"))
+        return false;
+    uint32_t start = out->size;
+    word(out, start, l->texts[0]);
+    if (!textIs(l, 1, "ellipsis"))
+        word(out, start, l->texts[1]);
+    if (legacy)
+        word(out, start, "-webkit-legacy");
+    return true;
+}
+
+// css-overflow-4/#propdef--webkit-line-clamp: writes none for the longhands that none sets, and the integer for those
+// that an integer sets. Other longhands have no value of the shorthand.
+bool serializeWebkitLineClamp(const Longhands* l, PrTextBuffer* out) {
+    if (clampIsNone(l)) {
+        prTextBufferAppend(out, "none");
+        return true;
+    }
+    CssValueRun lines = l->values[0];
+    if (lines.count != 1 || lines.values[0].kind == PrCssValueKind_Keyword || !textIs(l, 1, "ellipsis") ||
+            !textIs(l, 2, "-webkit-legacy"))
+        return false;
+    prTextBufferAppend(out, l->texts[0]);
+    return true;
+}
+
 // css-writing-modes-4/#glyph-orientation: writes the value that sets the longhand's text-orientation.
 bool serializeGlyphOrientationVertical(const Longhands* l, PrTextBuffer* out) {
     struct GlyphOrientation {
@@ -1651,6 +1799,48 @@ bool serializeGapRule(const Longhands* l, PrTextBuffer* out) {
     return at[1] > l->values[1].count && at[2] > l->values[2].count;
 }
 
+// Returns true if `end` is where a layer of animation-range ends when it leaves its end out: 100% of the range `name`
+// that its start names, or of the whole timeline if `name` is PrCssKeyword_Count.
+bool impliedRangeEnd(CssValueRun end, PrCssKeyword name) {
+    uint32_t offset = 0;
+    if (name != PrCssKeyword_Count) {
+        if (end.count == 0 || !cssValueIsKeyword(end.values, name))
+            return false;
+        offset = end.values[0].next;
+        if (offset == end.count)
+            return true;
+    } else if (cssValueRunKeyword(end) == PrCssKeyword_Normal) {
+        return true;
+    }
+    return offset + 1 == end.count && end.values[offset].kind == PrCssValueKind_Percentage && end.values[offset].number == 100;
+}
+
+// scroll-animations-1/#propdef-animation-range: each layer writes its start, and its end unless it is where a layer
+// that left it out would end: 100% of the named timeline range that the start names, or else of the whole timeline. A
+// start that is a range name alone writes its offset before an end that begins with one, which would otherwise read as
+// the start's.
+bool serializeAnimationRange(const Longhands* l, PrTextBuffer* out) {
+    uint32_t count = countEntries(l->values[0]);
+    if (countEntries(l->values[1]) != count)
+        return false;
+    for (uint32_t k = 0; k < count; ++k) {
+        CssValueRun start = entryOf(l->values[0], k);
+        CssValueRun end = entryOf(l->values[1], k);
+        if (k != 0)
+            prTextBufferAppend(out, ", ");
+        cssSerializeValues(out, start);
+        PrCssKeyword name = rangeNameOf(start.values, start.values + start.count);
+        if (impliedRangeEnd(end, name))
+            continue;
+        bool offsetFirst = end.count != 0 && end.values[0].kind != PrCssValueKind_Keyword;
+        if (name != PrCssKeyword_Count && start.count == 1 && offsetFirst)
+            prTextBufferAppend(out, " 0%");
+        prTextBufferAppend(out, " ");
+        cssSerializeValues(out, end);
+    }
+    return true;
+}
+
 // Writes the shorthand's value from its longhands' values, according to its form. Returns false if it cannot.
 bool serializeLonghands(const Longhands* l, PrTextBuffer* out) {
     switch (kCssPropertyShorthand[l->shorthand]) {
@@ -1658,7 +1848,9 @@ bool serializeLonghands(const Longhands* l, PrTextBuffer* out) {
         case CssShorthand_Pair:          return serializePair(l, out);
         case CssShorthand_Mirror:        return serializeMirror(l, out);
         case CssShorthand_Components:    return serializeComponents(l, out);
-        case CssShorthand_Layers:        return serializeLayers(l, out, 0, LayerKind_Plain);
+        case CssShorthand_Layers:
+            return serializeLayers(
+                l, out, 0, l->shorthand == PrCssProperty_Animation ? LayerKind_Animations : LayerKind_Plain);
         case CssShorthand_Background:
             return serializeLayers(l, out, uint64_t(1) << longhandIndex(l, PrCssProperty_BackgroundColor),
                 LayerKind_Boxes);
@@ -1678,10 +1870,13 @@ bool serializeLonghands(const Longhands* l, PrTextBuffer* out) {
         case CssShorthand_TextBox:       return serializeTextBox(l, out);
         case CssShorthand_WhiteSpace:    return serializeWhiteSpace(l, out);
         case CssShorthand_TextAlign:     return serializeTextAlign(l, out);
+        case CssShorthand_LineClamp:     return serializeLineClamp(l, out);
+        case CssShorthand_WebkitLineClamp: return serializeWebkitLineClamp(l, out);
         case CssShorthand_GlyphOrientationVertical: return serializeGlyphOrientationVertical(l, out);
         case CssShorthand_Same:          return serializeSame(l, out);
         case CssShorthand_RuleInset:     return serializeRuleInset(l, out);
         case CssShorthand_GapRule:       return serializeGapRule(l, out);
+        case CssShorthand_AnimationRange: return serializeAnimationRange(l, out);
         default:                         return false;
     }
 }

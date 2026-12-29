@@ -31,7 +31,7 @@
 #include "pr/layout_tree.h"
 #include "pr/string_view.h"
 #include "pr/text_edit.h"
-#include "pr/text_edit_motion.h"
+#include "pr/text_edit_command.h"
 #include "pr/ui.h"
 
 PR_ASSUME_NONNULL_BEGIN
@@ -79,13 +79,6 @@ typedef struct PrUiTextEditDesc {
     PrColor16 selection;
     PrColor16 caret;
 } PrUiTextEditDesc;
-
-// The selection of an edit: the bytes between the anchor, where it started, and the caret, where it ends. The caret is
-// at the anchor if nothing is selected.
-typedef struct PrUiTextSelection {
-    uint32_t anchor;
-    uint32_t caret;
-} PrUiTextSelection;
 
 // Creates the text node that shows the edit's text, applies the input that the current round routed to the edit's
 // control, and shows its selection and caret while the control has focus. Each change of the text is a gesture of its

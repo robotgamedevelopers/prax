@@ -1,5 +1,7 @@
 // Tests of the AppKit backend's views: the key events that a view delivers for AppKit's events.
 
+#include "pr/app_appkit.h"
+
 #include "app/backends/appkit/src/app_appkit.h"
 
 #include "tools/harness/test.h"

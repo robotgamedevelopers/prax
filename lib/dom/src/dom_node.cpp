@@ -28,6 +28,7 @@
 #include "dom/src/dom_select.h"
 #include "dom/src/dom_selection.h"
 #include "dom/src/dom_slot.h"
+#include "dom/src/dom_top_layer.h"
 #include "dom/src/dom_traversal.h"
 #include "dom/src/dom_use.h"
 
@@ -304,6 +305,10 @@ void releaseNode(PrDomNode* node) {
             if (element->state != nullptr || element->document->formAttributed.count != 0)
                 domControlDestroy(element);
             if (element->state != nullptr) {
+                domTakeRememberedFocus(element);
+                for (PrDomElement* subject : element->state->rememberedBy)
+                    subject->state->previouslyFocused = nullptr;
+                element->state->rememberedBy.reset();
                 if (element->state->forgetEmbedded != nullptr)
                     element->state->forgetEmbedded(element->state->embedded);
                 domCustomDestroy(element->state->custom);
@@ -1140,6 +1145,7 @@ bool hasConnectionSteps(const PrDomElement* element) {
     const PrDomDocument* document = element->document;
     if (element->state != nullptr || document->focused == element || document->hovered == element ||
             document->active == element || document->target == element ||
+            (document->topLayer.count != 0 && domTopLayerContains(element)) ||
             element->customState == PrDomCustomElementState_Undefined ||
             element->customState == PrDomCustomElementState_Custom || hasAutofocus(element))
         return true;
@@ -1175,12 +1181,14 @@ void runConnectionSteps(RawArray<PrDomElement* PR_NONNULL>* stepped,
             domNodeRetain(element);
             scripts->push(element);
         }
-        // html/#the-dialog-element: a removed dialog is no longer modal. The focus moves from a removed element to the
-        // viewport (html/#html-element-removing-steps). A removed element is no longer designated or activated.
+        // html/#the-dialog-element: a removed dialog is no longer modal. A removed element leaves the top layer at
+        // once, and the focus moves from it to the viewport (html/#html-element-removing-steps). A removed element is
+        // no longer designated or activated.
         if (element->state != nullptr && !domIsConnected(element))
             element->state->modal = false;
         PrDomDocument* document = element->document;
         if (!domIsConnected(element)) {
+            domTopLayerRemoveImmediately(element);
             document->focused = document->focused == element ? nullptr : document->focused;
             document->hovered = document->hovered == element ? nullptr : document->hovered;
             document->active = document->active == element ? nullptr : document->active;
@@ -1615,6 +1623,8 @@ void destroyDocument(PrDomDocument* document) {
     // A hold is a reference, so none remains.
     document->holds.reset();
     document->autofocusCandidates.reset();
+    document->topLayer.reset();
+    document->topLayerRemovals.reset();
     domNotifyDocumentDestroyed(document);
     domListenersDestroy(document->listeners);
     PrDomNode* node = document->first;
@@ -1760,8 +1770,23 @@ PrDomDocument* domDocumentTemplateDocument(PrDomDocument* document) {
     return document->templateDocument;
 }
 
-const DomDocumentHost* PR_NULLABLE domDocumentMicrotaskHost(const PrDomDocument* document) {
-    return document->templateOwner != nullptr ? document->templateOwner->host : document->host;
+PrDomAgent* PR_NULLABLE domDocumentAgent(const PrDomDocument* document) {
+    // A template's document and a creator's origin are documents that neither follows further.
+    if (document->templateOwner != nullptr)
+        document = document->templateOwner;
+    if (document->host == nullptr && document->originDocument != nullptr)
+        document = document->originDocument;
+    if (document->templateOwner != nullptr)
+        document = document->templateOwner;
+    return document->host != nullptr ? document->host->agent : nullptr;
+}
+
+PrClockTime domDocumentNow(const PrDomDocument* document) {
+    if (document->clock != nullptr)
+        return prClockNow(document->clock);
+    const PrDomDocument* from = document->templateOwner != nullptr ? document->templateOwner : document->originDocument;
+    PR_ASSERT(from != nullptr);
+    return domDocumentNow(from);
 }
 
 void domNodeRetain(PrDomNode* node) {
@@ -2107,6 +2132,23 @@ DomElementState* domElementState(PrDomElement* element) {
     return element->state;
 }
 
+void domRememberFocus(PrDomElement* subject, PrDomElement* PR_NULLABLE element) {
+    domTakeRememberedFocus(subject);
+    if (element == nullptr)
+        return;
+    domElementState(subject)->previouslyFocused = element;
+    domElementState(element)->rememberedBy.push(subject);
+}
+
+PrDomElement* PR_NULLABLE domTakeRememberedFocus(PrDomElement* subject) {
+    PrDomElement* element = subject->state != nullptr ? subject->state->previouslyFocused : nullptr;
+    if (element == nullptr)
+        return nullptr;
+    subject->state->previouslyFocused = nullptr;
+    element->state->rememberedBy.removeFirst(subject);
+    return element;
+}
+
 void domTreeChanged(PrDomDocument* document) {
     static Atomic<uint64_t> versions;
     document->treeVersion = versions.fetchAddRelaxed(1) + 1;
@@ -2343,6 +2385,42 @@ bool domNodePrecedes(const PrDomNode* a, const PrDomNode* b) {
     return false;
 }
 
+bool domNodeShadowIncludingPrecedes(const PrDomNode* a, const PrDomNode* b) {
+    auto depth = [](const PrDomNode* node) {
+        uint32_t count = 0;
+        for (const PrDomNode* at = domShadowIncludingParent(node); at != nullptr; at = domShadowIncludingParent(at))
+            ++count;
+        return count;
+    };
+    uint32_t aDepth = depth(a);
+    uint32_t bDepth = depth(b);
+    bool aShallower = aDepth < bDepth;
+    while (aDepth > bDepth) {
+        a = domShadowIncludingParent(a);
+        --aDepth;
+    }
+    while (bDepth > aDepth) {
+        b = domShadowIncludingParent(b);
+        --bDepth;
+    }
+    if (a == b)
+        return aShallower;
+    while (domShadowIncludingParent(a) != domShadowIncludingParent(b)) {
+        a = domShadowIncludingParent(a);
+        b = domShadowIncludingParent(b);
+    }
+    // Under one host, its shadow root comes before its children.
+    if (domNodeShadowRoot(a) != nullptr)
+        return true;
+    if (domNodeShadowRoot(b) != nullptr)
+        return false;
+    for (const PrDomNode* next = a->next; next != nullptr; next = next->next) {
+        if (next == b)
+            return true;
+    }
+    return false;
+}
+
 const PrDomElement* PR_NULLABLE domDocumentElement(const PrDomDocument* document) {
     for (const PrDomNode* child = document->first; child != nullptr; child = child->next) {
         if (const PrDomElement* element = domElementFromNode(child))
@@ -2478,6 +2556,12 @@ void domAttach(PrDomNode* parent, PrDomNode* child, PrDomNode* PR_NULLABLE befor
     domAdopt(parent->document, child);
     removeDetached(child);
     link(parent, child, before, stepped);
+}
+
+void domRunConnectionSteps(RawArray<PrDomElement* PR_NONNULL>* stepped) {
+    RawArray<PrDomElement* PR_NONNULL> scripts;
+    runConnectionSteps(stepped, &scripts);
+    runPostConnectionSteps(&scripts);
 }
 
 void domDetach(PrDomNode* child, RawArray<PrDomElement* PR_NONNULL>* PR_NULLABLE stepped) {
@@ -2624,9 +2708,9 @@ void domReplaceAll(PrDomNode* parent, PrDomNode* PR_NULLABLE node) {
     domNodeRetain(parent);
     if (node != nullptr)
         domNodeRetain(node);
-    if (node != nullptr && node->parent != nullptr)
-        domRemove(node);
-    // dom/#concept-node-replace-all: one record for the children and the nodes that replace them.
+    // dom/#concept-node-replace-all: one record for the children and the nodes that replace them. A node that is one of
+    // the children is removed with them, under that record. One in another parent leaves it once they are removed, as
+    // inserting it adopts it, with a record of its own.
     bool observed = domMutationsObserved(parent->document);
     RawArray<PrDomNode* PR_NONNULL> removed;
     RawArray<PrDomNode* PR_NONNULL> added;
@@ -2642,6 +2726,13 @@ void domReplaceAll(PrDomNode* parent, PrDomNode* PR_NULLABLE node) {
     // The children are removed in tree order, so that each has no earlier sibling left for its removal to reach.
     while (parent->first != nullptr)
         domRemove(parent->first);
+    if (node != nullptr && node->parent != nullptr) {
+        if (observed)
+            domSuppressMutations(document, false);
+        domRemove(node);
+        if (observed)
+            domSuppressMutations(document, true);
+    }
     if (node != nullptr)
         domInsert(parent, node, nullptr);
     if (observed) {
@@ -2677,6 +2768,8 @@ void domRemove(PrDomNode* node) {
         PrDomNode* removed[] = {node};
         domQueueTreeRecord(parent, nullptr, 0, removed, 1, node->previous, node->next);
     }
+    if (parent->document->observers != nullptr)
+        domMutationNodeRemoved(parent, node);
     RawArray<PrDomElement* PR_NONNULL> stepped;
     PrDomNode* next = node->next;
     domDetach(node, connected ? &stepped : nullptr);

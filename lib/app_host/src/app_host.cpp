@@ -14,6 +14,7 @@
 #include "pr/count_of.h"
 #include "pr/environment.h"
 #include "pr/file.h"
+#include "pr/file_path.h"
 #include "pr/float.h"
 #include "pr/mcp.h"
 #include "pr/mcp_http.h"
@@ -36,11 +37,8 @@ namespace pr_impl {
 
 namespace {
 
-// The time that a step of the clock moves it by, in seconds.
-constexpr double kFrameStep = 1.0 / 60.0;
-
-// The longest that a tool call runs before the host cancels it, in seconds.
-constexpr double kCallLimitSeconds = 60;
+// The longest that a tool call runs before the host cancels it, in milliseconds.
+constexpr double kCallLimitMilliseconds = 60000;
 
 // The longest that a screenshot waits for a window that presents nothing yet, in milliseconds.
 constexpr double kCaptureWaitMilliseconds = 10000;
@@ -65,13 +63,10 @@ struct HostWindow {
 
     PrVec2 extent;
     bool wantsFrame;
-    double frameTime;
     uint32_t frames;                // the frames that began
-    bool settling;                  // the window's last frame was settling (PrAppOutput::settling)
     PrVec2 pointer;                 // where the injected pointer is
-    double lastTime;                // the time of the frame before, on the host's clock
-    bool framed;                    // the window had a frame
     bool shown;                     // a frame of the window was not settling, so the window shows the application
+    bool capturing;                 // a capture waits for the window's next frame
 };
 
 // A capture that a window was asked for. The application's thread and the thread that hands over the pixels share it,
@@ -81,9 +76,15 @@ struct Capture {
     HostWindow* PR_NULLABLE window;     // null once the window is destroyed
     PrCommandCall* PR_NULLABLE call;    // null once the call is cancelled
     bool delivered;
-    RawArray<uint8_t> rgba;             // rows of 4 bytes a pixel, without padding
+    RawArray<uint8_t> rgba;             // the last frame delivered: rows of 4 bytes a pixel, without padding
     PrUVec2 extent;
-    double deadline;                    // until when an empty capture asks again, on the monotonic clock, in ms
+    PrClockTime deadline;               // until when an empty capture asks again, on the host's clock
+
+    // The window's frame that the capture is of, the next to begin once it was asked for (HostWindow::frames), and
+    // whether that frame ran and was settling. A capture is judged by its own frame, not by the window's latest.
+    uint32_t frame;
+    bool framed;
+    bool settling;
 };
 
 // A tool call of the endpoint. The loop owns `mcp`, and the application's thread the rest until the job's outcome is
@@ -115,6 +116,7 @@ struct Job {
 
 struct Host : PrAppHost {
     PrApp* app;
+    const PrClock* clock;
     PrRawString name;
     PrRawString version;
     PrCommandRegistry* commands;
@@ -122,15 +124,9 @@ struct Host : PrAppHost {
     uint64_t nextTimer;
     struct BuiltInContext* builtIns;    // the contexts of the built-in commands, by their index in kBuiltIns
 
-    // The clock of the frames. While it runs, it is the system's time plus `offset`. While it is paused, it is
-    // `pausedTime`, which steps move.
-    bool paused;
-    double pausedTime;
-    double offset;
-    uint32_t stepsOwed;
-
     // Automation, while it is on.
     PrNet* PR_NULLABLE net;
+    PrFileSystem* PR_NULLABLE files;
     PrMcpServer* PR_NULLABLE server;
     PrMcpHttp* PR_NULLABLE endpoint;
     uint16_t port;
@@ -151,16 +147,6 @@ struct Host : PrAppHost {
     RawArray<uint32_t> cancels;         // the ids of the jobs that clients cancelled
     RawArray<Capture*> captures;        // every capture until the host is freed
 };
-
-// Returns the time of the host's clock for a frame whose system time is `time`.
-double clockTime(const Host* host, double time) {
-    return host->paused ? host->pausedTime : time + host->offset;
-}
-
-void requestFrames(Host* host) {
-    for (HostWindow* window : host->windows)
-        prAppWindowRequestFrame(window->window);
-}
 
 // Returns the window that the call's `window` argument numbers, or else the active window, or else the first. Fails the
 // call and returns null if the host has no such window.
@@ -187,7 +173,7 @@ HostWindow* PR_NULLABLE windowOf(Host* host, PrCommandCall* call) {
 // Delivers `event`, which the host made, to the window as the system delivers its events, and asks for the frame that
 // handles it.
 void inject(HostWindow* window, PrAppEvent event) {
-    event.time = prAppNow(window->host->app);
+    event.time = prClockNow(prAppClock(window->host->app));
     window->inner.event(window->inner.context, window->window, &event);
     prAppWindowRequestFrame(window->window);
 }
@@ -316,56 +302,6 @@ void runScroll(Host* host, PrCommandCall* call) {
     inject(window, event);
 }
 
-// The clock
-
-// Stops the clock at the time of the latest frame, so that the frames after it see only the steps that move it.
-void pause(Host* host) {
-    if (host->paused)
-        return;
-    bool framed = false;
-    double latest = 0;
-    for (const HostWindow* window : host->windows) {
-        if (window->framed && (!framed || window->lastTime > latest))
-            latest = window->lastTime;
-        framed = framed || window->framed;
-    }
-    host->pausedTime = framed ? latest : prAppNow(host->app) + host->offset;
-    host->paused = true;
-}
-
-void runPause(Host* host, PrCommandCall*) {
-    pause(host);
-}
-
-void runResume(Host* host, PrCommandCall*) {
-    if (!host->paused)
-        return;
-    host->offset = host->pausedTime - prAppNow(host->app);
-    host->paused = false;
-    requestFrames(host);
-}
-
-// Pauses the clock, and owes `frames` steps, one at each frame. The call is answered once the steps are shown, as each
-// command that changes the application is.
-void stepFrames(Host* host, PrCommandCall* call, int64_t frames) {
-    if (host->windows.count == 0) {
-        prCommandCallFail(call, PrStatus_NotFound, "The application has no window to step.");
-        return;
-    }
-    pause(host);
-    host->stepsOwed += frames > 0 ? uint32_t(frames) : 1;
-    requestFrames(host);
-}
-
-void runStep(Host* host, PrCommandCall* call) {
-    stepFrames(host, call, prCommandCallInteger(call, "frames", 1));
-}
-
-void runAdvance(Host* host, PrCommandCall* call) {
-    double seconds = prCommandCallNumber(call, "seconds", 0);
-    stepFrames(host, call, int64_t(prF64Ceil(seconds / kFrameStep - 1e-9)));
-}
-
 // Windows and pictures
 
 constexpr PrCommandField kWindowListItemFields[] = {
@@ -415,12 +351,14 @@ void runWindows(Host* host, PrCommandCall* call) {
     prJsonWriterEndObject(writer);
 }
 
-// Takes the pixels of a capture, on any thread, and wakes the application to encode them.
+// Takes the pixels of a capture, on any thread, and wakes the application to encode them. Each delivery is a whole
+// frame that replaces the one before it, as a capture that asks again receives a frame each time.
 void captured(void* PR_NULLABLE context, PrPixelView rgba) {
     Capture* state = static_cast<Capture*>(context);
     Host* host = state->host;
     prMutexLock(&host->mutex);
     state->extent = rgba.data != nullptr ? rgba.extent : PrUVec2{};
+    state->rgba.clear();
     size_t row = size_t(state->extent.x) * 4;
     for (uint32_t y = 0; y < state->extent.y; ++y)
         state->rgba.append(rgba.data + size_t(y) * rgba.stride, uint32_t(row));
@@ -437,7 +375,8 @@ void runScreenshot(Host* host, PrCommandCall* call) {
     capture->host = host;
     capture->window = window;
     capture->call = call;
-    capture->deadline = prTimeMonotonicMilliseconds() + kCaptureWaitMilliseconds;
+    capture->deadline = prClockNow(host->clock) + kCaptureWaitMilliseconds;
+    capture->frame = window->frames + 1;
     // The pixels arrive no sooner than the window's next frame, after this call returns, and the wake that they send
     // finds the capture among the host's.
     if (!prAppWindowRequestCapture(window->window, captured, capture)) {
@@ -452,6 +391,7 @@ void runScreenshot(Host* host, PrCommandCall* call) {
         Capture* c = static_cast<Capture*>(context);
         c->call = nullptr;
     }, capture);
+    window->capturing = true;
     prAppWindowRequestUnpacedFrame(window->window);
 }
 
@@ -466,11 +406,19 @@ void finishCaptures(Host* host) {
             continue;
         }
         // A window that presents nothing yet, as while its device is made, answers with no pixels, and the capture asks
-        // again at the next frame, until its deadline. A window whose frame was settling is not ready to draw, and the
-        // capture asks again until it is, within the call's limit.
-        bool empty = capture->rgba.count == 0 && prTimeMonotonicMilliseconds() < capture->deadline;
-        if (capture->call != nullptr && capture->window != nullptr && (empty || capture->window->settling)) {
+        // again at the next frame, until its deadline. A capture of a frame that was settling is not of a frame ready
+        // to draw, and asks again until it is, within the call's limit. Pixels that arrive before their frame has
+        // reported whether it settled wait for the report (windowFrame).
+        bool waiting = capture->call != nullptr && capture->window != nullptr;
+        bool empty = capture->rgba.count == 0 && prClockNow(host->clock) < capture->deadline;
+        if (waiting && !empty && !capture->framed) {
+            ++i;
+            continue;
+        }
+        if (waiting && (empty || capture->settling)) {
             capture->delivered = false;
+            capture->framed = false;
+            capture->frame = capture->window->frames + 1;
             again.push(capture);
             ++i;
             continue;
@@ -507,6 +455,7 @@ void finishCaptures(Host* host) {
     for (Capture* capture : again) {
         HostWindow* window = capture->window;
         prAppWindowRequestCapture(window->window, captured, capture);
+        window->capturing = true;
         prAppWindowRequestUnpacedFrame(window->window);
     }
     again.reset();
@@ -766,7 +715,7 @@ void runAct(Host* host, PrCommandCall* call) {
 }
 
 void runQuit(Host* host, PrCommandCall*) {
-    prAppStop(host->app);
+    prAppRequestQuit(host->app);
 }
 
 // The built-in commands
@@ -792,7 +741,7 @@ constexpr PrCommandField kPointParams[] = {
 constexpr PrCommandField kClickParams[] = {
     kPointParams[0],
     kPointParams[1],
-    {.name = "button", .kind = PrCommandValueKind_Integer, .description = "0 for the primary button, 1 for the middle, 2 for the secondary"},
+    {.name = "button", .kind = PrCommandValueKind_Integer, .description = "0 for the primary button, 1 for the secondary, 2 for the middle"},
     {.name = "count", .kind = PrCommandValueKind_Integer, .description = "The presses, as 2 for a double click"},
     kWindowParam,
 };
@@ -828,9 +777,13 @@ constexpr PrCommandField kInspectParams[] = {
     },
     kWindowParam,
 };
+
+// Each of the semantic actions, by its name (prSemanticActionName).
 constexpr PrStringView kActions[] = {
-    "press", "focus", "setValue", "increment", "decrement", "expand", "collapse", "select", "scrollIntoView",
+    "press", "focus", "setValue", "increment", "decrement", "expand", "collapse", "select", "scrollIntoView", "showMenu",
 };
+static_assert(countOf(kActions) == kPrSemanticActionCount, "app.act takes each of the semantic actions");
+
 constexpr PrCommandField kActParams[] = {
     {.name = "address", .kind = PrCommandValueKind_String, .description = "The node's address, from app.inspect"},
     {.name = "role", .kind = PrCommandValueKind_String, .description = "The node's role, which with its name finds it in place of an address"},
@@ -845,12 +798,6 @@ constexpr PrCommandField kActParams[] = {
     },
     {.name = "value", .kind = PrCommandValueKind_String, .description = "The text or the number that setValue sets"},
     kWindowParam,
-};
-constexpr PrCommandField kStepParams[] = {
-    {.name = "frames", .kind = PrCommandValueKind_Integer, .description = "The frames to step, 1 if none is given"},
-};
-constexpr PrCommandField kAdvanceParams[] = {
-    {.name = "seconds", .kind = PrCommandValueKind_Number, .required = true, .description = "The time to advance by"},
 };
 constexpr PrCommandField kSize[] = {
     {.name = "width", .kind = PrCommandValueKind_Integer, .required = true, .description = "In pixels"},
@@ -873,13 +820,18 @@ struct BuiltIn {
 };
 
 constexpr BuiltIn kBuiltIns[] = {
-    {"app.quit", "Quit", "Stops the application.", PrCommandFlag_Danger, nullptr, 0, nullptr, runQuit},
+    {
+        "app.quit", "Quit", "Asks the application to quit, which it may first ask the user about, as about unsaved work.",
+        PrCommandFlag_Danger, nullptr, 0, nullptr, runQuit,
+    },
     {
         "app.windows", "Windows", "Lists the application's windows.",
         PrCommandFlags(PrCommandFlag_Hidden | PrCommandFlag_Query), nullptr, 0, &kWindowList, runWindows,
     },
     {
-        "app.screenshot", "Screenshot", "Answers with a PNG of the window's next frame.",
+        "app.screenshot", "Screenshot",
+        "Answers with a PNG of the window's next settled frame: what the application draws in the window. Popups and "
+            "dialogs in windows of their own, and native views over the window, such as a live web page, are not in it.",
         PrCommandFlags(PrCommandFlag_Hidden | PrCommandFlag_Query | PrCommandFlag_Image), &kWindowParam, 1,
         &kScreenshotResult, runScreenshot,
     },
@@ -894,22 +846,6 @@ constexpr BuiltIn kBuiltIns[] = {
     {
         "app.act", "Act", "Has a node of the window's tree (app.inspect) do one of its actions, as the user's input would.",
         PrCommandFlags(PrCommandFlag_Hidden | PrCommandFlag_Input), kActParams, countOf(kActParams), nullptr, runAct,
-    },
-    {
-        "app.clock.pause", "Pause Clock", "Stops the frames' clock: time stands still.", PrCommandFlag_Hidden, nullptr, 0,
-        nullptr, runPause,
-    },
-    {
-        "app.clock.resume", "Resume Clock", "Runs the frames' clock again.", PrCommandFlag_Hidden, nullptr, 0, nullptr,
-        runResume,
-    },
-    {
-        "app.clock.step", "Step Clock", "Pauses the clock, and steps it by frames of 1/60 s.",
-        PrCommandFlag_Hidden, kStepParams, countOf(kStepParams), nullptr, runStep,
-    },
-    {
-        "app.clock.advance", "Advance Clock", "Pauses the clock, and advances it by a time, in frames of 1/60 s.",
-        PrCommandFlag_Hidden, kAdvanceParams, countOf(kAdvanceParams), nullptr, runAdvance,
     },
     {
         "app.input.key", "Press Key", "Presses and releases a key with modifiers.",
@@ -1114,16 +1050,16 @@ void finishJob(Host* host, Job* job) {
     host->running.removeFirst(job);
     job->endedAt = job->window->frames;
     host->showing.push(job);
-    prAppTimerSet(host->app, kTimerTag | job->id, kCallLimitSeconds, 0);
+    prAppTimerSet(host->app, kTimerTag | job->id, kCallLimitMilliseconds, 0);
     prAppWindowRequestFrame(job->window->window);
 }
 
-// Ends the jobs that wait for `window` to receive what they did, once a frame that began after them has run and the
-// clock owes no step, or once the window is gone, for a false `framed`.
+// Ends the jobs that wait for `window` to receive what they did, once a frame that began after them has run, or once
+// the window is gone, for a false `framed`.
 void showJobs(Host* host, const HostWindow* window, bool framed) {
     for (uint32_t i = 0; i < host->showing.count;) {
         Job* job = host->showing.data[i];
-        if (job->window != window || (framed && (job->endedAt >= window->frames || host->stepsOwed != 0))) {
+        if (job->window != window || (framed && job->endedAt >= window->frames)) {
             ++i;
             continue;
         }
@@ -1249,7 +1185,7 @@ void runJobs(Host* host) {
         }
         if (unshown) {
             host->held.push(job);
-            prAppTimerSet(host->app, kTimerTag | job->id, kCallLimitSeconds, 0);
+            prAppTimerSet(host->app, kTimerTag | job->id, kCallLimitMilliseconds, 0);
             continue;
         }
         PrJsonValueIndex object = 0;
@@ -1284,7 +1220,7 @@ void runJobs(Host* host) {
             finishJob(host, job);
         } else {
             job->call = call;
-            prAppTimerSet(host->app, kTimerTag | job->id, kCallLimitSeconds, 0);
+            prAppTimerSet(host->app, kTimerTag | job->id, kCallLimitMilliseconds, 0);
         }
     }
     incoming.reset();
@@ -1357,7 +1293,7 @@ void writeRecord(Host* host, PrStringView token) {
     PrRawString directory = prEnvironmentVariable("PR_AUTOMATION_DIRECTORY");
     PrTextBuffer path{};
     if (prRawStringIsEmpty(&directory)) {
-        PrRawString temporary = prFileUserDirectory(PrFileUserDirectory_Temporary);
+        PrRawString temporary = prFileLocationPath(host->files, PrFileLocation_Temporary);
         prTextBufferAppend(&path, prRawStringView(&temporary));
         prFilePathAppend(&path, "prax");
         prFilePathAppend(&path, "automation");
@@ -1366,7 +1302,8 @@ void writeRecord(Host* host, PrStringView token) {
         prTextBufferAppend(&path, prRawStringView(&directory));
     }
     prRawStringReset(&directory);
-    prFileCreateDirectory(prTextBufferView(&path));
+    // The directory holds the records of every application of the user's, which hold their tokens.
+    prFileDirectoryCreate(host->files, prTextBufferView(&path), PrFileDirectoryMode_Private);
     char digits[kPrU64TextMaxBytes];
     uint32_t pid = prEnvironmentProcessId();
     PrRawString file = prRawStringCopy(PrStringView{digits, prU64Format(pid, digits, 10)});
@@ -1395,11 +1332,11 @@ void writeRecord(Host* host, PrStringView token) {
     prJsonWriterKey(writer, "session");
     prJsonWriterString(writer, prRawStringView(&session));
     prJsonWriterKey(writer, "started");
-    prJsonWriterNumber(writer, double(prTimeSystemToUnixSeconds(prTimeSystemNow())));
+    prJsonWriterNumber(writer, double(prTimeSystemToUnixSeconds(prClockSystemNow(host->clock))));
     prJsonWriterEndObject(writer);
     PrStringView text = prJsonWriterText(writer);
     host->record = prRawStringCopy(prTextBufferView(&path));
-    if (!prFileWritePrivate(prRawStringView(&host->record), PrByteView{
+    if (!prFileWritePrivate(host->files, prRawStringView(&host->record), PrByteView{
             reinterpret_cast<const uint8_t*>(text.data),
             text.size,
     })) {
@@ -1411,9 +1348,9 @@ void writeRecord(Host* host, PrStringView token) {
     prTextBufferReset(&path);
 }
 
-// Starts automation if the environment asks for it and the application gave a network.
+// Starts automation if the environment asks for it and the application gave a network and a file system.
 void startAutomation(Host* host) {
-    if (host->net == nullptr || !prAppHostAutomationRequested())
+    if (host->net == nullptr || host->files == nullptr || !prAppHostAutomationRequested())
         return;
     // The token is random, and only the record that the user may read holds it.
     uint8_t bytes[16];
@@ -1428,8 +1365,7 @@ void startAutomation(Host* host) {
         .version = prRawStringView(&host->version),
         .instructions = "The application's commands, which its menus and keys also run. app.inspect and app.screenshot "
             "show a window, and app.act and the app.input commands drive it as a user does. A command that changes the "
-            "application answers once its window shows what it did. app.clock.pause holds time still, so that the "
-            "application changes only through the commands and the steps of app.clock.step.",
+            "application answers once its window shows what it did.",
         .listTools = listTools,
         .callTool = callTool,
         .context = host,
@@ -1464,7 +1400,7 @@ void stopAutomation(Host* host) {
     if (host->server == nullptr)
         return;
     if (!prRawStringIsNull(&host->record))
-        prFileRemove(prRawStringView(&host->record));
+        prFileRemove(host->files, prRawStringView(&host->record));
     prRawStringReset(&host->record);
     // The calls that wait are cancelled, and their jobs' outcomes reach the loop before it stops.
     prNetPostBlocking(host->net, [](void* PR_NULLABLE context) {
@@ -1500,35 +1436,30 @@ bool windowOpen(void* PR_NULLABLE context, PrAppWindow* window, const PrAppFrame
 PrAppOutput windowFrame(void* PR_NULLABLE context, PrAppWindow* window, const PrAppFrame* frame) {
     HostWindow* hostWindow = static_cast<HostWindow*>(context);
     Host* host = hostWindow->host;
-    // A paused clock moves by a step at each frame that owes one, and stands still otherwise.
-    bool stepped = host->paused && host->stepsOwed != 0;
-    if (stepped) {
-        host->pausedTime += kFrameStep;
-        --host->stepsOwed;
-    }
     PrAppFrame timed = *frame;
-    timed.time = clockTime(host, frame->time);
-    timed.delta = hostWindow->framed ? timed.time - hostWindow->lastTime : 0;
-    hostWindow->lastTime = timed.time;
-    hostWindow->framed = true;
     hostWindow->extent = frame->extent;
     // A frame after a command that waits for it resolves all that the window received.
     for (const Job* job : host->showing)
         timed.drain = timed.drain || job->window == hostWindow;
+    // The frame after a capture's request renders for it.
+    timed.capture = hostWindow->capturing;
+    hostWindow->capturing = false;
     ++hostWindow->frames;
     PrAppOutput output = hostWindow->inner.frame(hostWindow->inner.context, window, &timed);
     hostWindow->wantsFrame = output.wantsFrame;
-    // The time of a scheduled frame is on the host's clock, which the window's own clock differs from by `offset`.
-    hostWindow->frameTime = output.frameTime;
-    if (output.frameTime > 0 && !host->paused)
-        output.frameTime -= host->offset;
-    // A paused clock runs no frame for time, which stands still, but runs those that finish what a frame left settling,
-    // and those that it owes steps to.
-    if (host->paused) {
-        output.frameTime = 0;
-        output.wantsFrame = (output.wantsFrame && output.settling) || host->stepsOwed != 0;
+    // The captures of this frame are judged by whether it settled. Pixels that arrived first wait for this.
+    bool judged = false;
+    prMutexLock(&host->mutex);
+    for (Capture* capture : host->captures) {
+        if (capture->window != hostWindow || capture->framed || capture->frame != hostWindow->frames)
+            continue;
+        capture->framed = true;
+        capture->settling = output.settling;
+        judged = judged || capture->delivered;
     }
-    hostWindow->settling = output.settling;
+    prMutexUnlock(&host->mutex);
+    if (judged)
+        prAppWake(host->app);
     showJobs(host, hostWindow, true);
     if (!output.settling && !hostWindow->shown) {
         hostWindow->shown = true;
@@ -1611,15 +1542,17 @@ bool prAppHostAutomationRequested(void) {
 PrAppHost* prAppHostCreate(const PrAppHostDesc* desc) {
     Host* host = allocZeroed<Host>();
     host->app = desc->app;
+    host->clock = desc->clock;
     host->name = prRawStringCopy(desc->name);
     host->version = prRawStringCopy(desc->version);
     host->commands = desc->commands;
     host->net = desc->net;
+    host->files = desc->files;
     host->stored = desc->compress == nullptr ? prCompressCodecSetCreate(nullptr, 0) : nullptr;
     host->compress = desc->compress != nullptr ? desc->compress : host->stored;
     host->record = prRawStringNull();
     prMutexInit(&host->mutex);
-    host->builtIns = static_cast<BuiltInContext*>(prMemoryAlloc(sizeof(BuiltInContext) * countOf(kBuiltIns)));
+    host->builtIns = allocArray<BuiltInContext>(countOf(kBuiltIns));
     for (uint32_t i = 0; i < countOf(kBuiltIns); ++i) {
         const BuiltIn& builtIn = kBuiltIns[i];
         host->builtIns[i] = BuiltInContext{host, builtIn.run};

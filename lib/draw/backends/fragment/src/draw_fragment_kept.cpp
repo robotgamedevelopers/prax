@@ -27,8 +27,7 @@ constexpr uint64_t kKeptIdleBuilds = 240;
 // would hash alike the keys that differ only in fields that it weighs by zero.
 uint32_t keptHash(const FragmentKeptKey& k) {
     uint32_t words[9] = {
-        uint32_t(k.list), uint32_t(k.list >> 32), k.extent.x, k.extent.y,
-        uint32_t(k.precise) | uint32_t(k.mipmapped) << 1,
+        uint32_t(k.list), uint32_t(k.list >> 32), k.extent.x, k.extent.y, uint32_t(k.precise) | uint32_t(k.mipmapped) << 1,
     };
     prMemCopy(words + 5, &k.area, sizeof k.area);
     return uint32_t(prHashBytes(words, sizeof words, 0));
@@ -36,8 +35,8 @@ uint32_t keptHash(const FragmentKeptKey& k) {
 
 // Returns true if two keys are equal. The areas compare as bits, as they hash.
 bool sameKept(const FragmentKeptKey& a, const FragmentKeptKey& b) {
-    return a.list == b.list && prMemEquals(&a.area, &b.area, sizeof a.area) && a.extent.x == b.extent.x &&
-        a.extent.y == b.extent.y && a.precise == b.precise && a.mipmapped == b.mipmapped;
+    return a.list == b.list && prMemEquals(&a.area, &b.area, sizeof a.area) &&
+        a.extent.x == b.extent.x && a.extent.y == b.extent.y && a.precise == b.precise && a.mipmapped == b.mipmapped;
 }
 
 // Returns the texels of a layer of `extent`, and of its mip levels down to one texel if it is mipmapped.
@@ -500,13 +499,34 @@ bool fragmentSourceTexture(FragmentWalk& w, const PrDrawSource& source, PrRect t
         FragmentSourceTexture* out) {
     bool mipmapped = (sampling & PrDrawSamplingFlag_Kind) == PrDrawSampling_Mipmap;
     if (source.kind == PrDrawSourceKind_Texture) {
+        // The texture's view as it is now. One that holds nothing draws nothing.
+        PrDrawSampled sampled{};
+        if (!prDrawSourceSampled(source, &sampled))
+            return false;
+        const PrTextureView& view = sampled.view;
         *out = FragmentSourceTexture{
-            .hostTexture = source.texture,
-            .width = float(source.extent.x),
-            .height = float(source.extent.y),
-            .texels = source.rect,
-            .alpha = fragmentAlphaOf(source.alpha),
+            .hostTexture = view.texture,
+            .width = float(view.extent.x),
+            .height = float(view.extent.y),
+            .texels = sampled.rect,
+            .alpha = fragmentAlphaOf(view.alpha),
         };
+        if (view.ycbcr.bitDepth == 0)
+            return true;
+        // A texture of Y'CbCr that the build reads more than once is resolved, where it is, once.
+        RawArray<FragmentYcbcr>& pictures = w.b->ycbcrs;
+        uint32_t found = 0;
+        for (uint32_t i = 0; i < pictures.count && found == 0; ++i) {
+            if (pictures.data[i].texture.texture.id == view.texture.id)
+                found = i + 1;
+        }
+        if (found == 0) {
+            pictures.push(FragmentYcbcr{.texture = view, .extent = view.extent, .entry = kArrayMissing});
+            found = pictures.count;
+        }
+        out->hostTexture = PrGpuTexture{};
+        out->ycbcr = found;
+        out->alpha = FragmentAlpha_Opaque;
         return true;
     }
     if (source.kind != PrDrawSourceKind_List || source.list == nullptr || !(scale.x > 0) || !(scale.y > 0) ||

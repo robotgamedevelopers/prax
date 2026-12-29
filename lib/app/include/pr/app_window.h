@@ -9,6 +9,7 @@
 #include "pr/app_input.h"
 #include "pr/app_user_preferences.h"
 #include "pr/base.h"
+#include "pr/clock.h"
 #include "pr/command.h"
 #include "pr/geom.h"
 #include "pr/pixels.h"
@@ -104,17 +105,6 @@ enum {
 };
 typedef uint8_t PrAppPopupAdjustFlags;
 
-// The placement of a popup. The popup opens on `side` of `anchor`, aligned by `align`, and then moves by `offset`.
-// `anchor` is in the parent's logical pixels. For example, a menu opens Below its button with Start alignment, and a
-// submenu opens After its item.
-typedef struct PrAppPopupPlacement {
-    PrRect anchor;
-    PrAppPopupSide side;
-    PrAppPopupAlign align;
-    PrAppPopupAdjustFlags adjust;
-    PrVec2 offset;
-} PrAppPopupPlacement;
-
 // The direction of a layout's horizontal text, which decides where a popup's start and end sides are.
 enum {
     PrAppLayoutDirection_LeftToRight,
@@ -122,11 +112,24 @@ enum {
 };
 typedef uint8_t PrAppLayoutDirection;
 
+// The placement of a popup. The popup opens on `side` of `anchor`, `gap` px apart from it, on whichever side it flips
+// to, aligned by `align`. `anchor` is in the parent's logical pixels. For example, a menu opens Below its button with
+// Start alignment, and a submenu opens After its item. `direction` is that of the content that the popup opens from,
+// which decides where its After and Before sides and its Start and End alignments are.
+typedef struct PrAppPopupPlacement {
+    PrRect anchor;
+    PrAppPopupSide side;
+    PrAppPopupAlign align;
+    PrAppPopupAdjustFlags adjust;
+    PrAppLayoutDirection direction;
+    float gap;
+} PrAppPopupPlacement;
+
 // Returns the rectangle of a popup of `extent` that `placement` puts against its anchor, as a backend places a popup
 // window. The popup flips, slides and shrinks to stay within `work`, as far as the placement's adjustments allow. The
 // anchor, `work` and the result share one space, whose y grows downward. A program that draws a popup in its own window
 // places it this way.
-PrRect prAppPopupRect(const PrAppPopupPlacement* placement, PrVec2 extent, PrRect work, PrAppLayoutDirection direction);
+PrRect prAppPopupRect(PrAppPopupPlacement placement, PrVec2 extent, PrRect work);
 
 // The state of a window on the screen.
 enum {
@@ -203,8 +206,8 @@ typedef struct PrAppTitleBarRegion {
 // rises. It is false once the system raises its on-screen keyboard anyway (it is not using that keyboard for text, as
 // with the Simulator's Mac keyboard), until a keyboard is attached again.
 typedef struct PrAppFrame {
-    double time;                // seconds, from a monotonic clock
-    double delta;               // seconds since the window's previous frame, or zero for its first
+    PrClockTime time;           // on the application's clock (prAppClock)
+    double delta;               // milliseconds since the window's previous frame, or zero for its first
     PrVec2 extent;              // logical pixels
     PrAppDisplay display;
     PrAppUserPreferences preferences;
@@ -218,6 +221,10 @@ typedef struct PrAppFrame {
     // its input to take effect needs: a library that spreads the handling of input over frames, to stay responsive
     // under a burst of it, handles all of it in this frame. The application's host sets it.
     bool drain;
+
+    // Whether the frame is captured (prAppWindowRequestCapture): what presents into the window renders it, even if it
+    // would show what the window already shows, so that the capture takes it. The application's host sets it.
+    bool capture;
 } PrAppFrame;
 
 // Returns the frame's extent in target pixels: its extent at its display's pixel ratio, each axis rounded to the
@@ -246,9 +253,9 @@ typedef struct PrAppOutput {
     PrRect textInput;
     PrAppWindow* PR_NULLABLE textInputWindow;
 
-    // The time of the next frame for content that changes on its own at a known time, on the clock of PrAppFrame::time.
-    // Zero means none. Each output replaces the previous one's time.
-    double frameTime;
+    // The time of the next frame for content that changes on its own at a known time, on the application's clock
+    // (prAppClock), or the absent time for none. Each output replaces the previous one's time.
+    PrClockTime frameTime;
 
     // The regions of a custom title bar, in the window's logical pixels. They replace the previous output's regions,
     // and the window copies them. Where regions overlap, the later one wins, so a control in a drag region is a Client
@@ -361,7 +368,7 @@ void prAppWindowRequestUnpacedFrame(PrAppWindow* window);
 
 // Sets or returns the window's title. The setter copies the title, and the returned view is valid until the title
 // changes. The system shows the title in its window lists and to screen readers, even if a custom title bar draws it. A
-// change requests a frame.
+// change requests no frame: a program that draws the title in its content draws it as it draws the rest.
 void prAppWindowSetTitle(PrAppWindow* window, PrStringView title);
 PrStringView prAppWindowTitle(const PrAppWindow* window);
 

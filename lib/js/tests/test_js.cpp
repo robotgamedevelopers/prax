@@ -8,7 +8,11 @@
 #include "pr/js_class.h"
 #include "pr/string.h"
 
+#include "tools/harness/harness_clock.h"
+
 #include "tools/harness/test.h"
+
+using namespace harness;
 
 extern "C" int prTestJsCApi(void);
 
@@ -180,7 +184,7 @@ void countFreed(void* PR_NULLABLE context) {
 using namespace pr_impl;
 
 TEST_CASE("an object with [[IsHTMLDDA]] is undefined to typeof, false to ToBoolean, and == to undefined and null") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     PrJsRealm* realm = prJsRealmCreate(heap, nullptr);
     uint32_t scope = prJsScopeBegin(heap);
     PrJsObject* all = prJsObjectCreate(heap);
@@ -197,7 +201,7 @@ TEST_CASE("an object with [[IsHTMLDDA]] is undefined to typeof, false to ToBoole
 }
 
 TEST_CASE("a function made from text takes parameters that end in a comment, and keeps its body's lines") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     PrJsRealm* realm = prJsRealmCreate(heap, nullptr);
     uint32_t scope = prJsScopeBegin(heap);
     PrJsValue function = prJsUndefined();
@@ -214,7 +218,7 @@ TEST_CASE("a function made from text takes parameters that end in a comment, and
 }
 
 TEST_CASE("objects that nothing reaches are freed, and a root keeps what it reaches") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     uint32_t scope = prJsScopeBegin(heap);
     PrJsObject* kept = prJsObjectCreate(heap);
     PrJsObject* child = prJsObjectCreate(heap);
@@ -237,7 +241,7 @@ TEST_CASE("objects that nothing reaches are freed, and a root keeps what it reac
 }
 
 TEST_CASE("a registry's cell whose target died stays until its cleanup, and unregistering it then removes it") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     PrJsRealm* realm = prJsRealmCreate(heap, nullptr);
     CHECK(run(realm, "var held = []; var token = {}; var registry = new FinalizationRegistry(h => held.push(h));"
         "registry.register({}, 'a', token); registry.register({}, 'b'); 0") == "0");
@@ -250,7 +254,7 @@ TEST_CASE("a registry's cell whose target died stays until its cleanup, and unre
 }
 
 TEST_CASE("a weak reference's target lives until the host clears the kept objects, if the host clears them") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     PrJsRealm* realm = prJsRealmCreate(heap, nullptr);
     prJsHeapSetHostClearsKeptObjects(heap, true);
     CHECK(run(realm, "var ref = new WeakRef({}); var again = []; Promise.resolve().then(() => again.push(ref.deref())); 0") ==
@@ -274,7 +278,7 @@ TEST_CASE("a weak reference's target lives until the host clears the kept object
 }
 
 TEST_CASE("a class that a realm makes when it is first needed looks to script as if it were made at once") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     PrJsRealm* realm = prJsRealmCreate(heap, nullptr);
     defineLazyClasses(realm);
     CHECK(run(realm, "var d = Object.getOwnPropertyDescriptor(globalThis, 'Derived'); "
@@ -299,7 +303,7 @@ TEST_CASE("a class that a realm makes when it is first needed looks to script as
 }
 
 TEST_CASE("a realm that the host released is freed once nothing reaches it") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     uint32_t freed = 0;
     const PrJsRealmDesc counted = {.hostContext = &freed, .freedFn = countFreed};
     PrJsRealm* realm = prJsRealmCreate(heap, &counted);
@@ -313,7 +317,7 @@ TEST_CASE("a realm that the host released is freed once nothing reaches it") {
 }
 
 TEST_CASE("a released realm lives while another realm reaches its function, or a job of it waits") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     uint32_t freed = 0;
     PrJsRealm* main = prJsRealmCreate(heap, nullptr);
     const PrJsRealmDesc counted = {.hostContext = &freed, .freedFn = countFreed};
@@ -350,8 +354,81 @@ TEST_CASE("a released realm lives while another realm reaches its function, or a
     prJsHeapDestroy(heap);
 }
 
+// A host's queue of jobs (PrJsEnqueueJobFn), which holds them until the test runs or drops them.
+struct HostJobs {
+    Array<PrJsJob*> jobs;
+
+    static void enqueue(void* PR_NULLABLE context, PrJsJob* job) {
+        static_cast<HostJobs*>(context)->jobs.push(job);
+    }
+};
+
+TEST_CASE("a host's queue holds the heap's jobs, of their kinds, and runs or drops them in its own order") {
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
+    HostJobs host;
+    prJsHeapSetEnqueueJobFn(heap, HostJobs::enqueue, &host);
+    PrJsRealm* realm = prJsRealmCreate(heap, nullptr);
+    CHECK(run(realm, "globalThis.log = []; Promise.resolve().then(() => log.push('a'));"
+        " Promise.resolve().then(() => log.push('b')); 0") == "0");
+    REQUIRE(host.jobs.count() == 2);
+    CHECK(prJsHeapJobsQueued(heap));
+    // The host runs the second first, and the heap keeps what the first reads until it runs.
+    prJsHeapCollect(heap);
+    uint32_t scope = prJsScopeBegin(heap);
+    CHECK(prJsJobKind(host.jobs[1]) == PrJsJobKind_Promise);
+    CHECK(prJsJobRealm(host.jobs[1]) == realm);
+    prJsJobRun(host.jobs[1]);
+    prJsJobRun(host.jobs[0]);
+    prJsScopeEnd(heap, scope);
+    host.jobs.clear();
+    CHECK(!prJsHeapJobsQueued(heap));
+    CHECK(run(realm, "log.join()") == "b,a");
+
+    // A registry's cleanup is a job of its own kind, and a job that the host drops never runs.
+    CHECK(run(realm, "globalThis.registry = new FinalizationRegistry(held => log.push(held));"
+        " registry.register({}, 'gone'); 0") == "0");
+    prJsHeapCollect(heap);
+    REQUIRE(host.jobs.count() == 1);
+    CHECK(prJsJobKind(host.jobs[0]) == PrJsJobKind_FinalizationRegistryCleanup);
+    prJsJobDrop(host.jobs[0]);
+    host.jobs.clear();
+    CHECK(run(realm, "log.join()") == "b,a");
+
+    // A job that the host still holds as the heap goes has no realm, and only frees.
+    CHECK(run(realm, "Promise.resolve().then(() => log.push('c')); 0") == "0");
+    REQUIRE(host.jobs.count() == 1);
+    prJsHeapDestroy(heap);
+    CHECK(prJsJobRealm(host.jobs[0]) == nullptr);
+    prJsJobRun(host.jobs[0]);
+}
+
+TEST_CASE("a job that a dropped job queues as its heap goes is dropped at once, and no queue holds it") {
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
+    HostJobs host;
+    prJsHeapSetEnqueueJobFn(heap, HostJobs::enqueue, &host);
+    static struct {
+        PrJsRealm* realm;
+        String log;
+    } state;
+    state.realm = prJsRealmCreate(heap, nullptr);
+    state.log.clear();
+    PrJsJobFn ran = [](void* PR_NULLABLE) { state.log.append('r'); };
+    PrJsJobFn firstDropped = [](void* PR_NULLABLE) {
+        state.log.append('1');
+        // The drop of the job that it queues is called at once, as the heap goes.
+        prJsRealmEnqueueJob(state.realm, [](void* PR_NULLABLE) { state.log.append('r'); },
+            [](void* PR_NULLABLE) { state.log.append('2'); }, nullptr);
+    };
+    prJsRealmEnqueueJob(state.realm, ran, firstDropped, nullptr);
+    REQUIRE(host.jobs.count() == 1);
+    prJsHeapDestroy(heap);
+    CHECK(state.log == "12");
+    CHECK(host.jobs.count() == 1);
+    prJsJobDrop(host.jobs[0]);
+}
+
 TEST_CASE("a released realm that only old objects reach keeps what its fields hold through minor collections") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     PrJsRealm* main = prJsRealmCreate(heap, nullptr);
     PrJsRealm* other = prJsRealmCreate(heap, nullptr);
     uint32_t scope = prJsScopeBegin(heap);
@@ -368,7 +445,7 @@ TEST_CASE("a released realm that only old objects reach keeps what its fields ho
 }
 
 TEST_CASE("a value that a scope keeps outlives the holder that it was read from, until the scope ends") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     PrJsRealm* realm = prJsRealmCreate(heap, nullptr);
     uint32_t outer = prJsScopeBegin(heap);
     PrJsObject* holder = prJsObjectCreate(heap);
@@ -391,7 +468,7 @@ TEST_CASE("a value that a scope keeps outlives the holder that it was read from,
 }
 
 TEST_CASE("a realm that the host released and that lives at the heap's end is freed with the heap") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     uint32_t freed = 0;
     const PrJsRealmDesc counted = {.hostContext = &freed, .freedFn = countFreed};
     // The realm that the host still holds at the heap's end.
@@ -407,7 +484,7 @@ TEST_CASE("a realm that the host released and that lives at the heap's end is fr
 }
 
 TEST_CASE("a listener that closes over its node lives while C holds the tree, and is freed with it") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     PrJsRealm* realm = prJsRealmCreate(heap, nullptr);
     prJsHeapCollect(heap);
     uint32_t intrinsics = prJsHeapStats(heap).objects;
@@ -436,7 +513,7 @@ TEST_CASE("a listener that closes over its node lives while C holds the tree, an
 }
 
 TEST_CASE("a property on a node's wrapper lives while script reaches any node of its tree") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     PrJsRealm* realm = prJsRealmCreate(heap, nullptr);
     prJsHeapCollect(heap);
     uint32_t intrinsics = prJsHeapStats(heap).objects;
@@ -465,7 +542,7 @@ TEST_CASE("a property on a node's wrapper lives while script reaches any node of
 }
 
 TEST_CASE("a node that moves to another tree lives by that tree") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     PrJsRealm* realm = prJsRealmCreate(heap, nullptr);
     prJsHeapCollect(heap);
     uint32_t intrinsics = prJsHeapStats(heap).objects;
@@ -495,7 +572,7 @@ TEST_CASE("a node that moves to another tree lives by that tree") {
 }
 
 TEST_CASE("a wrapper without state is freed, and its handle gets a new one") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     PrJsRealm* realm = prJsRealmCreate(heap, nullptr);
     Tree tree = {.references = 1};
     Node node = {.tree = &tree};
@@ -518,7 +595,7 @@ TEST_CASE("a wrapper without state is freed, and its handle gets a new one") {
 }
 
 TEST_CASE("a script function that a store's import holds, which closes over the store, is freed with it") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     PrJsRealm* realm = prJsRealmCreate(heap, nullptr);
     prJsHeapCollect(heap);
     uint32_t intrinsics = prJsHeapStats(heap).objects;
@@ -545,7 +622,7 @@ TEST_CASE("a script function that a store's import holds, which closes over the 
 }
 
 TEST_CASE("a weak map's value lives while its key does, even when the value reaches the key") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     PrJsRealm* realm = prJsRealmCreate(heap, nullptr);
     CHECK(run(realm, "globalThis.map = new WeakMap(); globalThis.key = {};"
         "(() => { const v = {}; map.set(key, v); globalThis.kept = new WeakRef(v);"
@@ -561,7 +638,7 @@ TEST_CASE("a weak map's value lives while its key does, even when the value reac
 }
 
 TEST_CASE("a registry's callback takes the held values of the targets that died, in a job after the collection") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     PrJsRealm* realm = prJsRealmCreate(heap, nullptr);
     CHECK(run(realm, "globalThis.log = []; globalThis.registry = new FinalizationRegistry(held => log.push(held));"
         "(() => { registry.register({}, 'gone'); registry.register(globalThis.alive = {}, 'alive');"
@@ -577,7 +654,7 @@ TEST_CASE("a registry's callback takes the held values of the targets that died,
 }
 
 TEST_CASE("a wrapper that is a weak key or target keeps its identity while its root lives, and goes with it") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     PrJsRealm* realm = prJsRealmCreate(heap, nullptr);
     Tree tree = {.references = 1};
     Node node = {.tree = &tree};
@@ -605,7 +682,7 @@ TEST_CASE("a wrapper that is a weak key or target keeps its identity while its r
 }
 
 TEST_CASE("a collection marks a million objects") {
-    PrJsHeap* heap = prJsHeapCreate();
+    PrJsHeap* heap = prJsHeapCreate(manualClock());
     constexpr uint32_t kCount = 1000000;
     uint32_t scope = prJsScopeBegin(heap);
     PrJsObject* head = prJsObjectCreate(heap);

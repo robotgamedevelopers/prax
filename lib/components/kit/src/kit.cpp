@@ -13,10 +13,10 @@ namespace pr_impl {
 
 namespace {
 
-// The durations in seconds of a hover's crossfade in and out, and of a press's crossfade.
-constexpr double kHoverIn = 0.06;
-constexpr double kHoverOut = 0.12;
-constexpr double kPress = 0.05;
+// The durations in milliseconds of a hover's crossfade in and out, and of a press's crossfade.
+constexpr double kHoverIn = 60;
+constexpr double kHoverOut = 120;
+constexpr double kPress = 50;
 
 // Makes the text fonts of the theme's roles from its font set, and releases those of the previous theme.
 void makeFonts(PrKit& kit) {
@@ -51,6 +51,7 @@ void makeLooks(PrKit& kit) {
     look(PrKitLookId_ButtonPrimary, p.accent, p.accentHover, p.accentPress, p.accent, p.accentText, p.textInverse);
     look(PrKitLookId_ButtonGhost, clear, p.bg3, p.bg4, clear, p.text2, p.text2);
     look(PrKitLookId_ButtonDanger, p.bg3, p.bg4, p.bg2, p.line2, p.danger, p.text2);
+    look(PrKitLookId_ButtonLink, clear, clear, clear, clear, p.accent, p.accent);
     look(PrKitLookId_ButtonSelected, p.accentWeak, p.accentWeak, p.accentWeak, clear, p.accent, p.accent);
     // A disabled control keeps its shape and loses its color: a quiet fill, or none for a ghost, and faint text.
     look(PrKitLookId_ButtonDisabled, p.bg2, p.bg2, p.bg2, p.line1, p.text4, p.text4);
@@ -339,6 +340,10 @@ void KitFill::make(const PrKit& kit, PrLayoutDecorationStyle& decoration) const 
         fill = kitMix(kitMix(l.fill[PrKitState_Rest], l.fill[PrKitState_Hover], hover), l.fill[PrKitState_Press], press);
     decoration.background = kitColor16(fill);
     kitSetBorderColor(decoration, l.border);
+    if (underline) {
+        decoration.textDecorationLine = PrLayoutTextDecorationLine_Underline;
+        decoration.textDecorationColor = kitColor16(l.text);
+    }
     if (ring) {
         decoration.outlineColor = kitColor16(kit.theme.palette.accent);
         decoration.outlineStyle = PrDrawBorderStyle_Solid;
@@ -458,12 +463,12 @@ PrKitWrap kitTextWrap(const PrKit& kit, PrKitTextRole role, PrKitWrap wrap) {
 
 float kitHoverFactor(PrKit& kit, PrLayoutNode node) {
     bool over = prUiIsHovered(kit.ui, node) && (prUiFlags(kit.ui, node) & PrUiFlag_Disabled) == 0;
-    return prUiTween(kit.ui, node, &kKitOwner, KitStateKey_Hover, over ? 1.0f : 0.0f, over ? kHoverIn : kHoverOut, nullptr);
+    return prUiTween(kit.ui, node, &kKitOwner, KitStateKey_Hover, over ? 1.0f : 0.0f, over ? kHoverIn : kHoverOut, 0, nullptr);
 }
 
 float kitPressFactor(PrKit& kit, PrLayoutNode node) {
     bool down = prUiIsPressed(kit.ui, node, 0);
-    return prUiTween(kit.ui, node, &kKitOwner, KitStateKey_Press, down ? 1.0f : 0.0f, kPress, nullptr);
+    return prUiTween(kit.ui, node, &kKitOwner, KitStateKey_Press, down ? 1.0f : 0.0f, kPress, 0, nullptr);
 }
 
 PrVec2 kitExtent(const PrKit& kit, PrLayoutNode node) {

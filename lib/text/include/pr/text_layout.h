@@ -13,7 +13,9 @@
 #include "pr/raw_string.h"
 #include "pr/string_view.h"
 #include "pr/text.h"
+#include "pr/text_break.h"
 #include "pr/text_font.h"
+#include "pr/text_hyphen.h"
 #include "pr/vec.h"
 
 PR_ASSUME_NONNULL_BEGIN
@@ -51,18 +53,21 @@ typedef struct PrTextLayoutDesc {
 
     float lineHeight;                           // from the top of one line to the next, in px; zero for the font height
 
+    // Where words hyphenate at the end of a line (pr/text_break.h).
+    PrTextHyphens hyphens;
+
     // The settings that every run is shaped with (PrTextRun).
     const PrTextFeature* PR_NULLABLE features;
     uint32_t featureCount;
     PrTextKerning kerning;
     PrTextCaps caps;
-    PrTextPosition position;
+    PrTextVariantPosition position;
     PrTextSynthesisFlags synthesis;
 } PrTextLayoutDesc;
 
 // One line: its bytes of the text, including its line feed; its position, from the top left of the layout; and its
 // runs.
-typedef struct PrTextLine {
+typedef struct PrTextLayoutLine {
     uint32_t start;
     uint32_t end;
     float top;
@@ -72,7 +77,7 @@ typedef struct PrTextLine {
     float width;                                // the advance of the content, excluding the white space that ends it
     uint32_t runStart;                          // the range of the line's runs, by prTextLayoutRun
     uint32_t runCount;
-} PrTextLine;
+} PrTextLayoutLine;
 
 // Creates an empty layout, or frees one.
 PrTextLayout* prTextLayoutCreate(void);
@@ -88,7 +93,7 @@ PrVec2 prTextLayoutExtent(const PrTextLayout* layout);
 
 // Returns the lines, from the first.
 uint32_t prTextLayoutLineCount(const PrTextLayout* layout);
-PrTextLine prTextLayoutLine(const PrTextLayout* layout, uint32_t index);
+PrTextLayoutLine prTextLayoutLine(const PrTextLayout* layout, uint32_t index);
 
 // Returns the glyph runs of every line, with the runs of each line in order from its left, placed from the top left of
 // the layout. A run stays valid until the layout is set again.

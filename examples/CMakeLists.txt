@@ -62,7 +62,7 @@ foreach (file IN ITEMS "NotoSans[wdth,wght].ttf" "NotoSerif[wdth,wght].ttf" "Not
     list(APPEND gallery_fonts "${PR_FONT_BUNDLE_DIR}/${file}@font_bundle/${file}")
 endforeach()
 pr_resources(draw_gallery_scenes ${gallery_fonts})
-target_link_libraries(draw_gallery_scenes PUBLIC prax::draw prax::text prax::texture prax::core_cpp
+target_link_libraries(draw_gallery_scenes PUBLIC prax::draw prax::resource prax::text prax::texture prax::core_cpp
                                           PRIVATE prax::font prax::locale pr_warnings)
 
 # The draw gallery: the scenes animated in a window, rendered on the GPU and mapped to the display.
@@ -73,22 +73,36 @@ target_link_libraries(draw_gallery PRIVATE draw_gallery_scenes prax::gpu_select 
 target_link_libraries(draw_gallery PRIVATE prax::text_select)
 target_link_libraries(draw_gallery PRIVATE prax::task_select)
 target_link_libraries(draw_gallery PRIVATE prax::app_host prax::command prax::compress_select prax::net_select)
+target_link_libraries(draw_gallery PRIVATE prax::file prax::file_select prax::resource_select)
 
-# The video example: a video that lib/media decodes and lib/draw draws. The device imports each frame without a copy
-# where it can. ./dev.sh fetch videos fetches the example's video into third_party/videos.
+# The video example: videos that lib/media decodes and lib/draw draws, with Studio Kit's controls. The device imports
+# each frame without a copy where it can. ./dev.sh fetch videos fetches the example's videos into third_party/videos,
+# and encodes them in each format; a video that was not fetched is left out.
 pr_example(video
     video/main.cpp
-    FONT_FILES "NotoSans[wdth,wght].ttf"
-    DATA ${PROJECT_SOURCE_DIR}/third_party/videos/cat.mp4
+    FONT_BUNDLES Complete
 )
+pr_resources(video
+    ${PROJECT_SOURCE_DIR}/third_party/videos/cat.mp4@video/cat.mp4
+    ${PROJECT_SOURCE_DIR}/third_party/videos/sintel.mp4@video/sintel.mp4
+    ${PROJECT_SOURCE_DIR}/third_party/videos/formats/sintel-hevc.mp4@video/sintel-hevc.mp4
+    ${PROJECT_SOURCE_DIR}/third_party/videos/formats/sintel-hevc10.mp4@video/sintel-hevc10.mp4
+    ${PROJECT_SOURCE_DIR}/third_party/videos/formats/sintel-av1.mp4@video/sintel-av1.mp4
+    ${PROJECT_SOURCE_DIR}/third_party/videos/formats/sintel-av110.mp4@video/sintel-av110.mp4
+    ${PROJECT_SOURCE_DIR}/third_party/videos/formats/sintel-vp9.mp4@video/sintel-vp9.mp4
+    ${PROJECT_SOURCE_DIR}/third_party/videos/formats/sintel-vp910.mp4@video/sintel-vp910.mp4
+    ${PROJECT_SOURCE_DIR}/third_party/videos/formats/cosmos-hevc.mp4@video/cosmos-hevc.mp4
+    ${PROJECT_SOURCE_DIR}/third_party/videos/formats/cosmos-av1.mp4@video/cosmos-av1.mp4
+    ${PROJECT_SOURCE_DIR}/third_party/videos/formats/cosmos-vp9.mp4@video/cosmos-vp9.mp4)
 target_link_libraries(video PRIVATE prax::gpu_select prax::texture prax::app prax::draw prax::draw_select
                                     prax::app_select prax::gpu
-                                    prax::media
+                                    prax::media prax::components_kit prax::layout prax::ui prax::font_bundle
                                     prax::font prax::text prax::task prax::core_cpp)
 target_link_libraries(video PRIVATE prax::media_select)
 target_link_libraries(video PRIVATE prax::text_select)
 target_link_libraries(video PRIVATE prax::app_host prax::command prax::compress_select prax::net_select)
 target_link_libraries(video PRIVATE prax::task_select)
+target_link_libraries(video PRIVATE prax::file prax::file_select prax::resource prax::resource_select)
 
 # The feature drawings: a captioned drawing of each feature of lib/draw's list, and dense workloads that measure its
 # renderers. They are a library of their own, which the application and draw_bench link. Their fonts are the files of
@@ -108,13 +122,14 @@ add_library(draw_features_drawings STATIC
 )
 target_include_directories(draw_features_drawings PUBLIC ${PROJECT_SOURCE_DIR})
 pr_resources(draw_features_drawings ${PROJECT_SOURCE_DIR}/third_party/fonts@fonts)
-target_link_libraries(draw_features_drawings PUBLIC prax::compress_select prax::image_select prax::texture prax::app
+target_link_libraries(draw_features_drawings PUBLIC prax::compress_select prax::image_select prax::texture prax::app prax::file
                                                     prax::draw prax::font prax::text
                                                     prax::core_cpp
                                              PRIVATE prax::color prax::image prax::path prax::svg
                                                      pr_warnings)
 target_link_libraries(draw_features_drawings PRIVATE prax::font_select)
 target_link_libraries(draw_features_drawings PRIVATE prax::compress_builtin)
+target_link_libraries(draw_features_drawings PRIVATE prax::resource)
 
 # The feature drawings in a window, rendered on the GPU and mapped to the display, with SVG and bitmap glyphs decoded by
 # lib/svg's decoder.
@@ -127,13 +142,14 @@ target_link_libraries(draw_features PRIVATE prax::compress_select prax::image_se
 target_link_libraries(draw_features PRIVATE prax::text_select)
 target_link_libraries(draw_features PRIVATE prax::task_select)
 target_link_libraries(draw_features PRIVATE prax::app_host prax::command prax::compress_select prax::net_select)
+target_link_libraries(draw_features PRIVATE prax::file prax::file_select prax::resource_select)
 
 # The page editor: an HTML page edited through commands, each a step of the page's undo history. Its document and its
 # commands are a library of their own, which the editor and its tests link.
 add_library(page_editor_model STATIC page_editor/document.cpp page_editor/editor.cpp)
 target_include_directories(page_editor_model PUBLIC ${PROJECT_SOURCE_DIR})
 target_link_libraries(page_editor_model PUBLIC prax::html prax::dom prax::css prax::undo prax::command prax::app
-                                               prax::json prax::core prax::core_cpp
+                                               prax::file prax::json prax::core prax::core_cpp
                                         PRIVATE pr_warnings)
 if (PR_DEVELOP)
     pr_module_tests(page_editor_model page_editor/tests/test_page_editor.cpp)
@@ -162,6 +178,7 @@ target_link_libraries(page_editor PRIVATE prax::app prax::app_select prax::draw 
 target_link_libraries(page_editor PRIVATE prax::text_select)
 target_link_libraries(page_editor PRIVATE prax::task_select)
 target_link_libraries(page_editor PRIVATE prax::app_host prax::command prax::compress_select prax::net_select)
+target_link_libraries(page_editor PRIVATE prax::file prax::file_select prax::resource_select)
 
 # The application features: each feature of lib/app in windows of the platform, with a log of their events, to try by
 # hand. Its bundle on macOS opens documents and a URL scheme.
@@ -186,6 +203,7 @@ target_link_libraries(app_features PRIVATE prax::font_select)
 target_link_libraries(app_features PRIVATE prax::text_select)
 target_link_libraries(app_features PRIVATE prax::app_host prax::command prax::compress_select prax::net_select)
 target_link_libraries(app_features PRIVATE prax::task_select)
+target_link_libraries(app_features PRIVATE prax::file prax::file_select prax::resource_select)
 if (TARGET pr_app_web)
     target_link_libraries(app_features PRIVATE prax::app_web)
 endif()
@@ -209,7 +227,50 @@ target_link_libraries(intl_features PRIVATE prax::app prax::app_select prax::dat
                                             prax::date_time prax::core_cpp prax::task)
 target_link_libraries(intl_features PRIVATE prax::text_select)
 target_link_libraries(intl_features PRIVATE prax::task_select)
+target_link_libraries(intl_features PRIVATE prax::clock)
 target_link_libraries(intl_features PRIVATE prax::app_host prax::command prax::compress_select prax::net_select)
+target_link_libraries(intl_features PRIVATE prax::file prax::file_select prax::resource_select)
+
+# The UI features: each group of the element's style calls, a sample of each beside the call that styles it, built with
+# lib/ui's elements.
+pr_example(ui_features
+    ui_features/main.cpp
+    ui_features/features.cpp
+    ui_features/pages_box.cpp
+    ui_features/pages_decoration.cpp
+    ui_features/pages_effects.cpp
+    ui_features/pages_elements.cpp
+    ui_features/pages_input.cpp
+    ui_features/pages_interactivity.cpp
+    ui_features/pages_layout.cpp
+    ui_features/pages_motion.cpp
+    ui_features/pages_typography.cpp
+    FONT_BUNDLES Plex
+)
+target_link_libraries(ui_features PRIVATE prax::app prax::app_select prax::draw prax::draw_select prax::gpu
+                                          prax::gpu_select prax::font prax::font_bundle prax::layout
+                                          prax::components_kit prax::locale prax::text prax::texture prax::ui
+                                          prax::ui_cpp prax::core_cpp prax::task prax::clock)
+target_link_libraries(ui_features PRIVATE prax::text_select)
+target_link_libraries(ui_features PRIVATE prax::task_select)
+target_link_libraries(ui_features PRIVATE prax::app_host prax::command prax::compress_select prax::net_select)
+target_link_libraries(ui_features PRIVATE prax::file prax::file_select prax::resource_select)
+
+# The Forma features: each of Forma's widgets on a page of its own, and its theme's tokens, in each scheme and density.
+pr_example(forma_features
+    forma_features/main.cpp
+    forma_features/pages.cpp
+    FONT_BUNDLES Plex
+)
+target_link_libraries(forma_features PRIVATE prax::app prax::app_select prax::draw prax::draw_select prax::gpu
+                                             prax::gpu_select prax::font prax::font_bundle prax::layout
+                                             prax::forma prax::semantic prax::text prax::ui
+                                             prax::ui_cpp prax::core_cpp prax::task prax::date_time prax::clock
+                                             prax::texture)
+target_link_libraries(forma_features PRIVATE prax::text_select)
+target_link_libraries(forma_features PRIVATE prax::task_select)
+target_link_libraries(forma_features PRIVATE prax::app_host prax::command prax::compress_select prax::net_select)
+target_link_libraries(forma_features PRIVATE prax::file prax::file_select prax::resource_select)
 
 # The Studio Kit gallery: every widget of the kit, live, over a model of its own.
 pr_example(studio_gallery
@@ -231,6 +292,7 @@ target_link_libraries(studio_gallery PRIVATE prax::app prax::app_select prax::dr
 target_link_libraries(studio_gallery PRIVATE prax::text_select)
 target_link_libraries(studio_gallery PRIVATE prax::task_select)
 target_link_libraries(studio_gallery PRIVATE prax::app_host prax::command prax::compress_select prax::net_select)
+target_link_libraries(studio_gallery PRIVATE prax::file prax::file_select prax::resource_select)
 
 # The perspective example: Kit panels standing in 3D over a background that the application draws with its own
 # pipeline, their backdrops reading its pixels through the projection.
@@ -250,19 +312,20 @@ target_link_libraries(perspective PRIVATE prax::compress_select prax::image_sele
 target_link_libraries(perspective PRIVATE prax::text_select)
 target_link_libraries(perspective PRIVATE prax::task_select)
 target_link_libraries(perspective PRIVATE prax::app_host prax::command prax::compress_select prax::net_select)
+target_link_libraries(perspective PRIVATE prax::file prax::file_select prax::resource_select)
 
 # The agent harness example: an agent harness's shape, on the session transcripts of Claude Code. Its conversation and
 # its transcripts are a library of their own, which the harness and its tests link.
 add_library(agent_harness_conversation STATIC agent_harness/conversation.cpp agent_harness/transcript.cpp)
 target_include_directories(agent_harness_conversation PUBLIC ${PROJECT_SOURCE_DIR})
-target_link_libraries(agent_harness_conversation PUBLIC prax::date_time prax::components_kit prax::ui prax::json prax::html
-                                                        prax::html_js prax::fetch prax::fetch_select prax::net
-                                                        prax::http prax::tls
+target_link_libraries(agent_harness_conversation PUBLIC prax::date_time prax::file prax::components_kit prax::ui
+                                                        prax::json prax::html prax::html_js prax::fetch
+                                                        prax::fetch_select prax::net prax::http prax::tls
                                                         prax::storage prax::dom prax::css prax::markdown prax::layout
                                                         prax::text prax::draw prax::app prax::core prax::core_cpp
                                                  PRIVATE pr_warnings)
 target_link_libraries(agent_harness_conversation PRIVATE prax::date_time prax::tls_select)
-target_link_libraries(agent_harness_conversation PRIVATE prax::net_select)
+target_link_libraries(agent_harness_conversation PUBLIC prax::clock PRIVATE prax::net_select)
 target_link_libraries(agent_harness_conversation PRIVATE prax::http_select)
 pr_example(agent_harness
     agent_harness/agent_harness.cpp
@@ -275,9 +338,11 @@ target_link_libraries(agent_harness PRIVATE agent_harness_conversation prax::app
 target_link_libraries(agent_harness PRIVATE prax::date_time prax::text_select)
 target_link_libraries(agent_harness PRIVATE prax::task_select)
 target_link_libraries(agent_harness PRIVATE prax::app_host prax::command prax::compress_select prax::net_select)
+target_link_libraries(agent_harness PRIVATE prax::file prax::file_select prax::resource_select)
 if (PR_DEVELOP)
     pr_module_tests(agent_harness_conversation agent_harness/tests/test_conversation.cpp)
     target_link_libraries(agent_harness_conversation_tests PRIVATE kit_fixture prax::text)
+    target_link_libraries(agent_harness_conversation_tests PRIVATE prax::file harness_files)
 endif()
 
 # The incremental example: Markdown and HTML rendered as they arrive in pieces, beside Kit's controls for the stream.
@@ -290,16 +355,20 @@ target_link_libraries(incremental PRIVATE prax::compress_select prax::image_sele
                                           prax::svg prax::ui
                                           prax::components_kit prax::draw prax::layout
                                           prax::text prax::html prax::dom prax::css prax::markdown prax::core_cpp
-                                          prax::image prax::png prax::texture)
+                                          prax::image prax::png prax::texture prax::media prax::audio)
+target_link_libraries(incremental PRIVATE prax::media_select prax::audio_select)
 target_link_libraries(incremental PRIVATE prax::text_select)
 target_link_libraries(incremental PRIVATE prax::task_select)
 target_link_libraries(incremental PRIVATE prax::app_host prax::command prax::compress_select prax::net_select)
-# The pictures that the example streams, which ./dev.sh fetch incremental fetches into third_party/incremental, and the
-# small ones of the repository that stand in for them until then.
+target_link_libraries(incremental PRIVATE prax::file prax::file_select prax::resource_select)
+# The pictures that the example streams, which ./dev.sh fetch incremental fetches into third_party/incremental, the
+# movie, which ./dev.sh fetch videos fetches, and the small ones of the repository that stand in for them until then.
 pr_resources(incremental
     ${PROJECT_SOURCE_DIR}/third_party/incremental/baseline.jpg@pictures/baseline.jpg
     ${PROJECT_SOURCE_DIR}/third_party/incremental/progressive.jpg@pictures/progressive.jpg
     ${PROJECT_SOURCE_DIR}/third_party/incremental/wave.gif@pictures/wave.gif
+    ${PROJECT_SOURCE_DIR}/third_party/videos/cat.mp4@movie/movie.mp4
+    ${PROJECT_SOURCE_DIR}/lib/media/tests/data/mp4/progressive.mp4@movie/small/movie.mp4
     ${PROJECT_SOURCE_DIR}/suites/prax/workloads/support/landscape.jpg@pictures/small/progressive.jpg
     ${PROJECT_SOURCE_DIR}/suites/prax/html-04-the-elements-of-html/support/flag-exif-144dpi.jpg@pictures/small/baseline.jpg
     ${PROJECT_SOURCE_DIR}/suites/prax/svg2-03-rendering-model/support/cycle.gif@pictures/small/cycle.gif)
@@ -309,7 +378,7 @@ pr_resources(incremental
 # its tests link.
 add_library(word_guess_game STATIC word_guess/word_guess_game.cpp)
 target_include_directories(word_guess_game PUBLIC ${PROJECT_SOURCE_DIR})
-target_link_libraries(word_guess_game PUBLIC prax::core_cpp PRIVATE pr_warnings)
+target_link_libraries(word_guess_game PUBLIC prax::clock prax::core_cpp PRIVATE pr_warnings)
 pr_example(word_guess
     word_guess/main.cpp
     word_guess/word_guess_view.cpp
@@ -322,6 +391,7 @@ target_link_libraries(word_guess PRIVATE prax::font_select)
 target_link_libraries(word_guess PRIVATE prax::text_select)
 target_link_libraries(word_guess PRIVATE prax::app_host prax::command prax::compress_select prax::net_select)
 target_link_libraries(word_guess PRIVATE prax::task_select)
+target_link_libraries(word_guess PRIVATE prax::file prax::file_select prax::resource_select)
 if (PR_DEVELOP)
     pr_module_tests(word_guess_game word_guess/tests/test_word_guess_game.cpp)
 endif()
@@ -344,6 +414,7 @@ target_link_libraries(crossword PRIVATE prax::font_select)
 target_link_libraries(crossword PRIVATE prax::text_select)
 target_link_libraries(crossword PRIVATE prax::app_host prax::command prax::compress_select prax::net_select)
 target_link_libraries(crossword PRIVATE prax::task_select)
+target_link_libraries(crossword PRIVATE prax::file prax::file_select prax::resource_select)
 if (PR_DEVELOP)
     pr_module_tests(crossword_game crossword/tests/test_crossword_game.cpp)
 endif()

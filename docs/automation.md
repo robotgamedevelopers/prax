@@ -8,9 +8,9 @@ does in a window runs the window in its own process, and drives its frames itsel
 ## Commands, not pixels
 
 A command is the unit of automation. An application's own commands change its state, as `page.insert` does. The host
-adds its own in the `app.` namespace: input (`app.input.key`, `app.input.click`), the clock (`app.clock.pause`,
-`app.clock.step`), pictures (`app.screenshot`) and what a window shows (`app.inspect`, `app.act`). Every command has a
-way in for a person ([conventions.md](conventions.md)), so automation reaches nothing that a user cannot.
+adds its own in the `app.` namespace: input (`app.input.key`, `app.input.click`), pictures (`app.screenshot`) and what a
+window shows (`app.inspect`, `app.act`). Every command has a way in for a person ([conventions.md](conventions.md)), so
+automation reaches nothing that a user cannot.
 
 ## What a window shows
 
@@ -42,19 +42,27 @@ window in a later frame. A frame that does not yet show everything that came bef
 (`PrAppOutput::settling`). `app.screenshot` waits for a frame that is ready to draw: the first frame that is not
 settling. Nothing else waits for drawing, since a query reads the application's state, not its pixels.
 
+A screenshot is of what the application draws in the window, its frame, not of what the system composites with it.
+Two things that a person sees are not in the frame. A Desktop application's popups and dialogs show in windows of their
+own (`PrAppWindowModel`). Setting `PR_APP_WINDOW_MODEL=Multiple` in the application's environment caps its window
+model (`prAppCreate`), so that they draw in its windows, as lib/ui's portals then do, and its screenshots show them.
+Nothing sets it for an application by default, so that it runs as it does for a person. A native view that the
+platform shows live over the window, as a web view's page is (`prWebViewShow`), is not in the frame either. An
+application that shows one may draw the view's capture in its place while what it shows stands still, as the viewer's
+browser pane does while the viewer's clock is paused, so that a screenshot shows it.
+
 An application decides what finishing means for work that runs past its frames, such as a load. The host has no
 general notion of it.
 
 ## Time
 
-The frames' clock runs with the system's until `app.clock.pause` stops it. A paused clock runs no frame for time: an
-animation stands still, and a caret stops blinking. A window's frames then run only for input, for steps of the clock,
-and to finish what a frame left settling. `app.clock.step` moves the clock by whole frames of 1/60 s, and answers once
-the window has shown the last of them. A driver that pauses the clock and steps it sees the same frames on every run.
+The host does not control time: the frames and the events carry the application's clock (`prAppClock`), as without
+automation. An application whose time a driver controls hands its libraries a clock of its own that it controls, as the
+viewer's document clock does, so that its frames, its events and every library read one time.
 
 ## Testing what a person does
 
-A test of a window runs the window in its own process, as lib/ui's and Kit's tests do (`lib/ui/tests/ui_fixture.h`,
+A test of a window runs the window in its own process, as lib/ui's and Kit's tests do (`tools/harness/ui_fixture.h`,
 `tools/harness/kit_fixture.h`). The test queues the input that a person gives, runs a frame that drains, and checks the
 application's state and what the window declares. It runs the frames itself, so it needs no clock and no waiting.
 

@@ -7,25 +7,25 @@
 #include "pr/core_mimalloc.h"
 #if defined(_WIN32)
 #include "pr/core_windows_fail.h"
-#include "pr/core_windows_file.h"
+#include "pr/core_windows_perf.h"
 #include "pr/core_windows_random.h"
+#include "pr/core_windows_stdio.h"
 #include "pr/core_windows_thread.h"
-#include "pr/core_windows_time.h"
 #include "pr/core_windows_vmem.h"
 #include "pr/windows_string.h"
 #else
 #include "pr/core_posix_fail.h"
-#include "pr/core_posix_file.h"
+#include "pr/core_posix_perf.h"
 #include "pr/core_posix_random.h"
+#include "pr/core_posix_stdio.h"
 #include "pr/core_posix_thread.h"
-#include "pr/core_posix_time.h"
 #include "pr/core_posix_vmem.h"
 #endif
 #if defined(__APPLE__)
 #include "pr/apple_string.h"
-#include "pr/core_apple_time.h"
+#include "pr/core_apple_perf.h"
 #endif
-#include "pr/file.h"
+#include "pr/file_path.h"
 #include "pr/float.h"
 #include "pr/float16.h"
 #include "pr/float_convert.h"
@@ -34,11 +34,12 @@
 #include "pr/mem.h"
 #include "pr/memory.h"
 #include "pr/mutex.h"
+#include "pr/perf.h"
 #include "pr/pixels.h"
 #include "pr/random.h"
 #include "pr/raw_string.h"
-#include "pr/sha1.h"
 #include "pr/status.h"
+#include "pr/stdio.h"
 #include "pr/string_ops.h"
 #include "pr/text_buffer.h"
 #include "pr/thread.h"
@@ -67,9 +68,9 @@ int prTestCoreCApi(void) {
     prMutexLock(&mutex);
     prMutexUnlock(&mutex);
     prMutexReset(&mutex);
-    double now = prTimeMonotonicMilliseconds();
-    PrTimePerf start = prTimePerfNow();
-    double elapsed = prTimePerfMilliseconds(start, prTimePerfNow());
+    PR_PERF_BEGIN(work, "core.test");
+    uint64_t cursor = prPerfCursor();
+    PR_PERF_END(work);
 
     PrTextBuffer text = {0};
     prTextBufferAppend(&text, PR_SV("Platform "));
@@ -81,6 +82,6 @@ int prTestCoreCApi(void) {
 
     PrStringView name = PR_SV("platform");
     PrVec2 point = {1, 2};
-    return !texts || usable < 64 || name.size != 8 || point.y != 2 || !(now >= 0) || prThreadHardwareCount() == 0 ||
-        !(elapsed >= 0);
+    return !texts || usable < 64 || name.size != 8 || point.y != 2 || prThreadHardwareCount() == 0 ||
+        (prPerfEnabled() ? cursor == 0 : cursor != 0);
 }

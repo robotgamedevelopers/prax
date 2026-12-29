@@ -12,12 +12,13 @@
 #include "pr/mem.h"
 #include "pr/min_max.h"
 #include "pr/png.h"
-#include "pr/resource.h"
 #include "pr/texture.h"
 #include "pr/texture_cache.h"
 #include "pr/texture_catalog.h"
 
 #include "tools/harness/animated_gif.h"
+#include "tools/harness/harness_clock.h"
+#include "tools/harness/harness_resources.h"
 #include "tools/harness/jpeg_vectors.h"
 #include "tools/harness/psd_document.h"
 #include "tools/harness/texture_await.h"
@@ -255,20 +256,17 @@ const PrTextureSource* streamed(const Formats& formats, const Array<uint8_t>& fi
 }
 
 // Returns the first byte of the region's texels on the memory device.
-uint8_t firstByte(PrGpuDevice* device, const PrTextureRegion& region) {
+uint8_t firstByte(PrGpuDevice* device, const PrTextureView& region) {
     PrGpuNativeTexture native{};
-    REQUIRE(prGpuTextureNative(device, region.texture.texture, PrGpuNativeTextureKind_Pixels, &native));
+    REQUIRE(prGpuTextureNative(device, region.texture, PrGpuNativeTextureKind_Pixels, &native));
     return native.pixels.pixels.data[size_t(region.rect.top) * native.pixels.pixels.stride + size_t(region.rect.left) * 4];
 }
 
-// Asks the cache to play `source`, and lets go of the picture.
-PrTextureCacheState playOf(PrTextureCache* cache, const PrTextureSource* source, PrTextureRegion* region) {
-    const PrTextureSource* picture = nullptr;
+// Asks the cache to play `source`, and writes what the answer's texture holds.
+PrTextureCacheState playOf(PrTextureCache* cache, const PrTextureSource* source, PrTextureView* region) {
     PrTextureCacheAsk ask = prTextureCacheAskEncoded(0);
     ask.alpha = PrTextureAlpha_Straight;
-    PrTextureCacheState state = prTextureCachePlay(cache, source, ask, nullptr, region, &picture);
-    prTextureSourceRelease(picture);
-    return state;
+    return textureCachePlayView(cache, source, ask, nullptr, region);
 }
 
 // Returns a JPEG of `image` whose Exif data embeds `thumbnail`, in an APP1 segment after the image's SOI marker.
@@ -311,6 +309,40 @@ PrTextureCache* cacheOn(PrGpuDevice* device) {
     desc.pack = PrTextureCachePack_Never;
     return prTextureCacheCreate(&desc);
 }
+
+// Opens the whole of `file` with `decoder`. Returns the status of the open.
+PrStatus openWhole(PrImageDecoder* decoder, const Array<uint8_t>& file) {
+    const PrBlob* blob = prBlobCopy(file);
+    const PrBlobSource* source = prBlobSourceCreateBlob(blob);
+    PrStatus status = prImageDecoderOpen(decoder, source, nullptr);
+    prBlobSourceRelease(source);
+    prBlobRelease(blob);
+    return status;
+}
+
+// A decoder of the bytes of a feed, which a test appends in pieces as they would arrive.
+struct Arriving {
+    PrBlobFeed* feed = prBlobFeedCreate(kPrBlobSizeUnknown);
+    PrImageDecoder* decoder;
+    bool opened = false;
+
+    explicit Arriving(const PrImageCodecSet* images) : decoder(prImageDecoderCreate(images)) {}
+    ~Arriving() {
+        prImageDecoderDestroy(decoder);
+        prBlobFeedDestroy(feed);
+    }
+
+    // Appends `bytes`, the last of the file if `end` is set, and returns the status of the decoder's update.
+    PrStatus append(PrByteView bytes, bool end) {
+        prBlobFeedAppend(feed, bytes);
+        if (end)
+            prBlobFeedEnd(feed);
+        if (opened)
+            return prImageDecoderUpdate(decoder);
+        opened = true;
+        return prImageDecoderOpen(decoder, prBlobFeedSource(feed), nullptr);
+    }
+};
 
 } // namespace
 
@@ -368,9 +400,9 @@ TEST_CASE("a source of arriving bytes plays in the cache as Partial revisions, t
     feedTo(feed, file, &at, file.count() / 2, 64);
     REQUIRE(opened.done);
     REQUIRE(opened.status == PrStatus_Ok);
-    PrTextureRegion region{};
+    PrTextureView region{};
     CHECK(playOf(cache, opened.source, &region) == PrTextureCacheState_Partial);
-    CHECK(prTextureCacheNextFrame(cache) == 0);
+    CHECK(prClockTimeIsNone(prTextureCacheNextFrame(cache)));
     // More bytes notify, which is an arrival.
     uint64_t arrivals = prTextureCacheArrivals(cache);
     feedTo(feed, file, &at, file.count() - 1, 64);
@@ -383,12 +415,12 @@ TEST_CASE("a source of arriving bytes plays in the cache as Partial revisions, t
     // After the bytes are complete, frames do not wake the host or add a time to draw at.
     arrivals = prTextureCacheArrivals(cache);
     for (uint32_t frame = 0; frame < 50; ++frame) {
-        prTextureCacheSetTime(cache, frame * 0.1);
+        prTextureCacheSetTime(cache, manualTime(frame * 100));
         CHECK(playOf(cache, opened.source, &region) == PrTextureCacheState_Ready);
         prTextureCacheTrim(cache);
     }
     CHECK(prTextureCacheArrivals(cache) == arrivals);
-    CHECK(prTextureCacheNextFrame(cache) == 0);
+    CHECK(prClockTimeIsNone(prTextureCacheNextFrame(cache)));
     prBlobFeedDestroy(feed);
     prTextureCacheDestroy(cache);
     prGpuDeviceDestroy(device);
@@ -414,7 +446,7 @@ TEST_CASE("an interlaced PNG fed in pieces shows the whole picture coarsely befo
 
 TEST_CASE("a progressive JPEG fed in pieces shows the whole picture at the precision of its scans so far") {
     Formats formats;
-    PrBlob* blob = prResourceOpen("stream/progressive.jpg");
+    const PrBlob* blob = prResourcesOpen(programResources(), "stream/progressive.jpg");
     REQUIRE(blob != nullptr);
     Array<uint8_t> file;
     file.append(prBlobBytes(blob));
@@ -451,7 +483,7 @@ TEST_CASE("a stream that fails midway keeps its last picture and reports the fai
     feedTo(feed, file, &at, file.count() / 2, 128);
     REQUIRE(opened.done);
     REQUIRE(opened.status == PrStatus_Ok);
-    PrTextureRegion region{};
+    PrTextureView region{};
     CHECK(playOf(cache, opened.source, &region) == PrTextureCacheState_Partial);
     prBlobFeedFail(feed, PrStatus_Io);
     PrTextureShow show{};
@@ -517,7 +549,7 @@ TEST_CASE("a stream that arrives across a device loss ends as its picture on the
     uint32_t at = 0;
     feedTo(feed, file, &at, file.count() / 2, 64);
     REQUIRE(opened.done);
-    PrTextureRegion region{};
+    PrTextureView region{};
     CHECK(playOf(cache, opened.source, &region) == PrTextureCacheState_Partial);
     // The device is lost while the bytes arrive, and the cache has no device for a while.
     prTextureCacheSetDevice(cache, nullptr);
@@ -629,13 +661,12 @@ TEST_CASE("an ask that does not play shows an image whose bytes are arriving as 
     REQUIRE(opened.done);
     PrTextureCacheAsk ask = prTextureCacheAskEncoded(0);
     ask.alpha = PrTextureAlpha_Straight;
-    PrTextureRegion region{};
-    CHECK(prTextureCacheRealize(cache, opened.source, ask, &region) == PrTextureCacheState_Partial);
-    CHECK(!region.playing);
+    PrTextureView region{};
+    CHECK(textureCacheView(cache, opened.source, ask, &region) == PrTextureCacheState_Partial);
     CHECK(prTextureCacheInfo(cache).inFlight == 0);
     feedTo(feed, file, &at, file.count(), 64);
     prBlobFeedEnd(feed);
-    CHECK(prTextureCacheRealize(cache, opened.source, ask, &region) == PrTextureCacheState_Ready);
+    CHECK(textureCacheView(cache, opened.source, ask, &region) == PrTextureCacheState_Ready);
     CHECK(firstByte(device, region) == wholeTexels(formats, file)[0]);
     prBlobFeedDestroy(feed);
     prTextureCacheDestroy(cache);
@@ -644,8 +675,8 @@ TEST_CASE("an ask that does not play shows an image whose bytes are arriving as 
 
 TEST_CASE("an image decodes as its bytes arrive in pieces of any size, with work proportional to the file") {
     Formats formats;
-    PrBlob* jpeg = prResourceOpen("stream/progressive.jpg");
-    PrBlob* baseline = prResourceOpen("stream/baseline.jpg");
+    const PrBlob* jpeg = prResourcesOpen(programResources(), "stream/progressive.jpg");
+    const PrBlob* baseline = prResourcesOpen(programResources(), "stream/baseline.jpg");
     REQUIRE(jpeg != nullptr);
     REQUIRE(baseline != nullptr);
     Array<uint8_t> files[5];
@@ -658,9 +689,7 @@ TEST_CASE("an image decodes as its bytes arrive in pieces of any size, with work
     prBlobRelease(baseline);
     for (const Array<uint8_t>& file : files) {
         PrImageDecoder* whole = prImageDecoderCreate(formats.images);
-        PrImageSource source{};
-        source.memory = PrByteView{file.data(), file.count()};
-        REQUIRE(prImageDecoderOpen(whole, source, nullptr) == PrStatus_Ok);
+        REQUIRE(openWhole(whole, file) == PrStatus_Ok);
         const PrUVec2 extent = prImageDecoderInfo(whole)->extent;
         const uint32_t frames = prImageDecoderInfo(whole)->frameCount;
         Array<uint8_t> expected(extent.x * extent.y * 4);
@@ -668,12 +697,12 @@ TEST_CASE("an image decodes as its bytes arrive in pieces of any size, with work
         const uint32_t kPieces[3] = {1, 6, 4096};
         for (uint32_t piece : kPieces) {
             CAPTURE(piece);
-            PrImageDecoder* decoder = prImageDecoderCreate(formats.images);
-            REQUIRE(prImageDecoderOpenStream(decoder, nullptr) == PrStatus_Ok);
+            Arriving arriving(formats.images);
+            PrImageDecoder* decoder = arriving.decoder;
             PrStatus status = PrStatus_Truncated;
             for (uint32_t at = 0; at < file.count(); at += piece) {
                 uint32_t size = file.count() - at < piece ? file.count() - at : piece;
-                status = prImageDecoderAppend(decoder, PrByteView{file.data() + at, size}, at + size == file.count());
+                status = arriving.append(PrByteView{file.data() + at, size}, at + size == file.count());
                 REQUIRE((status == PrStatus_Ok || status == PrStatus_Truncated));
             }
             CHECK(status == PrStatus_Ok);
@@ -688,7 +717,6 @@ TEST_CASE("an image decodes as its bytes arrive in pieces of any size, with work
             // The work is a few times the bytes and the samples, whatever the pieces: no piece reads again what the
             // pieces before it read.
             CHECK(prImageDecoderWork(decoder) <= uint64_t(file.count()) * 16 + uint64_t(expected.count()) * 4);
-            prImageDecoderDestroy(decoder);
         }
         prImageDecoderDestroy(whole);
     }
@@ -741,7 +769,7 @@ TEST_CASE("an animated PNG that is still arriving plays the frames that are whol
 
 TEST_CASE("a baseline JPEG fed in pieces shows the rows of blocks that have arrived") {
     Formats formats;
-    PrBlob* blob = prResourceOpen("stream/baseline.jpg");
+    const PrBlob* blob = prResourcesOpen(programResources(), "stream/baseline.jpg");
     REQUIRE(blob != nullptr);
     Array<uint8_t> file;
     file.append(prBlobBytes(blob));
@@ -851,20 +879,18 @@ TEST_CASE("an arriving JPEG shows its embedded thumbnail once the thumbnail's by
     // An ask for 8 texels reads the thumbnail at once, whole. No realization waits for the image data.
     PrTextureCacheAsk small = prTextureCacheAskEncoded(0);
     small.detail = 8;
-    PrTextureRegion region{};
-    CHECK(prTextureCacheRealize(cache, opened.source, small, &region) == PrTextureCacheState_Ready);
+    PrTextureView region{};
+    CHECK(textureCacheView(cache, opened.source, small, &region) == PrTextureCacheState_Ready);
     CHECK(region.extent == PrUVec2{8, 8});
     CHECK(prTextureCacheInfo(cache).inFlight == 0);
     Array<uint8_t> texels;
     REQUIRE(readAll(prTextureSourcePreview(opened.source, 0), &texels) == PrStatus_Ok);
     // An ask for the whole image shows what has arrived of it meanwhile.
-    CHECK(prTextureCacheRealize(cache, opened.source, prTextureCacheAskEncoded(0), &region) ==
-        PrTextureCacheState_Partial);
+    CHECK(textureCacheView(cache, opened.source, prTextureCacheAskEncoded(0), &region) == PrTextureCacheState_Partial);
     CHECK(region.extent == PrUVec2{17, 16});
     feedTo(feed, file, &at, file.count(), 7);
     prBlobFeedEnd(feed);
-    CHECK(prTextureCacheRealize(cache, opened.source, prTextureCacheAskEncoded(0), &region) ==
-        PrTextureCacheState_Ready);
+    CHECK(textureCacheView(cache, opened.source, prTextureCacheAskEncoded(0), &region) == PrTextureCacheState_Ready);
     prBlobFeedDestroy(feed);
     prTextureCacheDestroy(cache);
     prGpuDeviceDestroy(device);
@@ -872,7 +898,7 @@ TEST_CASE("an arriving JPEG shows its embedded thumbnail once the thumbnail's by
 
 TEST_CASE("a JPEG that arrived in pieces offers the previews of the whole file once its bytes are complete") {
     Formats formats;
-    PrBlob* blob = prResourceOpen("stream/progressive.jpg");
+    const PrBlob* blob = prResourcesOpen(programResources(), "stream/progressive.jpg");
     REQUIRE(blob != nullptr);
     Array<uint8_t> file;
     file.append(prBlobBytes(blob));
@@ -891,13 +917,13 @@ TEST_CASE("a JPEG that arrived in pieces offers the previews of the whole file o
     // While the bytes arrive, a small ask shows what has arrived of the whole image.
     PrTextureCacheAsk small = prTextureCacheAskEncoded(0);
     small.detail = 25;
-    PrTextureRegion region{};
-    CHECK(prTextureCacheRealize(cache, opened.source, small, &region) == PrTextureCacheState_Partial);
+    PrTextureView region{};
+    CHECK(textureCacheView(cache, opened.source, small, &region) == PrTextureCacheState_Partial);
     CHECK(region.extent == extent);
     feedTo(feed, file, &at, file.count(), 256);
     prBlobFeedEnd(feed);
     // Once they are complete, the small ask reads the decode at an eighth, as it does of the file opened whole.
-    CHECK(prTextureCacheRealize(cache, opened.source, small, &region) == PrTextureCacheState_Ready);
+    CHECK(textureCacheView(cache, opened.source, small, &region) == PrTextureCacheState_Ready);
     CHECK(region.extent == PrUVec2{25, 19});
     const PrTextureSource* whole = nullptr;
     REQUIRE(textureOpenAwait(formats.set, prBlobFeedSource(feed), "x.jpg", nullptr, &whole) == PrStatus_Ok);
@@ -953,13 +979,12 @@ TEST_CASE("an arriving PSD shows its thumbnail once the image resources have arr
     REQUIRE(prTextureSourcePreviewCount(opened.source) == 1);
     PrTextureCacheAsk small = prTextureCacheAskEncoded(0);
     small.detail = 8;
-    PrTextureRegion region{};
-    CHECK(prTextureCacheRealize(cache, opened.source, small, &region) == PrTextureCacheState_Ready);
+    PrTextureView region{};
+    CHECK(textureCacheView(cache, opened.source, small, &region) == PrTextureCacheState_Ready);
     CHECK(region.extent == PrUVec2{8, 8});
     feedTo(feed, file, &at, file.count(), 512);
     prBlobFeedEnd(feed);
-    CHECK(prTextureCacheRealize(cache, opened.source, prTextureCacheAskEncoded(0), &region) ==
-        PrTextureCacheState_Ready);
+    CHECK(textureCacheView(cache, opened.source, prTextureCacheAskEncoded(0), &region) == PrTextureCacheState_Ready);
     CHECK(region.extent == PrUVec2{side, side});
     prBlobFeedDestroy(feed);
     prTextureCacheDestroy(cache);
@@ -968,7 +993,7 @@ TEST_CASE("an arriving PSD shows its thumbnail once the image resources have arr
 
 TEST_CASE("an arriving baseline JPEG shows exactly the rows of blocks that have arrived, and mid gray below them") {
     Formats formats;
-    PrBlob* blob = prResourceOpen("stream/baseline.jpg");
+    const PrBlob* blob = prResourcesOpen(programResources(), "stream/baseline.jpg");
     REQUIRE(blob != nullptr);
     Array<uint8_t> file;
     file.append(prBlobBytes(blob));
@@ -984,9 +1009,7 @@ TEST_CASE("an arriving baseline JPEG shows exactly the rows of blocks that have 
     }
     REQUIRE(mcuHeight != 0);
     PrImageDecoder* whole = prImageDecoderCreate(formats.images);
-    PrImageSource source{};
-    source.memory = PrByteView{file.data(), file.count()};
-    REQUIRE(prImageDecoderOpen(whole, source, nullptr) == PrStatus_Ok);
+    REQUIRE(openWhole(whole, file) == PrStatus_Ok);
     const PrUVec2 extent = prImageDecoderInfo(whole)->extent;
     Array<uint8_t> final(extent.x * extent.y * 4);
     REQUIRE(prImageDecoderReadRgba8(whole, 0, PrImageAlpha_Straight, PrImageOrientation_Identity,
@@ -994,8 +1017,8 @@ TEST_CASE("an arriving baseline JPEG shows exactly the rows of blocks that have 
     prImageDecoderDestroy(whole);
     const uint32_t mcuRows = (extent.y + mcuHeight - 1) / mcuHeight;
 
-    PrImageDecoder* decoder = prImageDecoderCreate(formats.images);
-    REQUIRE(prImageDecoderOpenStream(decoder, nullptr) == PrStatus_Ok);
+    Arriving arriving(formats.images);
+    PrImageDecoder* decoder = arriving.decoder;
     Array<uint8_t> got(final.count());
     const size_t row = size_t(extent.x) * 4;
     // At each read, some number of rows of MCUs `whole` are the final decode's, and the rows of MCUs after the one that
@@ -1007,7 +1030,7 @@ TEST_CASE("an arriving baseline JPEG shows exactly the rows of blocks that have 
     for (uint32_t at = 0; at < file.count(); at += 5) {
         const uint32_t size = file.count() - at < 5 ? file.count() - at : 5;
         const bool end = at + size == file.count();
-        prImageDecoderAppend(decoder, PrByteView{file.data() + at, size}, end);
+        arriving.append(PrByteView{file.data() + at, size}, end);
         if (prImageDecoderReadRgba8(decoder, 0, PrImageAlpha_Straight, PrImageOrientation_Identity,
                 PrPixels{got.data(), row, extent}) != PrStatus_Truncated)
             continue;
@@ -1035,16 +1058,13 @@ TEST_CASE("an arriving baseline JPEG shows exactly the rows of blocks that have 
     REQUIRE(prImageDecoderReadRgba8(decoder, 0, PrImageAlpha_Straight, PrImageOrientation_Identity,
         PrPixels{got.data(), row, extent}) == PrStatus_Ok);
     CHECK(prMemEquals(got.data(), final.data(), final.count()));
-    prImageDecoderDestroy(decoder);
 }
 
 TEST_CASE("the arriving frame of a gif shows exactly its pixels that have arrived, over the frame before it") {
     Formats formats;
     Array<uint8_t> file = animatedGif(4, 10, true);
     PrImageDecoder* whole = prImageDecoderCreate(formats.images);
-    PrImageSource source{};
-    source.memory = PrByteView{file.data(), file.count()};
-    REQUIRE(prImageDecoderOpen(whole, source, nullptr) == PrStatus_Ok);
+    REQUIRE(openWhole(whole, file) == PrStatus_Ok);
     const PrUVec2 extent = prImageDecoderInfo(whole)->extent;
     const uint32_t count = extent.x * extent.y;
     Array<uint8_t> frames[4];
@@ -1054,13 +1074,13 @@ TEST_CASE("the arriving frame of a gif shows exactly its pixels that have arrive
             PrPixels{frames[f].data(), extent.x * 4, extent}) == PrStatus_Ok);
     }
     prImageDecoderDestroy(whole);
-    PrImageDecoder* decoder = prImageDecoderCreate(formats.images);
-    REQUIRE(prImageDecoderOpenStream(decoder, nullptr) == PrStatus_Ok);
+    Arriving arriving(formats.images);
+    PrImageDecoder* decoder = arriving.decoder;
     Array<uint8_t> got(count * 4);
     const Array<uint8_t> none(count * 4);
     uint32_t arrived[4] = {};
     for (uint32_t at = 0; at < file.count(); ++at) {
-        prImageDecoderAppend(decoder, PrByteView{file.data() + at, 1}, at + 1 == file.count());
+        arriving.append(PrByteView{file.data() + at, 1}, at + 1 == file.count());
         const PrImageInfo& info = *prImageDecoderInfo(decoder);
         if (info.extent.x == 0)
             continue;
@@ -1082,5 +1102,4 @@ TEST_CASE("the arriving frame of a gif shows exactly its pixels that have arrive
         }
         REQUIRE(matched);
     }
-    prImageDecoderDestroy(decoder);
 }

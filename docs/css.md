@@ -75,22 +75,35 @@ a URL.
 A selector matches in a tree's context (css-shadow-1/#selectors-data-model): a combinator walks no further than its
 tree's root. In a shadow tree's context, the host is the parent of the tree's top elements, and only `:host`, `:host()`
 and `:host-context()` match it (`CssSelectorMatcher::host`). `::slotted()` matches the elements assigned to a slot,
-through the slots that are themselves assigned. A query or `matches()` on a node of a shadow tree matches in that
+through the slots that are themselves assigned. `::part()` matches the elements of a host's shadow tree that the shadow
+root's part element map holds under each of its names (css-shadow-1/#part): the selectors before it match the host, in
+the context of the host's tree or, through `:host`, of the host's shadow tree, and the selectors after it match the
+part. The names come from the part's `part` attribute and the `exportparts` attributes of the hosts between it and the
+host that originates the `::part()` (`css_part.h`). A query or `matches()` on a node of a shadow tree matches in that
 tree's context.
 
 ## The cascade (`css_cascade.h`)
 
 A rule set files each complex selector of a document's style rules under the most selective feature of its subject
-compound: an ID, a class, an attribute or a type. A subject with none of these features may still require a namespace,
+compound: an ID, a class, an attribute or a type. A feature that an `:is()` or `:where()` of one selector requires is
+the compound's too, as it is for a nested rule's `&` when its parent rule has one selector. A subject that requires one
+of several features, through such an argument of several selectors, is filed under each of them, and an element that
+carries more than one of them finds the entry once. A subject with none of these features may still require a namespace,
 as the selectors of a sheet with a default namespace do. If that namespace is the null namespace, HTML, MathML or SVG,
 the selector is filed under it. Every other selector is filed with the universal entries. An element matches the entries
 filed under its own features, those filed under its namespace, and the universal entries. An entry also keeps up to four
 features that the subject's ancestors must carry: IDs, classes and attribute names first, then types. They come from the
-compounds that the selector reaches through descendant and child combinators. A Bloom filter of the features of an
-element's ancestors rejects, without walking the ancestors, the entries whose ancestor requirements cannot match. The
-cascade sorts the matches by origin, importance, layer, specificity and order, and the last declaration of each longhand
-wins. A `revert` rolls a longhand back to the declarations of the origin before its own. A `revert-layer` rolls it back
-to the declarations of the layer before its own.
+compounds that the selector reaches through descendant and child combinators, and from those that the one selector of an
+`:is()` or `:where()` in them reaches in turn. A Bloom filter of the features of an element's ancestors rejects, without
+walking the ancestors, the entries whose ancestor requirements cannot match. The cascade sorts the matches by origin and
+importance, encapsulation context, layer, specificity, scope proximity and order (css-cascade-6/#cascade-sort), and the
+last declaration of each longhand wins. A `revert` rolls a property
+back to the winner that it would have without the declarations of its origin. A `revert-layer` rolls it back to the
+winner without those of its layer. A `revert-rule` rolls it back to the winner without the rule that declares it. A
+nested rule, and the declarations that follow it in its parent, are rules of their own. A rollback replays the cascade
+without what it leaves out, and a winner that rolls back in turn leaves out more. A keyword that a substitution gives,
+such as a `var()` fallback of `revert-rule`, rolls back as if it were declared, once the value substitutes in the
+context where it computes.
 
 An `@import` files the imported sheet's rules in the layer that its `layer` or `layer()` names
 (css-cascade-5/#at-import). An import whose `supports()` condition fails applies nothing, though its sheet is still
@@ -104,14 +117,50 @@ element or pseudo-element that originates it. The features of a pseudo-element's
 element, as the features of the element's own selectors do. Every other pseudo-element's selector is dropped.
 
 The document's rule set files the sheets of every tree, the document's and each shadow root's, after the user agent's
-rules. Each entry keeps the root of the tree whose sheet holds it (`CssRuleEntry::scope`), and an element matches the
-user agent's entries, its own tree's entries, the `:host` entries of the shadow tree that it hosts, and the
-`::slotted()` entries of the trees whose slots it is assigned to. One set keeps one index of invalidations and one set
-of matchers and caches for every tree. A tree's depth, its number of shadow-including ancestor shadow roots, orders the
-encapsulation contexts before layers and specificity (css-cascade-5/#cascade-context): a normal declaration of an outer
-tree wins over an inner one, and an important declaration of an inner tree wins. A set tests scopes only if its document
-had a shadow root when the set was built (`CssRuleSet::scoped`), and a document's first shadow root builds the set
-again.
+rules. Each entry keeps the root of the tree whose sheet holds it (`CssRuleEntry::tree`), and an element matches the
+user agent's entries, its own tree's entries, the `:host` entries of the shadow tree that it hosts, the `::slotted()`
+entries of the trees whose slots it is assigned to, and the `::part()` entries of the trees around the hosts whose shadow
+roots expose it as a part, and of those hosts' shadow trees through `:host`. One set keeps one index of invalidations
+and one set of matchers and caches for every tree. A tree's depth, its number of shadow-including ancestor shadow roots,
+orders the encapsulation contexts before layers and specificity (css-cascade-5/#cascade-context): a normal declaration
+of an outer tree wins over an inner one, and an important declaration of an inner tree wins. An element's style
+attribute is in the context of the element's tree, after that tree's rules and before those of any other context that
+wins over it. A set tests trees only if its document had a shadow root when the set was built (`CssRuleSet::shadows`),
+and a document's first shadow root builds the set again.
+
+An `@scope` rule is filed as a scope (`CssFiledScope`) that its entries name (`CssRuleEntry::scope`), with its
+`<scope-start>` and `<scope-end>` as matchers of their own, and the scope of the `@scope` rule that holds it, whose
+roots its roots must be in (css-cascade-6/#scope-scope). An `@import` with `scope()` files the imported sheet's rules in
+such a scope. A scoped entry matches with `:scope` at each root of a scope that its subject is in, nearest first: the
+element of the entry's tree that the selector's subject compound matches, which for `::slotted()` is the slot and for
+`::part()` the host that originates it. A root with no `<scope-start>` is the parent element of the sheet's owner node,
+else the tree's host, else the document. A document is a virtual root, the parent of its top element, that no element
+matches as `:scope` (selectors-4/#the-scope-pseudo). The scopes of each element are found once per tree change, from its
+parent's, so that finding them for every element of a tree costs each element one step. The roots and limits are matched
+against each element of the walk with the subtree's structure read, since they decide the scopes of the whole subtree,
+and a change to a feature that they read restyles the subtree of the element that carries it. Among declarations whose
+layer and specificity tie, the one whose scope's root is nearer the element wins (css-cascade-6/#cascade-proximity). A
+set with no `@scope` rule pays nothing for them: matching is specialized for the kinds of entries that a set has.
+
+A selector list whose matches can depend on `:scope`, through `:scope` or `&`, written or implied
+(`CssSelectors::readsScope`), forgets what its matcher learned when the root changes, and every other list keeps it.
+An entry relative to an implied `:scope` through descendant and child combinators alone has its scope's roots, and
+their ancestors, among its subject's ancestors, so the features that they must carry are among those that the
+element's ancestors must carry before the entry is matched.
+
+An `@container` rule's style rules are filed as any others, each entry naming its innermost `@container` rule
+(`CssFiledContainer`), whose conditions, and those of each rule around it, must hold for the entry to apply. A condition
+selects the nearest ancestor that is an eligible query container for it, and is unknown if there is none. Its `var()`
+and `attr()` substitute against the container, its tree-counting functions count the container's siblings, and the
+values that a `style()` query names compute as the container's own value would, its container-relative lengths against
+the container's own query containers. A container-relative length in a style is the size of the nearest ancestor that is
+a size query container in its axis, else the small viewport's. The cascade records each condition that reads a
+container's size, and each container that a length reads (`CssContainerRead`), and a new size restyles the content only
+if it changes the truth of one of those conditions or the size in an axis that a length read. Layout gives a container
+its size before it lays out the content, which it restyles for that size (`docs/layout.md`, Size query containers), and
+the restyles that container queries make during an update's layout are part of the update's one style change event
+(css-conditional-5/#animated-containers): the content's transitions and CSS animations are decided once, as the layout
+settles, from the styles before the update.
 
 A rule set also keeps an invalidation for each feature that its selectors read (a class, an ID, an attribute or a
 state). The invalidation says what a change to that feature of an element restyles: the element, its siblings, its
@@ -209,12 +258,52 @@ is not shared with elements that matched the same entries, and a change to an at
 restyles the element that carries it. A URL made from an attribute's value makes its declaration invalid
 (css-values-5/#attr-security).
 
+`if()` is substituted the same way (css-values-5/#if-notation): its branches are split apart from the grammar
+(`cssIfBranches`), and each condition, its own substitutions made, is parsed as `<if-condition>` and evaluated in
+three-valued logic (`css_truth.h`). `style()` tests the element's custom properties (`css_style_query.h`), so a
+condition that reads the property that it is in is a cycle. A condition's values compute in the context of the value
+that the if() is in, and a group whose condition read the parent's custom properties is cached under them. `media()`
+reads the environment that the rule set was built against, and records the features that it read: a change to one of
+those restyles every element. `supports()` is decided as its declaration or condition parses.
+
+`random()` and `random-item()` take a random base value in [0, 1) that their key decides (css-values-5/#randomness,
+`css_random.h`). A `fixed` key gives the base itself. Any other key names a random cache entry, made of its
+`<dashed-ident>`, its `<random-ua-ident>`, the element if the key is element-scoped, and the document, and the same name
+always gives the same base. A value's `random()` resolves to a `fixed` key as the value computes, so the computed value
+holds the base and children inherit it. `random-item()` is substituted with `var()` and `if()`, and a random function
+evaluated during substitution names its entry apart from one evaluated as the value computes. A style whose random
+function read the element is shared with no other element, and the group that holds the function is not taken from the
+group cache. A keyframe's random functions take their bases for the animation's target, as its declarations do.
+
+A custom property's value carries traits (`CssCustomTraits`) of what computing it read beyond its text, which a value
+that substitutes it, or tests it in a condition, takes on: an attr(), whose URLs are then invalid, and the viewport,
+which the root's properties that decide the room of the viewport's scrollbars cannot read. Two sets whose values differ
+only in their traits are different sets.
+
 Custom properties are a set per element, with references substituted once each. An element that declares none shares
 its parent's set. An element that declares some gets a new set, which holds its declarations and its parent's own
 entries, layered over a shared base. Lookups read the set, then the base. The base is the set at the top of the chain,
 usually the root's, which holds a design system's variables, so declaring one property copies only what was declared
 between the base and the element, not every inherited variable. A set is flattened into a new base once its own
 entries outgrow the base. The CSS-wide keywords apply to custom properties as to any other property.
+
+A custom property may be registered (`css_registry.h`), by an `@property` rule or by `CSS.registerProperty()`, which
+wins over a rule of the same name (css-properties-values-api-1/#determining-registration). The rule set holds the
+document's registry, so a registration rebuilds it and restyles every element. A registered value is parsed by its
+syntax once its references are substituted, and each item computes as a property of its data type computes it
+(`cssStyleComputeTyped`). The set holds the computed value as text, so a reference to it substitutes the computed value.
+A value that the syntax does not accept is invalid at computed-value time and leaves the property unset. An initial
+value is computationally independent and is computed once, at registration, unless it is relative to the viewport. A
+root's set holds the initial value of every registration. A set marks the entries of registered properties that do not
+inherit that its element declared with a value other than the initial one. A child's set holds those properties' initial
+values unless the child declares them, and a child that declares nothing shares its parent's set if it marks none. A
+marked entry is always one of its set's own entries, so a child reads only those, never the registry.
+
+A registered value relative to the element's font or line height waits for them. The custom properties first resolve
+with those values kept as written, and the font and text groups compute from that. A reference from `font-size` or
+`line-height` to a value whose units read the property itself closes a cycle, which invalidates every property in it
+(css-properties-values-api-1/#dependency-cycles). The custom properties then resolve again with the element's font
+known. The font and text groups of a style that waits this way are not taken from the group cache.
 
 The user agent's rules come from sheets that the presentation's creator passes (`PrCssUserAgentSheet`). Each sheet
 applies while the document meets its conditions, such as quirks mode. A change to those conditions restyles every
@@ -276,18 +365,16 @@ so a slotted element inherits from its slot. A slot is `display: contents` throu
 assignment, and a host's new shadow root, tell the presentation which nodes left or joined the flat tree. In a document
 that has never had a shadow root, the flat tree is the light tree, and its walks are the light tree's loops.
 
-Restyling reads nothing from the layout tree. It decides which nodes have boxes and queues the resulting changes, and
-the tree takes the queue while the page's thread holds the tree. So a host's job (`prCssPresentationStart`) restyles
-the next job's content while the agent's layout thread lays out the previous job, and the two run as a pipeline instead
-of taking turns. With a job budget (`prCssPresentationSetJobBudget`), content that the document added goes into jobs in
-tree order, as much as the presentation's measured rates of laying out and styling say fits the budget. The rest waits,
-as content that the parser has not reached does. Changes to content already taken in are never held back, so a change
-that a user makes waits for one short job at most.
+Restyling reads nothing from the layout tree. It decides which nodes have boxes and queues the resulting changes, which
+the tree takes before it lays out. A presentation is used on its document's thread alone: script's reads, the rendering
+update's steps and the recording of its scene all run there, in turn.
 
 A box's background projects onto the decoration group: its color and its layers, one for each item of
 `background-image`, with the same item of each other background list property, repeated as needed
-(css-backgrounds-3/#layering). Colors, including those of a gradient's stops, resolve where the style projects, for the
-element's color and the display, and a `light-dark()` image picks its image there, by the element's used color scheme.
+(css-backgrounds-3/#layering). A computed image holds its colors as a color property other than `color` computes them,
+a gradient's position as a `<position>` computes, and `image-set()`'s resolutions in dppx. Colors, including those of
+a gradient's stops, resolve where the style projects, for the element's color and the display, and a `light-dark()`
+image picks its image there, by the element's used color scheme.
 An image that a style names by URL is fetched once for the presentation and decoded by the browsing context
 (`DomDocumentHost::decodeImage`), and it resolves against the document's base URL. An image that is still loading keeps
 the nodes whose records named it, and projects only those again when it settles. A color that the display's headroom
@@ -314,6 +401,18 @@ the list filtering nothing, as in the filter property, and an input that cannot 
 generated content and as a marker image it is a replaced box that paints the image as its background, sized by the
 input's natural dimensions. `css_filter.h` turns a computed filter list into layout's filter functions, for any client.
 A negative argument is invalid, except to hue-rotate() and to the offsets of drop-shadow().
+
+`image-set()`, `cross-fade()` and `image()` of a color are drawn wherever an image is (css-images-4). The presentation
+chooses an image-set() option where the style projects, as an img chooses from its srcset: of the options whose type()
+the browsing context decodes (`DomDocumentHost::decodesImageType`), the lowest resolution at least the display's pixel
+ratio, or else the highest. The choice reads state outside the style, so a new pixel ratio projects the box again. The
+option's resolution is the natural resolution of a raster image, which divides its natural dimensions; a vector image
+has none. A resolution of zero is an invalid image. A cross-fade() projects as a layout image of its own
+(`PrLayoutCrossFade`): an item for each argument, a color as a solid image, weighted by its percentage as
+`css_cross_fade.h` normalizes it. An argument whose image cannot be displayed is transparent, and its weight is left to
+transparent black. Its natural dimensions average those of its images that have both, by weight. image() of a color is
+a solid image of no natural dimensions. Each is a generated image in content and as a marker image, which has no box
+while it cannot be displayed, as a missing image has none.
 
 A basic shape computes with its lengths absolute, its position as two length-percentages, and `xywh()` and `rect()` as
 `inset()` (css-shapes-1/#basic-shape-computed-values). The shape resolves where it is drawn, in a reference box that
@@ -377,7 +476,7 @@ another one. Inserting an item at the start of a list changes every number after
 A pass keeps where it ended for the next: the last element it walked and that element's ancestors, with the counters in
 scope where each of them closes, past its content that the pass walked. The presentation notes the element at each
 change to the participants. If every noted element follows one of those points, the next pass starts at the deepest such
-point and walks only what follows it, so a parser that appends content in jobs pays for what each job appends. A
+point and walks only what follows it, so a parser that appends content in slices pays for what each slice appends. A
 removal, a change before the points, or a reversed counter in scope at the point, whose initial value counts what
 follows, starts the pass at the root.
 
@@ -409,11 +508,10 @@ taken from the draft's tables and their algorithms written as systems of their o
 are resolved with the rule set into styles that take the place of predefined styles of the same names.
 
 CSSOM View's geometry and scrolling (`pr/css_view.h`) also read the presentation. A read brings the presentation up to
-date on the caller's thread, including all the content that is waiting, waits for the layout thread if it holds the
-tree, and answers from the layout tree as painted or as laid out. An element's scroll offset is its box's offset in the
-layout tree, and the root's overflow is the viewport's, which HTML's body gives if the root's overflow is visible. A
-scroll, whether by script or handed back from a compositor, queues its scroll and scrollend events for the next
-rendering update.
+date, including all the content that is waiting, and answers from the layout tree as painted or as laid out. An
+element's scroll offset is its box's offset in the layout tree, and the root's overflow is the viewport's, which HTML's
+body gives if the root's overflow is visible. A scroll, whether by script or handed back from a compositor, queues its
+scroll and scrollend events for the next rendering update.
 
 ## Animations (`css_animation.h`, `dom_animation.h`)
 
@@ -427,14 +525,40 @@ length interpolate track by track, and repeat()s of one count over lists that do
 its counterpart switches on its own, and line names switch (css-grid-1/#repeat-interpolation). A pair that does not
 interpolate switches at the halfway point, as every pair of a property whose animation type is discrete does, with one
 exception. The properties of images are discrete, but two filter() images of one input interpolate by their filter lists
-(filter-effects-1/#interpolating-filter-image), in lists of images of one length whose other items are equal. Any other
-pair of images would cross-fade (css-images-4), which the engine does not draw, so it switches.
+(filter-effects-1/#interpolating-filter-image), and two cross-fade()s of the same images by their percentages
+(css-images-4/#interpolating-image-combinations), in lists of images of one length whose other items are equal. Any
+other pair of images switches. css-images-4/#interpolating-images would cross-fade it, but the animation type of each
+property of images is discrete, and WPT's interpolation tests of the properties expect the switch.
+
+A keyframe effect's iteration composite operation, when it accumulates, adds the value of its last keyframe to each
+keyframe once for each iteration before the current one, as the effect's keyframes combine with the value under them,
+before they interpolate. A color that addition or accumulation makes keeps its range, past white or below black, as
+animations combine it further (`cssResolveColorCombining`), so that accumulation carries over iterations; an
+interpolation's result, and any use or serialization of the color, is clamped (`CssValueAuxFlag_ColorUnclamped`).
+
+Custom properties animate within the cascade. Animations and transitions of custom properties are applied as the
+element's custom properties resolve, each name as it is first read, so that a keyframe's `var()` reads the values that
+the animations give, and what refers to an animated property, the element's own properties and its children's, follows
+it. A cycle through animated values invalidates its members as any other does. An animation does not apply over an
+important declaration, and a transition does. An element whose animations reach its custom properties is cascaded again
+each frame from its cached matches, and its other animations apply over that style. A keyframe of a longhand whose value
+refers to a custom property is computed again when the element's custom properties change. A registered property
+interpolates and combines by its syntax (`css_registry.h`): values that match one component of a type that interpolates,
+with as many items, combine item by item as that type does in a property of it, as parsed, and are written once. Any
+other pair, and any pair of unregistered values, is discrete. A transition between values that are discrete starts only
+under `allow-discrete`, and `all` reaches every custom property that changes.
 
 Animations of opacity and transform alone are composited. The element's box is a layer that keeps its base effects,
 the presentation hands the animations' tracks to a compositor (`prCssPresentationTracks`), and the presentation's frames
 visit the element only when such an animation ends. A read of the element's computed style samples them. Each animation
 keeps the phase that its events last saw. A rendering update finds the changes at its time and fires their
 TransitionEvents and AnimationEvents in the order in which they happened, including those of animations canceled since.
+
+An animation that starts waits for its first frame, as a pending play task (web-animations-1/#pending-play-task), and
+the rendering update that records that frame settles the presentation (`prCssPresentationSettle`) before it records: it
+lays out, samples the scroll and view timelines that layout moved, runs the pending tasks at the update's time, and lays
+out again what they changed. So the frame that first shows an animation shows it at its start, and a scroll-driven
+animation at its container's offset, and a pending animation is never in the tracks that a compositor samples.
 
 A pseudo-element that the presentation generates animates as an element does, with a base style and a presented style of
 its own. Its base style decides whether it exists, so an animation that takes its box away keeps it and its animations,
@@ -479,4 +603,4 @@ or elementary math also projects again the MathML elements below it.
   by the change of math-depth from the parent's. The scale reads the MATH table of the parent's first available font
   through the producer of styles (`CssFontMetric_ScriptPercentScaleDown`), so a style that scales reads font metrics.
 
-Suites: `css-parsing` (the tokenizer and consume algorithms, tested directly) and `css-wpt`.
+Suites: `css-parsing` (the tokenizer and consume algorithms, tested directly) and `wpt css`.

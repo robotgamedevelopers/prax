@@ -1,10 +1,10 @@
 // The page editor example: an HTML page edited through commands, beside a tree of its elements and an inspector, in a
 // window of the platform. `page_editor [<file.html>]` opens the file, or a new page.
 //
-// The page runs on the application's thread. Each frame runs the page's tasks and brings its rendering to the window's
-// compositor, which shows it in the canvas's box among the editor's controls, as the browser shows a tab's page in its
-// chrome. A task that the page posts, and a layout that its agent's layout thread finishes, wake the application for a
-// frame. The window's semantic tree holds the page's below the canvas, so that automation reads and acts on both.
+// The page runs on the application's thread. Each frame runs the page's tasks, whose rendering updates commit the page
+// to the window's compositor, which shows it in the canvas's box among the editor's controls, as the browser shows a
+// tab's page in its chrome. A task that the page posts wakes the application for a frame. The window's semantic tree
+// holds the page's below the canvas, so that automation reads and acts on both.
 //
 // main() runs the platform's application. Its callbacks create the window and what the editor renders with: the GPU
 // device, the layout tree and compositor, the UI context and the kit, the fonts, and the page with its agent and view.
@@ -21,6 +21,8 @@
 #include "pr/draw_list.h"
 #include "pr/draw_renderer.h"
 #include "pr/draw_select.h"
+#include "pr/file.h"
+#include "pr/file_select.h"
 #include "pr/font_bundle.h"
 #include "pr/font_set.h"
 #include "pr/gpu.h"
@@ -35,6 +37,7 @@
 #include "pr/layout_tree.h"
 #include "pr/net_select.h"
 #include "pr/print.h"
+#include "pr/resource_select.h"
 #include "pr/semantic.h"
 #include "pr/string.h"
 #include "pr/task.h"
@@ -80,6 +83,9 @@ struct Editor {
     ViewState view;
     String openPath;                                // the file that the command line names, or empty
     PrApp* app = nullptr;
+    PrFileSystem* PR_NULLABLE files = nullptr;
+    PrClock* PR_NULLABLE clock = nullptr;
+    PrResources* PR_NULLABLE resources = nullptr;
     PrCommandRegistry* commands = nullptr;
     PrAppKeymap* keymap = nullptr;
     PrNet* PR_NULLABLE net = nullptr;               // only while automation is asked for
@@ -89,7 +95,7 @@ struct Editor {
     PrTaskPool* PR_NULLABLE pool = nullptr;
     PrFontSet* PR_NULLABLE fonts = nullptr;
     PrTextShaper* shaper = nullptr;                 // the editor's own, on the window's thread
-    PrTextShaper* pageShaper = nullptr;             // the page's shaper, which its agent's layout thread uses
+    PrTextShaper* pageShaper = nullptr;             // the page's shaper, on the window's thread
     PrTextFont* PR_NULLABLE pageFont = nullptr;
     PrLayoutTree* tree = nullptr;
     PrLayoutCompositor* compositor = nullptr;
@@ -100,7 +106,6 @@ struct Editor {
     PrHtmlPage* page = nullptr;
     PrHtmlView* pageView = nullptr;
     Gpu gpu;
-    PrKitWindow chrome{};
 };
 
 Editor& editorOf(void* context) {
@@ -168,22 +173,21 @@ bool openGpu(Editor& e) {
 // Declares a round: the window's root, whose commands run by their chords, and the editor in its content.
 void build(void* context, PrUi* ui, const PrUiRound*) {
     Editor& e = editorOf(context);
-    PrLayoutNode content = prKitWindow(e.kit, &e.chrome).content;
+    PrLayoutNode content = prKitWindow(e.kit, {}).content;
     prUiCommandScope(ui, content, e.commands, e.keymap, "");
     viewBuild(e.kit, content, e.editor, e.view, kPageEmbed);
 }
 
-// Runs the page's tasks and its view's update at the canvas's extent, then the UI's rounds, and renders the
-// compositor's frame, which shows both. Asks for the next frame when either wants one, or when the page's next task is
-// due.
-PrAppOutput frame(void* context, PrAppWindow* window, const PrAppFrame* f) {
+// Runs the page's tasks, whose rendering updates commit the page at the canvas's extent to the compositor, then the
+// UI's rounds, and renders the compositor's frame, which shows both. Asks for the next frame when the UI or the
+// compositor wants one, or when the page's next task or the compositor's next frame is due.
+PrAppOutput frame(void* context, PrAppWindow*, const PrAppFrame* f) {
     Editor& e = editorOf(context);
     // Until its device is ready, the window shows nothing of the application.
     if (!openGpu(e))
         return PrAppOutput{.settling = true};
     prDrawPresenterWait(e.gpu.presenter);
     prKitSetStudioPalette(e.kit, f->preferences.colorScheme);
-    e.chrome = prKitWindowFromAppFrame(f, window, PrAppWindowDecoration_System);
     const PrRect& canvas = e.view.canvasBounds;
     PrVec2 extent{canvas.right - canvas.left, canvas.bottom - canvas.top};
     if (extent.x > 0 && extent.y > 0)
@@ -207,15 +211,13 @@ PrAppOutput frame(void* context, PrAppWindow* window, const PrAppFrame* f) {
     prDrawPresenterPresent(e.gpu.presenter, &present);
     PrAppOutput output = prUiOutput(e.ui);
     PrAppOutput page = prHtmlViewOutput(e.pageView);
-    output.wantsFrame = output.wantsFrame || page.wantsFrame;
+    output.wantsFrame = output.wantsFrame || prLayoutCompositorWantsFrame(e.compositor);
     output.settling = output.settling || page.settling;
+    output.frameTime = prClockTimeEarliest(output.frameTime, page.frameTime);
     double delay = prDomAgentNextTaskDelay(e.agent);
-    double due = delay >= 0 ? f->time + delay / 1000 : 0;
-    const double times[] = {page.frameTime, due};
-    for (double time : times) {
-        if (time != 0 && (output.frameTime == 0 || time < output.frameTime))
-            output.frameTime = time;
-    }
+    if (delay >= 0)
+        output.frameTime = prClockTimeEarliest(output.frameTime, f->time + delay);
+    output.frameTime = prClockTimeEarliest(output.frameTime, prLayoutCompositorFrameTime(e.compositor));
     return output;
 }
 
@@ -269,11 +271,16 @@ void semantics(void* context, PrAppSemanticsFn done, void* doneContext) {
     PrSemanticTree* tree = prSemanticTreeCreate(&root);
     prUiSemanticAppend(e.ui, kPrUiViewportMain, tree, kPrSemanticRoot);
     for (PrSemanticNode node = 0; node < prSemanticTreeNodeCount(tree) && e.view.canvas != kPrLayoutNodeNone; ++node) {
-        if (prSemanticTreeNodeDesc(tree, node).key != uint64_t(e.view.canvas))
+        if (prSemanticTreeNodeDesc(tree, node).key != prUiSemanticId(e.ui, e.view.canvas))
             continue;
         PrSemanticTree* page = prSemanticTreeCreate(nullptr);
         prHtmlSemanticsAppend(e.page, page, kPrSemanticRoot, PrHtmlSemanticsFlag_Bounds);
-        prSemanticTreeAppendTree(tree, node, page, PrVec2{e.view.canvasBounds.left, e.view.canvasBounds.top}, 1);
+        PrSemanticPlacement placement{
+            .offset = PrVec2{e.view.canvasBounds.left, e.view.canvasBounds.top},
+            .scale = 1,
+            .clip = e.view.canvasBounds,
+        };
+        prSemanticTreeAppendTree(tree, node, page, &placement, 1);
         prSemanticTreeDestroy(page);
         break;
     }
@@ -288,46 +295,56 @@ void act(void* context, const PrSemanticAddress* address, PrSemanticActionFlags 
     bool acted = false;
     if (address->scopeCount == 0)
         acted = prUiSemanticAct(e.ui, address->key, action, value);
-    else if (address->scopeCount == 1 && address->scopes[0] == uint64_t(e.view.canvas))
-        acted = prHtmlSemanticsAct(e.page, e.pageView, address->key, action, value, prAppNow(e.app));
+    else if (address->scopeCount == 1 && address->scopes[0] == prUiSemanticId(e.ui, e.view.canvas))
+        acted = prHtmlSemanticsAct(e.page, e.pageView, address->key, action, value, prClockNow(e.clock));
     if (acted && e.window != nullptr)
         prAppWindowRequestFrame(e.window);
     done(doneContext, acted);
 }
 
-// Wakes the application for a frame, as the page's agent asks when a task is posted or its layout thread finishes.
+// Wakes the application for a frame, as the page's agent asks when a task is posted.
 void wakeApp(void* PR_NULLABLE context) {
     prAppWake(static_cast<PrApp*>(context));
 }
 
-// Creates the host, the fonts, the editor's UI, the page and its view, and the window, whose first frame creates the
-// GPU device.
+// Creates the file system and the resources, the host, the fonts, the editor's UI, the page and its view, and the
+// window, whose first frame creates the GPU device.
 bool start(void* context, PrApp* app) {
     Editor& e = editorOf(context);
     e.app = app;
+    e.files = prFileSystemCreate(PrFileBackend_Default);
+    e.clock = prAppClock(app);
+    e.resources = prResourcesCreate(PrResourceBackend_Default);
+    if (e.files == nullptr || e.resources == nullptr) {
+        fail(e, "the build has no file system, or the program has no resources");
+        return false;
+    }
+    e.editor.files = e.files;
     e.commands = prCommandRegistryCreate();
     e.keymap = prAppKeymapCreate();
-    e.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default) : nullptr;
+    e.net = prAppHostAutomationRequested() ? prNetCreate(PrNetBackend_Default, e.clock) : nullptr;
     e.compress = prCompressCodecSetCreateDefault();
     PrAppHostDesc hostDesc{
         .app = app,
+        .clock = e.clock,
         .name = "page_editor",
         .commands = e.commands,
         .net = e.net,
+        .files = e.files,
         .compress = e.compress,
     };
     e.host = prAppHostCreate(&hostDesc);
     e.pool = prTaskPoolCreate(PrTaskPoolBackend_Default, 1);
     e.fonts = prFontSetCreate(nullptr);
     const PrFontBundle bundles[] = {PrFontBundle_Complete};
-    if (prFontBundleInstall(e.fonts, bundles, uint32_t(countOf(bundles))) == 0) {
+    if (prFontBundleInstall(e.fonts, e.resources, bundles, uint32_t(countOf(bundles))) == 0) {
         fail(e, "the font bundles among its resources could not be installed");
         return false;
     }
     e.shaper = prTextShaperCreate(PrTextShaperBackend_Default);
     PrLayoutTreeDesc treeDesc{.shaper = e.shaper};
     e.tree = prLayoutTreeCreate(&treeDesc);
-    PrLayoutCompositorDesc compositorDesc{.canvasFilled = true};
+    PrLayoutCompositorDesc compositorDesc{.clock = e.clock, .canvasFilled = true};
     e.compositor = prLayoutCompositorCreate(&compositorDesc);
     e.list = prDrawListCreate();
     PrUiDesc uiDesc{.tree = e.tree, .compositor = e.compositor};
@@ -336,12 +353,11 @@ bool start(void* context, PrApp* app) {
     e.kit = prKitCreate(e.ui, &theme);
 
     // The page, on an agent of the application's thread, whose view commits to the window's compositor.
-    e.agent = prDomAgentCreate(nullptr);
+    e.agent = prDomAgentCreate(e.clock, nullptr);
     prDomAgentSetWake(e.agent, wakeApp, app);
-    prDomAgentSetLayoutDone(e.agent, wakeApp, app);
     PrTextFontDesc fontDesc{.set = e.fonts, .style = prFontStyleDefault()};
     e.pageFont = prTextFontCreate(&fontDesc);
-    PrHtmlHost pageHost = prHtmlHostDefault();
+    PrHtmlHost pageHost = prHtmlHostDefault(nullptr);
     pageHost.agent = e.agent;
     pageHost.font = e.pageFont;
     e.pageShaper = prTextShaperCreate(PrTextShaperBackend_Default);
@@ -409,6 +425,8 @@ void shutdown(void* context, PrApp*) {
     prCompressCodecSetDestroy(e.compress);
     prNetDestroy(e.net);
     prCommandRegistryDestroy(e.commands);
+    prResourcesDestroy(e.resources);
+    prFileSystemDestroy(e.files);
 }
 
 } // namespace

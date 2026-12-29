@@ -7,6 +7,7 @@
 #include "pr/app_device.h"
 #include "pr/app_input.h"
 #include "pr/base.h"
+#include "pr/clock.h"
 #include "pr/string_view.h"
 #include "pr/vec.h"
 
@@ -124,7 +125,7 @@ PrStringView prAppEventKindName(PrAppEventKind kind);
 // what it reports.
 typedef struct PrAppPointerEvent {
     PrVec2 position;
-    uint8_t button;             // the button pressed or released, 0 for the primary
+    uint8_t button;             // the button pressed or released: 0 primary, 1 secondary, 2 middle
     PrAppPointerType type;
     bool primary;
     uint32_t clicks;            // PointerDown: the number of presses in the current multi-click, including this one
@@ -266,7 +267,7 @@ typedef struct PrAppSensorEvent {
 struct PrAppEvent {
     PrAppEventKind kind;
     PrAppModifierFlags modifiers;
-    double time;                // seconds, from a monotonic clock
+    PrClockTime time;           // on the application's clock (prAppClock)
     union {
         PrAppPointerEvent pointer;      // every pointer kind
         PrAppScrollEvent scroll;        // Scroll

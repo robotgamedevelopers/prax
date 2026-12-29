@@ -1,16 +1,15 @@
 // Agents (html/#similar-origin-window-agent): the state that the windows of one event loop share.
 //
-// An agent holds its custom element reactions stack, its event loop and the rendering pipeline of its documents. The
-// event loop (html/#event-loop) runs the tasks of every global object on it in turn. The rendering pipeline consists of
-// the threads that a restyle divides its work among while the agent's thread waits for them, and the layout worker that
-// lays out the documents and records their scenes while the agent's thread continues. Every window of the agent,
-// including the window of an iframe, shares them, so adding documents adds neither event loops nor pipeline threads.
+// An agent holds its custom element reactions stack, its event loop, and the threads that a restyle of its documents
+// divides its work among while the agent's thread waits for them. The event loop (html/#event-loop) runs the tasks of
+// every global object on it in turn, and its rendering updates style, lay out and record its documents on its own
+// thread. Every window of the agent, including the window of an iframe, shares them, so adding documents adds neither
+// event loops nor threads.
 
 #pragma once
 
 #include "pr/atomic.h"
 #include "pr/dom.h"
-#include "pr/layout_worker.h"
 #include "pr/mutex.h"
 #include "pr/raw_array.h"
 #include "pr/thread.h"
@@ -43,6 +42,13 @@ struct DomAgentTask {
     void* PR_NULLABLE context;
 };
 
+// A microtask on an agent's microtask queue (prDomAgentQueueMicrotask).
+struct DomMicrotask {
+    PrDomMicrotaskFn run;
+    PrDomMicrotaskFn PR_NULLABLE drop;
+    void* PR_NULLABLE data;
+};
+
 // An element queue of the custom element reactions stack, which the stack has at `depth`.
 struct DomElementQueue {
     uint32_t depth;
@@ -66,19 +72,19 @@ struct DomAgent {
     uint32_t constructing;   // number of synchronous constructions running
     bool processingBackup;   // html/#processing-the-backup-element-queue
 
-    // The agent was destroyed while the microtask that processes its backup element queue waited, which then frees the
-    // agent in place of processing the queue, as the microtask is the last that refers to it.
-    bool destroyed;
+    // The microtask queue (html/#microtask-queue), oldest first from `microtasksHead`, and whether a checkpoint is
+    // running (html/#performing-a-microtask-checkpoint).
+    RawArray<DomMicrotask> microtasks;
+    uint32_t microtasksHead;
+    bool performingCheckpoint;
 
     RawArray<DomAgentGlobal> globals;       // globals on the event loop, in the order they were added
     uint32_t nextGlobal;                    // global to look for a task in first next time, so that each takes its turn
     uint64_t queuedTasks;                   // tasks that the globals have queued, which gives each its order
     bool runningTask;
 
+    const PrClock* clock;                   // the clock that the event loop runs on
     PrDomAgentOptions options;
-    PrLayoutWorker* PR_NULLABLE worker;     // created by the first job that a presentation posts
-    PrDomAgentLayoutDoneFn PR_NULLABLE layoutDone;
-    void* PR_NULLABLE layoutDoneContext;
 
     // The tasks that threads post. `postMutex` guards `posted` and the wake function, which other threads reach. The
     // agent's thread takes the posted tasks into `taken` and runs them from `takenAt`. `postedCount` counts the tasks
@@ -91,19 +97,20 @@ struct DomAgent {
     uint32_t takenAt;
     Atomic<uint32_t> postedCount;
 
-    // The agent's wait (prDomAgentWait). `postMutex` guards these too: `signaled` is set by a post, a finished layout
-    // job and a wake, and cleared by the wait that it ends.
+    // The agent's wait (prDomAgentWait). `postMutex` guards these too: `signaled` is set by a post and a wake, and
+    // cleared by the wait that it ends.
     PrCondition woken;
     bool signaled;
     bool stopped;
 
-    // The hooks of prDomAgentRun, in the order they were added. Only the agent's thread reaches them.
-    RawArray<DomAgentTask> checkpoints;
+    // The script engines whose steps end each microtask checkpoint, and the updates of prDomAgentRun, in the order they
+    // were added. Only the agent's thread reaches them.
+    RawArray<PrDomAgentScript> scripts;
     RawArray<DomAgentTask> updates;
 };
 
-// Initializes an agent whose storage is zeroed, with `options`.
-void domAgentInit(PrDomAgent* agent, const PrDomAgentOptions& options);
+// Initializes an agent whose storage is zeroed, on `clock`, with `options`.
+void domAgentInit(PrDomAgent* agent, const PrClock* clock, const PrDomAgentOptions& options);
 
 // Adds a global object to the agent's event loop, or removes it.
 void domAgentAddGlobal(PrDomAgent* agent, void* global, const DomGlobalTasks* tasks);
@@ -121,13 +128,14 @@ bool domAgentSpinTask(PrDomAgent* agent);
 void domAgentPost(PrDomAgent* agent, PrDomAgentTaskFn fn, void* PR_NULLABLE context);
 void domAgentSetWake(PrDomAgent* agent, PrDomAgentWakeFn PR_NULLABLE wake, void* PR_NULLABLE context);
 
-// Adds a hook to `hooks`, or removes the hook with `fn` and `context`.
-void domAgentAddHook(RawArray<DomAgentTask>* hooks, PrDomAgentHookFn fn, void* PR_NULLABLE context);
-void domAgentRemoveHook(RawArray<DomAgentTask>* hooks, PrDomAgentHookFn fn, void* PR_NULLABLE context);
-
-// Performs a microtask checkpoint (html/#perform-a-microtask-checkpoint): calls the agent's checkpoints, as a run does
-// after each task, and as the HTML parser does before a script that it meets.
+// Queue a microtask and perform a microtask checkpoint. prDomAgentQueueMicrotask and
+// prDomAgentPerformMicrotaskCheckpoint describe their contracts.
+void domAgentQueueMicrotask(PrDomAgent* agent, PrDomMicrotaskFn run, PrDomMicrotaskFn PR_NULLABLE drop,
+    void* PR_NULLABLE data);
 void domAgentCheckpoint(PrDomAgent* agent);
+
+// Returns true while the agent's script runs (prDomAgentScriptRunning).
+bool domAgentScriptRunning(const PrDomAgent* agent);
 
 // Run, wait for, wake and stop the agent's event loop. prDomAgentRun, prDomAgentWait, prDomAgentWake and prDomAgentStop
 // describe their contracts.
@@ -144,12 +152,9 @@ uint32_t domAgentRestyleWidth(PrDomAgent* agent);
 // alone.
 PrTaskPool* PR_NULLABLE domAgentRestylePool(PrDomAgent* agent);
 
-// Returns the layout worker of the agent's documents, creating it on first use.
-PrLayoutWorker* domAgentLayoutWorker(PrDomAgent* agent);
-
-// Runs the tasks posted to the agent that have not run, then frees the agent and its threads, and drops the reactions
-// on its backup element queue. The agent's reactions stack must be empty, no synchronous construction may be running,
-// no presentation may use its threads, and no global may be on its event loop.
+// Runs the tasks posted to the agent that have not run, then frees the agent and its threads, and drops its queued
+// microtasks and the reactions on its backup element queue. The agent's reactions stack must be empty, no synchronous
+// construction may be running, no presentation may use its threads, and no global may be on its event loop.
 void domAgentDestroy(PrDomAgent* PR_NULLABLE agent);
 
 } // namespace pr_impl

@@ -16,11 +16,11 @@ namespace pr_impl {
 namespace {
 
 // A scroll container that a noted frame played: its node, the offset that it played at, and when it was last active, or
-// a time long past if it has not been.
+// the absent time if it has not been.
 struct ScrollbarEntry {
     PrLayoutNode node;
-    PrLayoutVec offset;
-    double active;
+    PrLayoutScrollVec offset;
+    PrClockTime active;
     bool seen;
 };
 
@@ -35,8 +35,6 @@ struct LayoutScrollbarActivity {
     PrLayoutScrollFlags thumbHovered;
     PrLayoutScrollFlags pressed;
 };
-
-constexpr double kNever = -1e30;
 
 ScrollbarEntry* entryOf(LayoutScrollbarActivity* a, PrLayoutNode node) {
     for (uint32_t i = 0; i < a->entries.count; ++i) {
@@ -57,7 +55,9 @@ bool held(const LayoutScrollbarActivity* a, PrLayoutNode node) {
 
 // Returns the opacity of the scrollbars of a container last active at `active`, at `time`, when they show only while
 // active.
-float opacityAt(double active, double time) {
+float opacityAt(PrClockTime active, PrClockTime time) {
+    if (prClockTimeIsNone(active))
+        return 0;
     double since = time - active;
     if (since <= kPrLayoutScrollbarLinger)
         return 1;
@@ -90,14 +90,14 @@ void prLayoutScrollbarActivitySetWhileActive(PrLayoutScrollbarActivity* activity
 }
 
 void prLayoutScrollbarActivityNoteScrolls(PrLayoutScrollbarActivity* activity, const PrLayoutSceneScroll* PR_NULLABLE scrolls,
-        uint32_t count, double time) {
+        uint32_t count, PrClockTime time) {
     for (uint32_t i = 0; i < activity->entries.count; ++i)
         activity->entries.data[i].seen = false;
     for (uint32_t i = 0; i < count; ++i) {
         const PrLayoutSceneScroll& s = scrolls[i];
         ScrollbarEntry* e = entryOf(activity, s.node);
         if (e == nullptr) {
-            activity->entries.push(ScrollbarEntry{s.node, s.offset, kNever, true});
+            activity->entries.push(ScrollbarEntry{s.node, s.offset, prClockTimeNone(), true});
             continue;
         }
         if (e->offset != s.offset)
@@ -114,8 +114,10 @@ void prLayoutScrollbarActivityNoteScrolls(PrLayoutScrollbarActivity* activity, c
     activity->entries.count = kept;
 }
 
-void prLayoutScrollbarActivityNotePointer(PrLayoutScrollbarActivity* activity, PrLayoutNode node,
-        PrLayoutScrollFlags hovered, PrLayoutScrollFlags thumbHovered, PrLayoutScrollFlags pressed, double time) {
+bool prLayoutScrollbarActivityNotePointer(PrLayoutScrollbarActivity* activity, PrLayoutNode node,
+        PrLayoutScrollFlags hovered, PrLayoutScrollFlags thumbHovered, PrLayoutScrollFlags pressed, PrClockTime time) {
+    bool changed = node != activity->pointer || hovered != activity->hovered ||
+        thumbHovered != activity->thumbHovered || pressed != activity->pressed;
     // Scrollbars that the pointer leaves linger as after a scroll, and so do those that it is over.
     if (held(activity, activity->pointer)) {
         if (ScrollbarEntry* e = entryOf(activity, activity->pointer))
@@ -129,19 +131,20 @@ void prLayoutScrollbarActivityNotePointer(PrLayoutScrollbarActivity* activity, P
         if (ScrollbarEntry* e = entryOf(activity, node))
             e->active = time;
     }
+    return changed;
 }
 
-bool prLayoutScrollbarActivityShows(const PrLayoutScrollbarActivity* activity, PrLayoutNode node, double time) {
+bool prLayoutScrollbarActivityShows(const PrLayoutScrollbarActivity* activity, PrLayoutNode node, PrClockTime time) {
     if (!activity->whileActive || held(activity, node))
         return true;
     const ScrollbarEntry* e = entryOf(activity, node);
     return e != nullptr && opacityAt(e->active, time) > 0;
 }
 
-uint32_t prLayoutScrollbarActivityStates(const PrLayoutScrollbarActivity* activity, double time,
-        PrLayoutScrollbarState* PR_NULLABLE out, uint32_t capacity, float* rest, double* next) {
+uint32_t prLayoutScrollbarActivityStates(const PrLayoutScrollbarActivity* activity, PrClockTime time,
+        PrLayoutScrollbarState* PR_NULLABLE out, uint32_t capacity, float* rest, PrClockTime* next) {
     *rest = activity->whileActive ? 0 : 1;
-    *next = 0;
+    *next = prClockTimeNone();
     uint32_t count = 0;
     auto add = [&](const PrLayoutScrollbarState& state) {
         if (count < capacity && out != nullptr)
@@ -159,14 +162,13 @@ uint32_t prLayoutScrollbarActivityStates(const PrLayoutScrollbarActivity* activi
         if (activity->whileActive && !held(activity, e.node)) {
             state.opacity = opacityAt(e.active, time);
             // The state changes when the linger ends and on every frame of the fade.
-            double since = time - e.active;
-            double change = 0;
-            if (since < kPrLayoutScrollbarLinger)
-                change = e.active + kPrLayoutScrollbarLinger;
-            else if (since < kPrLayoutScrollbarLinger + kPrLayoutScrollbarFade)
-                change = time;
-            if (change != 0 && (*next == 0 || change < *next))
-                *next = change;
+            if (!prClockTimeIsNone(e.active)) {
+                double since = time - e.active;
+                if (since < kPrLayoutScrollbarLinger)
+                    *next = prClockTimeEarliest(*next, e.active + kPrLayoutScrollbarLinger);
+                else if (since < kPrLayoutScrollbarLinger + kPrLayoutScrollbarFade)
+                    *next = prClockTimeEarliest(*next, time);
+            }
         }
         if (state.opacity != *rest || (state.hovered | state.thumbHovered | state.pressed) != 0)
             add(state);
@@ -175,11 +177,14 @@ uint32_t prLayoutScrollbarActivityStates(const PrLayoutScrollbarActivity* activi
 }
 
 bool prLayoutNodeScrollbarHit(PrLayoutTree* tree, PrLayoutNode node, PrLayoutVec point, PrLayoutScrollbarHit* out) {
+    LayoutTree* t = tree;
+    uint32_t index = layoutNodeIndex(t, node);
+    // The scrolling area of a box that is no scroll container reads each of its children.
+    if (index != kPrLayoutNodeNone && !layoutNodeIsScrollContainer(t, index))
+        return false;
     PrLayoutScrollInfo info{};
     if (!prLayoutNodeScrollInfo(tree, node, &info) || !info.scrollContainer || info.scrollbars == 0)
         return false;
-    LayoutTree* t = tree;
-    uint32_t index = layoutNodeIndex(t, node);
     LayoutNodeIndex owner = index == kPrLayoutNodeNone ? t->root : index;
     if (owner == kPrLayoutNodeNone)
         return false;
@@ -196,7 +201,6 @@ bool prLayoutNodeScrollbarHit(PrLayoutTree* tree, PrLayoutNode node, PrLayoutVec
         };
     }
     LayoutMode mode = layoutOwnMode(t, owner);
-    PrRect content = prLayoutRectToPx(info.content);
     LayoutScrollbarShape shape{
         .inner = prLayoutRectToPx(inner),
         .room = prLayoutUnitToPx(layoutScrollbarRoom(t, box)),
@@ -205,9 +209,8 @@ bool prLayoutNodeScrollbarHit(PrLayoutTree* tree, PrLayoutNode node, PrLayoutVec
         .left = layoutIsHorizontal(mode) && mode.direction == PrTextDirection_Rtl,
         .wide = info.scrollbars,
         .port = prLayoutVecToPx(info.portExtent),
-        .content = PrVec2{content.right - content.left, content.bottom - content.top},
-        .range = prLayoutRectToPx(info.range),
-        .offset = prLayoutVecToPx(info.offset),
+        .range = prLayoutScrollRangeToPx(info.range),
+        .offset = prLayoutScrollVecToPxFloat(info.offset),
     };
     LayoutScrollbarParts parts = layoutScrollbarParts(shape);
     PrVec2 at = prLayoutVecToPx(point);

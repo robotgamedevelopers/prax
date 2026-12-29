@@ -86,8 +86,8 @@ String historyDayLabel(int64_t day, int64_t today) {
     return format("{}, {} {}, {}", kWeekdays[date.weekday], kMonths[date.month - 1], uint32_t(date.day), date.year);
 }
 
-String historyTimeLabel(PrTimeSystem time, int32_t offset) {
-    PrDateTime local = prDateTimeFromSystem(time, offset);
+String historyTimeLabel(PrTimeSystem time, PrTimeZone zone) {
+    PrDateTime local = prTimeZoneDateTime(zone, time);
     return format("{:02}:{:02}", local.hour, local.minute);
 }
 
@@ -132,13 +132,13 @@ String historyText(const Array<Visit>& history) {
     return text;
 }
 
-bool historyLoad(PrStringView path, Array<Visit>* out) {
+bool historyLoad(PrFileSystem* fs, PrStringView path, Array<Visit>* out) {
     String text;
-    return profileRead(path, &text) && historyParse(text, out);
+    return profileRead(fs, path, &text) && historyParse(text, out);
 }
 
-bool historySave(PrStringView path, const Array<Visit>& history) {
-    return profileWrite(path, historyText(history));
+bool historySave(PrFileSystem* fs, PrStringView path, const Array<Visit>& history) {
+    return profileWrite(fs, path, historyText(history));
 }
 
 } // namespace browser

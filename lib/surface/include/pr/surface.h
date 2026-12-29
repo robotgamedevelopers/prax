@@ -10,6 +10,7 @@
 #pragma once
 
 #include "pr/base.h"
+#include "pr/clock.h"
 #include "pr/geom.h"
 #include "pr/status.h"
 
@@ -77,6 +78,9 @@ typedef struct PrSurfaceSessionDesc {
     // words away (minwindef.h), which would empty these declarations in any file that includes windows.h first.
     float nearDistance;
     float farDistance;
+
+    // The clock that the frames' times are on (PrSurfaceFrame), which must outlive the session.
+    const PrClock* clock;
 } PrSurfaceSessionDesc;
 
 // Whether a session shows frames.
@@ -100,7 +104,7 @@ typedef struct PrSurfaceView {
 // A frame that a session began: when the compositor shows it, and its views, as a device's frame of the session's
 // surface numbers them.
 typedef struct PrSurfaceFrame {
-    double time;            // when the frame shows, on lib/core's monotonic clock (prTimeMonotonicMilliseconds)
+    PrClockTime time;       // when the frame shows, on the session's clock (PrSurfaceSessionDesc)
     uint8_t viewCount;
     PrSurfaceView views[kPrSurfaceMaxViews];
 } PrSurfaceFrame;

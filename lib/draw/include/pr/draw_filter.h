@@ -293,8 +293,8 @@ bool prDrawFilterNodeColorMatrix(const PrDrawFilterNode* node, PrAffine4* out);
 // does not leaves a backend free to skip gathering it.
 bool prDrawFilterReadsBackdrop(const PrDrawFilter* PR_NULLABLE filter);
 
-// Returns true if every image that a node of the graph draws is settled: a Texture source that is settled, or a list
-// that is (prDrawListIsSettled).
+// Returns true if every image that a node of the graph draws is settled: a texture that does not animate
+// (PrTextureFlag_Animates), or a list that is settled (prDrawListIsSettled).
 bool prDrawFilterIsSettled(const PrDrawFilter* filter);
 
 // Returns how far the graph may move the content that it reads, in the group's space. A group's layer extends this far

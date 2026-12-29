@@ -61,9 +61,9 @@ bool showsWebPage(const Tab* PR_NULLABLE tab) {
     return tab != nullptr && !addressIsBlank(tab->info.url) && !addressIsBrowserPage(tab->info.url);
 }
 
-// Asks where to save the active tab's document as a PDF, and prints it there. The tab may close while the dialog is
-// open.
-void printActive(Browser& b) {
+// Asks where to save the active tab's document as a PDF, and prints it there, for archiving as PDF/A-4 if `archival`.
+// The tab may close while the dialog is open.
+void printActive(Browser& b, bool archival) {
     Tab* tab = browserActiveTab(b);
     String name = tab->info.title.isEmpty() ? String("page") : tab->info.title;
     name.append(".pdf");
@@ -71,7 +71,7 @@ void printActive(Browser& b) {
     PrAppFileDialogDesc dialog{
         .kind = PrAppFileDialogKind_Save,
         .parent = b.window,
-        .title = "Print",
+        .title = archival ? "Print for Archiving" : "Print",
         .name = name,
         .types = &pdf,
         .typeCount = 1,
@@ -79,14 +79,15 @@ void printActive(Browser& b) {
     struct Asked {
         Browser* browser;
         uint64_t tab;
+        bool archival;
     };
     prAppFileDialog(b.app, &dialog, [](void* PR_NULLABLE context, PrStatus status, PrAppDataSource file) {
         Asked* asked = static_cast<Asked*>(context);
         Tab* printed = tabFromId(asked->tab);
         if (status == PrStatus_Ok && file != kPrAppDataSourceNone && printed != nullptr)
-            tabPrint(*asked->browser, *printed, file);
+            tabPrint(*asked->browser, *printed, file, asked->archival);
         delete asked;
-    }, new Asked{&b, tabId(*tab)});
+    }, new Asked{&b, tabId(*tab), archival});
 }
 
 // Adds the active tab's page to the favorites, or removes it if it is one, and saves the favorites.
@@ -97,7 +98,7 @@ void toggleFavorite(Browser& b) {
         b.favorites.erase(found);
     else
         b.favorites.push(Favorite{tab->info.title, tab->info.url});
-    if (!b.favoritesPath.isEmpty() && !favoritesSave(b.favoritesPath, b.favorites))
+    if (!b.favoritesPath.isEmpty() && !favoritesSave(b.files, b.favoritesPath, b.favorites))
         printError("browser: cannot save the favorites to {}\n", b.favoritesPath);
 }
 
@@ -114,6 +115,12 @@ void selectTab(Browser& b, uint32_t index) {
 void stepTab(Browser& b, int32_t step) {
     prKitTabsStep(b.tabStrip, step);
     tabsShowActive(b);
+}
+
+// Returns true if the active tab shows a PDF.
+PrCommandStateFlags whenPdf(const Browser& b) {
+    const Tab* tab = browserActiveTab(b);
+    return disabledUnless(tab != nullptr && bool(tab->info.pdf));
 }
 
 PrCommandStateFlags whenOtherTabs(const Browser& b) {
@@ -308,9 +315,16 @@ constexpr CommandSpec kSpecs[] = {
         .id = kCommandPrint,
         .title = "Print\xe2\x80\xa6",
         .category = "Page",
-        .run = printActive,
+        .run = [](Browser& b) { printActive(b, false); },
         .state = [](const Browser& b) { return disabledUnless(showsWebPage(browserActiveTab(b))); },
         .chords = {"Cmd P"},
+    },
+    {
+        .id = kCommandPrintArchival,
+        .title = "Print for Archiving\xe2\x80\xa6",
+        .category = "Page",
+        .run = [](Browser& b) { printActive(b, true); },
+        .state = [](const Browser& b) { return disabledUnless(showsWebPage(browserActiveTab(b))); },
     },
 
     // Favorites.
@@ -327,6 +341,7 @@ constexpr CommandSpec kSpecs[] = {
             return favorite ? PrCommandStateFlag_Checked : 0;
         },
         .chords = {"Cmd D"},
+        .flags = PrCommandFlag_Checkable,
     },
     {
         .id = "favorites.toggleBar",
@@ -337,6 +352,7 @@ constexpr CommandSpec kSpecs[] = {
             return PrCommandStateFlags(b.chrome.favoritesBar ? PrCommandStateFlag_Checked : 0);
         },
         .chords = {"Cmd Shift B"},
+        .flags = PrCommandFlag_Checkable,
     },
 
     // History.
@@ -395,6 +411,28 @@ constexpr CommandSpec kSpecs[] = {
             return PrCommandStateFlags(b.chrome.statistics ? PrCommandStateFlag_Checked : 0);
         },
         .chords = {"Cmd Alt S"},
+        .flags = PrCommandFlag_Checkable,
+    },
+
+    // A PDF that the active tab shows.
+    {
+        .id = kCommandToggleSidebar,
+        .title = "Show Sidebar",
+        .category = "PDF",
+        .run = [](Browser& b) { b.chrome.pdfSidebar = !b.chrome.pdfSidebar; },
+        .state = [](const Browser& b) {
+            return PrCommandStateFlags(whenPdf(b) | (b.chrome.pdfSidebar ? PrCommandStateFlag_Checked : 0));
+        },
+        .chords = {"Cmd Alt 1", "F4"},
+        .flags = PrCommandFlag_Checkable,
+    },
+    {
+        .id = kCommandGoToPage,
+        .title = "Go to Page\xe2\x80\xa6",
+        .category = "PDF",
+        .run = [](Browser& b) { b.chrome.focusPage = true; },
+        .state = whenPdf,
+        .chords = {"Cmd Alt G"},
     },
 };
 

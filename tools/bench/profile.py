@@ -4,12 +4,13 @@ including what they call, and the source lines. Each sample is attributed to the
 inlining hides. With --base-binary, the same harness from another build also runs, and each row shows the shares of
 both sides and how they changed.
 
-The profile is Instruments' Time Profiler (xctrace), on macOS, which samples each thread's stack every millisecond. A
-sample measures time, not instructions, so work that waits on memory takes more samples than its instruction count
-suggests. Compare shares, not counts: two builds run their harness for the same time, and the faster one does more
-work in that time. Lines come from the binary's debug information, which dsymutil gathers and llvm-symbolizer reads.
-The default build keeps debug information, and so does the profile build, which is the release build's code with line
-tables. The release build, which ships, does not.
+The profile is Instruments' Time Profiler (xctrace) on macOS, and on Windows a sampler of its own
+(profile_windows.py), each of which samples the stack of each thread that runs every millisecond. A sample measures
+time, not instructions, so work that waits on memory takes more samples than its instruction count suggests. Compare
+shares, not counts: two builds run their harness for the same time, and the faster one does more work in that time.
+Lines come from the binary's debug information, which dsymutil gathers and llvm-symbolizer reads on macOS, and on
+Windows from the binary's PDB, which dbghelp reads. The default build keeps debug information, and so does the profile
+build, which is the release build's code with line tables. The release build, which ships, does not.
 
 ./dev.sh profile builds the harnesses and runs this. Each recording is kept under build/profile.
 
@@ -27,6 +28,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 import tools
+from tools.bench import xctrace
 
 ROOT = tools.ROOT
 OUT = os.path.join(ROOT, "build", "profile")
@@ -46,15 +48,8 @@ def symbolizer():
 
 def record(binary, args, seconds, name):
     """Records the harness under the Time Profiler and returns the XML of the exported samples."""
-    os.makedirs(OUT, exist_ok=True)
     trace = os.path.join(OUT, name + ".trace")
-    # xctrace writes a new recording only if none exists.
-    shutil.rmtree(trace, ignore_errors=True)
-    subprocess.run(["xctrace", "record", "--template", "Time Profiler", "--output", trace, "--time-limit",
-                    "%ds" % seconds, "--launch", "--", os.path.abspath(binary)] + args,
-                   cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if not os.path.exists(trace):
-        sys.exit("profile: xctrace recorded nothing for %s" % binary)
+    xctrace.record("Time Profiler", binary, args, seconds, trace)
     xml = os.path.join(OUT, name + ".xml")
     with open(xml, "w") as f:
         subprocess.run(["xctrace", "export", "--input", trace, "--xpath",
@@ -116,7 +111,7 @@ def lines(binary, addresses, name):
 
 
 def short(name):
-    name = re.sub(r"pr_impl::|\(anonymous namespace\)::", "", name)
+    name = re.sub(r"pr_impl::|\(anonymous namespace\)::|`anonymous namespace'::", "", name)
     return re.sub(r"\(.*", "", name)[:60]
 
 
@@ -163,14 +158,20 @@ def main():
     ap.add_argument("--rows", type=int, default=30)
     ap.add_argument("args", nargs="*")
     args = ap.parse_args()
-    if not shutil.which("xctrace"):
+    if sys.platform != "win32" and not shutil.which("xctrace"):
         sys.exit("profile: xctrace is required (Xcode, on macOS)")
 
     sides = [("now", args.binary)] + ([("base", args.base_binary)] if args.base_binary else [])
     results = {}
     for side, binary in sides:
         name = "%s-%s" % (os.path.basename(binary), side)
-        results[side] = tally(binary, name, samples(record(binary, args.args, args.seconds, name), binary), args.under)
+        if sys.platform == "win32":
+            from tools.bench import profile_windows
+            stacks = profile_windows.record(binary, args.args, args.seconds, ROOT)
+            results[side] = profile_windows.tally(stacks, short, args.under)
+        else:
+            results[side] = tally(binary, name, samples(record(binary, args.args, args.seconds, name), binary),
+                                  args.under)
         print("%s: %d samples%s" % (side, results[side][0], " under " + args.under if args.under else ""))
     base = results.get("base")
     if base is not None:

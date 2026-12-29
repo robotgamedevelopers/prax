@@ -26,7 +26,7 @@ struct Source : CssTestSource {
     // Parses the whole source as `def` and reads back the first value that it added.
     bool parse(CssValueDef def, CssValueNode* out) {
         CssValueSpan span;
-        if (!cssParseValue(kCssValueDefGrammarRoot[def], &ts, &pool, &match, &span))
+        if (!cssParseValue(kCssValueDefGrammarRoot[def], CssValueOwner_Element, &ts, &pool, &match, &span))
             return false;
         *out = pool.values.data[span.start];
         return true;
@@ -41,7 +41,7 @@ struct Source : CssTestSource {
     bool parseProperty(PrStringView name, CssValueSpan* out) {
         PrCssProperty property = cssPropertyFromText(name);
         REQUIRE(property != PrCssProperty_Count);
-        return cssParsePropertyValue(property, &ts, &pool, &match, out);
+        return cssParsePropertyValue(property, CssValueOwner_Element, &ts, &pool, &match, out);
     }
 };
 
@@ -114,6 +114,14 @@ TEST_CASE("a dimension parses as the type its unit measures") {
         CHECK(value.kind == PrCssValueKind_Dimension);
         CHECK(value.unit == test.unit);
     }
+}
+
+TEST_CASE("a resolution is never negative, written or calculated") {
+    CssValueNode value;
+    CHECK_FALSE(Source("-5.3dpcm").parse(CssValueDef_Resolution, &value));
+    CHECK(Source("0x").parse(CssValueDef_Resolution, &value));
+    // A calculation parses whatever its sign, and clamps when it computes.
+    CHECK(Source("calc(-1x)").parse(CssValueDef_Resolution, &value));
 }
 
 TEST_CASE("a unit belongs to one type only") {
@@ -406,7 +414,8 @@ TEST_CASE("a unit no table names keeps its text") {
 TEST_CASE("a value that does not match leaves the stream and the pool alone") {
     Source s("nonsense");
     CssValueSpan span;
-    CHECK_FALSE(cssParseValue(kCssPropertyGrammarRoot[PrCssProperty_ZIndex], &s.ts, &s.pool, &s.match, &span));
+    CHECK_FALSE(cssParseValue(kCssPropertyGrammarRoot[PrCssProperty_ZIndex], CssValueOwner_Element, &s.ts, &s.pool,
+        &s.match, &span));
     CHECK(s.ts.pos == 0);
     CHECK(s.pool.values.count == 0);
     CHECK(s.pool.text.count == 0);
@@ -415,13 +424,28 @@ TEST_CASE("a value that does not match leaves the stream and the pool alone") {
 TEST_CASE("a grammar has to match the whole stream") {
     Source s("1 and then some");
     CssValueSpan span;
-    CHECK_FALSE(cssParseValue(kCssPropertyGrammarRoot[PrCssProperty_ZIndex], &s.ts, &s.pool, &s.match, &span));
+    CHECK_FALSE(cssParseValue(kCssPropertyGrammarRoot[PrCssProperty_ZIndex], CssValueOwner_Element, &s.ts, &s.pool,
+        &s.match, &span));
+}
+
+TEST_CASE("a value of no element takes no random or tree-counting function, and an element's value takes both") {
+    const char* texts[] = {"random(1, 3)", "calc(sibling-index() + 1)"};
+    for (const char* text : texts) {
+        CAPTURE(text);
+        Source none(text);
+        CssValueSpan span;
+        CHECK_FALSE(cssParseValue(kCssValueDefGrammarRoot[CssValueDef_Number], CssValueOwner_None, &none.ts, &none.pool,
+            &none.match, &span));
+        Source element(text);
+        CHECK(cssParseValue(kCssValueDefGrammarRoot[CssValueDef_Number], CssValueOwner_Element, &element.ts,
+            &element.pool, &element.match, &span));
+    }
 }
 
 TEST_CASE("a definition with no grammar matches nothing") {
     Source s("1px");
     CssValueSpan span;
-    CHECK_FALSE(cssParseValue(CssGrammarRoot_None, &s.ts, &s.pool, &s.match, &span));
+    CHECK_FALSE(cssParseValue(CssGrammarRoot_None, CssValueOwner_Element, &s.ts, &s.pool, &s.match, &span));
 }
 
 TEST_CASE("a CSS-wide keyword is the value of any property at all") {
@@ -592,6 +616,25 @@ TEST_CASE("a calc-size() basis keyword is a sizing keyword of the property") {
     CHECK_FALSE(matches("max-width", "calc-size(none, 10px)"));
 }
 
+TEST_CASE("a calc-size() calculation reads size unless its basis is any") {
+    CHECK(serialized("width", "calc-size(fit-content, 30px + size / 2)") == "calc-size(fit-content, 30px + (0.5 * size))");
+    CHECK(serialized("width", "calc-size(calc-size(2in, 30px), 25em)") == "calc-size(calc-size(192px, 30px), 25em)");
+    CHECK(serialized("width", "calc-size(any, 50px + 30%)") == "calc-size(any, 30% + 50px)");
+    CHECK(serialized("width", "calc-size(10px, sign(size) * size)") == "calc-size(10px, sign(size) * size)");
+    CHECK(matches("flex-basis", "calc-size(auto, size)"));
+    CHECK_FALSE(matches("width", "calc-size(any, size)"));
+    CHECK_FALSE(matches("width", "calc-size(size, 10px)"));
+    CHECK_FALSE(matches("width", "calc(50px * sign(size))"));
+    CHECK_FALSE(matches("width", "calc-size(0px, 0)"));
+    CHECK_FALSE(matches("width", "calc-size(auto, size+1px)"));
+}
+
+TEST_CASE("a math function over a value known only later keeps it") {
+    CHECK(serialized("top", "max(anchor(--a top), 10px)") == "max(anchor(--a top), 10px)");
+    CHECK(serialized("top", "abs(anchor(--a top))") == "abs(anchor(--a top))");
+    CHECK(serialized("color", "rgb(from red calc(sign(r) * 9) 0 0)") == "rgb(from red calc(9 * sign(r)) 0 0)");
+}
+
 TEST_CASE("prose productions written as grammar take what their prose says") {
     // css-ui-4/#typedef-id, css-ui-4/#typedef-target-name
     CHECK(serialized("nav-up", "#a \"_parent\"") == "#a \"_parent\"");
@@ -636,6 +679,17 @@ TEST_CASE("an arbitrary substitution function is checked against its argument gr
     // css-env-1/#typedef-env-args
     CHECK(matches("width", "env(safe-area-inset-top, 10px)"));
     CHECK_FALSE(matches("width", "env()"));
+    // css-values-5/#typedef-if-args: branches of a condition, a colon and a value, which may be empty, separated by
+    // semicolons. A condition is checked only when it is evaluated.
+    CHECK(matches("width", "if(style(--x: 1): 10px; else: 20px)"));
+    CHECK(matches("width", "if(style(--x): 10px;)"));
+    CHECK(matches("width", "if(nonsense: 10px; else:)"));
+    CHECK(matches("width", "if(else: \"a;b\" 1px)"));
+    CHECK_FALSE(matches("width", "if()"));
+    CHECK_FALSE(matches("width", "if(style(--x) 10px)"));
+    CHECK_FALSE(matches("width", "if(: 10px)"));
+    CHECK_FALSE(matches("width", "if(else: 10px;;)"));
+    CHECK_FALSE(matches("width", "if(else: 10px !important)"));
 }
 
 TEST_CASE("an OpenType tag is four characters from space to tilde") {
@@ -721,6 +775,18 @@ TEST_CASE("a position and a ratio are held with the components their prose write
     CHECK(serialized("background-image", "radial-gradient(at center, red, blue)") == "radial-gradient(red, blue)");
     CHECK(serialized("aspect-ratio", "16 auto") == "auto 16 / 1");
     CHECK(serialized("aspect-ratio", "16 / 9") == "16 / 9");
+}
+
+TEST_CASE("an image-set() is held with a url() for each image and a resolution for each option") {
+    CHECK(serialized("background-image", "image-set(\"a.png\", url(b.png) 2x)") ==
+        R"(image-set(url("a.png") 1x, url("b.png") 2x))");
+    CHECK(serialized("background-image", "image-set(url(a.png) type(\"image/png\"))") ==
+        R"(image-set(url("a.png") 1x type("image/png")))");
+    // -webkit-image-set() is an alias, which parses as image-set().
+    CHECK(serialized("background-image", "-webkit-image-set(url(a.png) 2x)") == R"(image-set(url("a.png") 2x))");
+    // A negative resolution, and an image-set() within one, are invalid.
+    CHECK_FALSE(matches("background-image", "image-set(url(a.png) -1x)"));
+    CHECK_FALSE(matches("background-image", "image-set(image-set(url(a.png) 1x) 2x)"));
 }
 
 TEST_CASE("a rotation is held with the axis its prose writes") {

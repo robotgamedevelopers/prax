@@ -24,7 +24,7 @@ void x11SelectionProperty(X11App* app, const xcb_property_notify_event_t* event)
 void x11SelectionOwner(X11App* app, const xcb_generic_event_t* event);
 
 // Starts the transfer of the first read that waits, if none runs, and abandons one that the owner never finished.
-void x11TransferService(X11App* app, double now);
+void x11TransferService(X11App* app, PrClockTime now);
 
 // Frees the reads and the transfer.
 void x11ClipboardReset(X11App* app);

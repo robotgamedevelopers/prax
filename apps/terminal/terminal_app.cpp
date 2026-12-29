@@ -195,7 +195,7 @@ void confirmPaste(TerminalWindow& w, TerminalTab& tab) {
     PrLayoutNode footer = prKitDialogFooter(kit, body);
     PrLayoutNode cancel = prKitButton(kit, footer, {.text = "Cancel"}, {});
     PrLayoutNode paste = prKitButton(kit, footer, {.text = "Paste"}, {.variant = PrKitButtonVariant_Primary});
-    prKitModalAutofocus(kit, paste);
+    prUiAddFlags(w.ui, paste, PrUiFlag_FocusDefault);
     bool pasted = prKitActivated(kit, paste);
     if (!pasted && !prKitActivated(kit, cancel))
         return;
@@ -293,6 +293,7 @@ void openTab(TerminalWindow& w) {
         directory = prTerminalWorkingDirectory(selected);
     PrTerminalDesc desc{
         .app = app.app,
+        .clock = app.clock,
         .font = fontOf(app),
         .shaper = app.shaper,
         .launcher = app.launcher,
@@ -300,6 +301,7 @@ void openTab(TerminalWindow& w) {
         .arguments = arguments.isEmpty() ? nullptr : &arguments[0],
         .argumentCount = arguments.count(),
         .directory = prRawStringView(&directory),
+        .fs = app.fs,
         .compress = app.compress,
         .images = app.images,
         .scrollback = app.scrollback,

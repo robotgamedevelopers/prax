@@ -4,6 +4,7 @@
 #pragma once
 
 #include "pr/base.h"
+#include "pr/file.h"
 #include "pr/font_set.h"
 
 PR_ASSUME_NONNULL_BEGIN
@@ -12,8 +13,9 @@ PR_ASSUME_NONNULL_BEGIN
 extern "C" {
 #endif
 
-// Creates the fontconfig system from fontconfig's configuration, or returns null if fontconfig cannot load it.
-PrFontSystem* PR_NULLABLE prFontFontconfigCreate(void);
+// Creates the fontconfig system from fontconfig's configuration, whose sets read the fonts' files through `fs`, which
+// must outlive them, or returns null if fontconfig cannot load it.
+PrFontSystem* PR_NULLABLE prFontFontconfigCreate(PrFileSystem* fs);
 
 #if defined(__cplusplus)
 }

@@ -5,6 +5,7 @@
 #include "css/src/css_animate.h"
 #include "css/src/css_presentation.h"
 #include "css/src/css_root.h"
+#include "css/src/css_selection.h"
 #include "dom/src/dom_hooks.h"
 
 namespace pr_impl {
@@ -53,9 +54,15 @@ constexpr DomDocumentHooks kDomHooks = {
             cssPresentationFieldChanged(presentationOf(context), element);
         }
     },
+    .topLayerChanged = [](void* PR_NULLABLE context, PrDomElement* element) {
+        if (domIsConnected(element))
+            cssPresentationTopLayerChanged(presentationOf(context), element);
+    },
     .metaChanged = [](void* PR_NULLABLE context, PrDomDocument*) { cssPresentationMetaChanged(presentationOf(context)); },
     .resourceLoaded =
         [](void* PR_NULLABLE context, PrDomDocument*) { cssPresentationResourceLoaded(presentationOf(context)); },
+    .selectionChanged =
+        [](void* PR_NULLABLE context, PrDomDocument*) { cssPresentationSelectionChanged(presentationOf(context)); },
 };
 
 // The functions through which CSS reaches the presentation.
@@ -70,6 +77,13 @@ constexpr CssPresentationHooks kCssHooks = {
     },
     .awaitsFontRequests = [](const void* context) {
         return cssPresentationAwaitsFontRequests(static_cast<const PrCssPresentation*>(context));
+    },
+    .requestFonts = [](void* context) {
+        if (cssPresentationAwaitsFontRequests(presentationOf(context)))
+            cssPresentationFlush(presentationOf(context));
+    },
+    .loadsFonts = [](const void* context) {
+        return cssPresentationLoadsTreeFaces(static_cast<const PrCssPresentation*>(context));
     },
     .effectChanged = [](void* context, const PrDomElement* element) {
         cssPresentationEffectChanged(presentationOf(context), element);

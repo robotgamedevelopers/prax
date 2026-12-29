@@ -27,11 +27,13 @@
 #include "pr/string_view.h"
 #include "pr/syntax.h"
 #include "pr/syntax_select.h"
-#include "pr/text_harfbuzz.h"
+#include "pr/text_builtin.h"
 #include "pr/text_view.h"
 #include "pr/time.h"
 
 #include "tools/harness/harness.h"
+#include "tools/harness/harness_clock.h"
+#include "tools/harness/harness_files.h"
 #include "tools/harness/harness_gpu.h"
 
 #include <stdio.h>
@@ -63,7 +65,7 @@ std::string makeDocument(uint32_t lines) {
 // A view in a tree, in a port of 1000 by 800 px.
 struct Bench {
     PrFontSet* fonts = prFontSetCreate(nullptr);
-    PrTextShaper* shaper = prTextHarfBuzzCreate();
+    PrTextShaper* shaper = prTextBuiltinCreate();
     PrTextFont* font = nullptr;
     PrLayoutTree* tree = nullptr;
     PrTextEditBuffer* buffer = nullptr;
@@ -81,7 +83,7 @@ struct Bench {
     Bench() {
         std::string path = std::string(PR_FONTS_DIR) + "/Arimo.ttf";
         const PrFont* PR_NULLABLE face = nullptr;
-        BlobRef opened = BlobRef::adopt(prFileOpen(path));
+        BlobRef opened = BlobRef::adopt(prFileOpen(systemFiles(), path));
         if (!opened || prFontCreate(opened, 0, nullptr, &face) != PrStatus_Ok)
             PR_FATAL("cannot open Arimo");
         PrFontFaceDescriptor descriptor = prFontFaceDescriptorDefault();
@@ -169,8 +171,8 @@ struct Bench {
             .caretHidden = caretHidden,
         };
         prTextViewFrame(view, &desc);
-        PrLayoutRoot root{top, prLayoutVecFromPx(PrVec2{width, 800})};
-        prLayoutTreeLayout(tree, &root, 1);
+        PrLayoutViewport root{.root = top, .extent = prLayoutVecFromPx(PrVec2{width, 800})};
+        prLayoutTreeLayout(tree, &root, nullptr, 0);
         return prTextViewLaidOut(view);
     }
 
@@ -224,7 +226,7 @@ struct RenderCost {
 
 // Renders the tree's last layout, and returns what it cost.
 RenderCost render(Rendering& r, PrLayoutTree* tree) {
-    PrTimePerf start = prTimePerfNow();
+    PrClockTime start = prClockNow(systemClock());
     const PrLayoutScene* scene = prLayoutTreeScene(tree);
     std::vector<PrLayoutSceneScroll> scrolls(prLayoutSceneScrolls(tree, scene, nullptr, 0));
     prLayoutSceneScrolls(tree, scene, scrolls.data(), uint32_t(scrolls.size()));
@@ -237,7 +239,7 @@ RenderCost render(Rendering& r, PrLayoutTree* tree) {
     prLayoutScenePlay(scene, r.list, &options);
     prDrawListPopTransform(r.list);
     prLayoutSceneRelease(scene);
-    PrTimePerf played = prTimePerfNow();
+    PrClockTime played = prClockNow(systemClock());
     PrGpuCommands* commands = nullptr;
     if (!prGpuCommandsBegin(r.device, nullptr, &commands))
         PR_FATAL("the device is lost");
@@ -251,9 +253,9 @@ RenderCost render(Rendering& r, PrLayoutTree* tree) {
     prDrawFrameRender(r.frame, pass, PrIVec2{0, 0});
     prGpuPassEnd(pass);
     prGpuCommandsTextureBarrier(commands, r.texture, all, PrGpuAccessFlag_ColorAttachment, PrGpuAccessFlag_ShaderRead);
-    PrTimePerf encoded = prTimePerfNow();
+    PrClockTime encoded = prClockNow(systemClock());
     double gpu = gpuSubmitAndWait(commands) * 1000;
-    return RenderCost{prTimePerfMilliseconds(start, played), prTimePerfMilliseconds(played, encoded), gpu};
+    return RenderCost{(played - start), (encoded - played), gpu};
 }
 
 // Prints what `change` costs to lay out and render, on average over repeats, once the caches hold what it shows.
@@ -264,10 +266,10 @@ void rendered(Rendering& r, Bench& b, const char* label, Change change) {
     double layout = 0;
     RenderCost total{};
     for (uint32_t i = 0; i < kWarm + kRepeats; ++i) {
-        PrTimePerf start = prTimePerfNow();
+        PrClockTime start = prClockNow(systemClock());
         change(i);
         b.frame();
-        double took = prTimePerfMilliseconds(start, prTimePerfNow());
+        double took = prClockNow(systemClock()) - start;
         RenderCost cost = render(r, b.tree);
         if (i < kWarm)
             continue;
@@ -294,13 +296,13 @@ void renderedAt(Rendering& r, Bench& b, uint32_t line, const char* where) {
     b.caretHidden = false;
     rendered(r, b, "  arrow", [&](uint32_t i) {
         prTextViewRun(b.view, i % 2 == 0 ? PrTextEditCommand_Right : PrTextEditCommand_Left,
-            PrTextEditSelectionMove_Collapse);
+            PrTextSelectionMove_Collapse);
     });
     rendered(r, b, "  keystroke", [&](uint32_t i) {
         if (i % 2 == 0)
             prTextViewInsert(b.view, "x", PrTextEditMerge_None);
         else
-            prTextViewRun(b.view, PrTextEditCommand_DeleteBackward, PrTextEditSelectionMove_Collapse);
+            prTextViewRun(b.view, PrTextEditCommand_DeleteBackward, PrTextSelectionMove_Collapse);
     });
     rendered(r, b, "  scroll", [&](uint32_t i) { prTextViewScrollBy(b.view, PrVec2{0, i % 2 == 0 ? 40.0f : -40.0f}); });
 }
@@ -308,14 +310,14 @@ void renderedAt(Rendering& r, Bench& b, uint32_t line, const char* where) {
 // Times `work` once, and prints it.
 template <typename Work>
 void timed(const char* label, Work work) {
-    PrTimePerf start = prTimePerfNow();
+    PrClockTime start = prClockNow(systemClock());
     work();
-    printf("%-44s %10.2f ms\n", label, prTimePerfMilliseconds(start, prTimePerfNow()));
+    printf("%-44s %10.2f ms\n", label, (prClockNow(systemClock()) - start));
 }
 
 // Prints what a real file costs cold.
 int measureFile(const char* path) {
-    PrBlob* blob = prFileOpen(path);
+    const PrBlob* blob = prFileOpen(systemFiles(), path);
     if (blob == nullptr) {
         fprintf(stderr, "text_view_bench: cannot read %s\n", path);
         return 1;
@@ -331,27 +333,27 @@ int measureFile(const char* path) {
     PrStringView type = prMimeFormatInfo(prMimeFormatFromBytes(mapping, path)).type;
     const PrSyntaxLanguage* language = prSyntaxRegistryFromMediaType(b.registry, type);
     if (language != nullptr) {
-        b.syntax = prSyntaxTreeCreate(language, b.registry, b.buffer);
+        b.syntax = prSyntaxTreeCreate(language, b.registry, b.buffer, systemClock());
         printf("highlighting as %.*s\n", int(language->name.size), language->name.data);
         // The file streams in as an editor loads it: a piece at a time, each parsed before the next arrives.
         PrTextEditBuffer* streamed = prTextEditBufferCreate("");
-        PrSyntaxTree* growing = prSyntaxTreeCreate(language, b.registry, streamed);
+        PrSyntaxTree* growing = prSyntaxTreeCreate(language, b.registry, streamed, systemClock());
         double slowest = 0;
         uint32_t pieces = 0;
-        PrTimePerf start = prTimePerfNow();
+        PrClockTime start = prClockNow(systemClock());
         for (size_t at = 0; at < text.size; at += kStreamPiece) {
             size_t size = text.size - at < kStreamPiece ? text.size - at : kStreamPiece;
-            PrTimePerf pieceStart = prTimePerfNow();
+            PrClockTime pieceStart = prClockNow(systemClock());
             uint32_t end = prTextEditBufferSize(streamed);
             PrTextEditChange piece{.start = end, .end = end, .text = PrStringView{text.data + at, size}};
             prTextEditBufferApply(streamed, &piece, 1, PrTextEditOrigin_Load);
             prSyntaxTreeUpdate(growing, kPrF64Infinity);
-            double took = prTimePerfMilliseconds(pieceStart, prTimePerfNow());
+            double took = prClockNow(systemClock()) - pieceStart;
             slowest = took > slowest ? took : slowest;
             ++pieces;
         }
         printf("%-44s %10.2f ms, %u pieces, slowest %.2f ms\n", "streamed load, parsing each piece",
-            prTimePerfMilliseconds(start, prTimePerfNow()), pieces, slowest);
+            (prClockNow(systemClock()) - start), pieces, slowest);
         prSyntaxTreeDestroy(growing);
         prTextEditBufferDestroy(streamed);
         timed("first parse of the whole text", [&] { prSyntaxTreeUpdate(b.syntax, kPrF64Infinity); });
@@ -395,12 +397,12 @@ int measureFile(const char* path) {
             constexpr uint32_t kRuns = 20;
             for (uint32_t i = 0; i < kRuns; ++i) {
                 prTextViewInsert(b.view, "x", PrTextEditMerge_None);
-                PrTimePerf start = prTimePerfNow();
+                PrClockTime start = prClockNow(systemClock());
                 prSyntaxTreeUpdate(b.syntax, kPrF64Infinity);
-                PrTimePerf parsed = prTimePerfNow();
+                PrClockTime parsed = prClockNow(systemClock());
                 prSyntaxTreeSpans(b.syntax, windowStart, windowEnd, nullptr, 0);
-                spans += prTimePerfMilliseconds(parsed, prTimePerfNow());
-                parse += prTimePerfMilliseconds(start, parsed);
+                spans += prClockNow(systemClock()) - parsed;
+                parse += (parsed - start);
                 if (i == 0) {
                     firstParse = parse;
                     firstSpans = spans;
@@ -423,7 +425,7 @@ int measureFile(const char* path) {
         });
         std::string arrow = std::string("arrow at ") + where;
         timed(arrow.c_str(), [&] {
-            prTextViewRun(b.view, PrTextEditCommand_Right, PrTextEditSelectionMove_Collapse);
+            prTextViewRun(b.view, PrTextEditCommand_Right, PrTextSelectionMove_Collapse);
             b.frame();
         });
         b.blink(true);
@@ -442,23 +444,18 @@ int measureFile(const char* path) {
     double spent = 0;
     for (uint32_t i = 0; i < 120; ++i) {
         b.width = 1000 + float(i) * 2;
-        PrTimePerf start = prTimePerfNow();
+        PrClockTime start = prClockNow(systemClock());
         b.frame();
-        double took = prTimePerfMilliseconds(start, prTimePerfNow());
+        double took = prClockNow(systemClock()) - start;
         spent += took;
         slowest = took > slowest ? took : slowest;
     }
     printf("%-44s %10.2f ms, slowest %.2f ms\n", "120 frames of a drag", spent, slowest);
     uint32_t settling = 0;
-    PrTimePerf start = prTimePerfNow();
+    PrClockTime start = prClockNow(systemClock());
     while (settling < 1000 && b.frame())
         ++settling;
-    printf("%-44s %10.2f ms over %u frames\n", "frames until the view settles",
-        prTimePerfMilliseconds(start, prTimePerfNow()), settling);
-    start = prTimePerfNow();
-    while (prTextViewRefine(b.view, 1000)) {
-    }
-    printf("%-44s %10.2f ms\n", "refining every line", prTimePerfMilliseconds(start, prTimePerfNow()));
+    printf("%-44s %10.2f ms over %u frames\n", "frames until the view settles", (prClockNow(systemClock()) - start), settling);
     typeHere(lines / 2, "the middle");
     typeHere(longest, "the longest line");
     b.width = 1000;
@@ -498,35 +495,33 @@ int main(int argc, char** argv) {
             b.frame();
         }));
         prTextViewScrollTo(b.view, prTextViewInfo(b.view).documentSize / 2);
-        prTextViewRun(b.view, PrTextEditCommand_TextStart, PrTextEditSelectionMove_Collapse);
+        prTextViewRun(b.view, PrTextEditCommand_TextStart, PrTextSelectionMove_Collapse);
         uint32_t middle = prTextEditBufferLineStart(b.buffer, lines / 2);
         PrTextEditSelection caret{.anchor = middle, .caret = middle};
         prTextEditViewSetSelections(prTextViewEdit(b.view), &caret, 1);
         prTextViewReveal(b.view);
         b.frame();
         b.frame();
-        report("refine", harnessMeasure([&] {
+        report("width change", harnessMeasure([&] {
             b.width += 1;
             b.frame();
-            while (prTextViewRefine(b.view, 1000)) {
-            }
         }));
         report("keystroke", harnessMeasure([&] {
             prTextViewInsert(b.view, "x", PrTextEditMerge_None);
             b.frame();
-            prTextViewRun(b.view, PrTextEditCommand_DeleteBackward, PrTextEditSelectionMove_Collapse);
+            prTextViewRun(b.view, PrTextEditCommand_DeleteBackward, PrTextSelectionMove_Collapse);
             b.frame();
         }));
         report("arrow", harnessMeasure([&] {
-            prTextViewRun(b.view, PrTextEditCommand_Right, PrTextEditSelectionMove_Collapse);
+            prTextViewRun(b.view, PrTextEditCommand_Right, PrTextSelectionMove_Collapse);
             b.frame();
-            prTextViewRun(b.view, PrTextEditCommand_Left, PrTextEditSelectionMove_Collapse);
+            prTextViewRun(b.view, PrTextEditCommand_Left, PrTextSelectionMove_Collapse);
             b.frame();
         }));
         report("down", harnessMeasure([&] {
-            prTextViewRun(b.view, PrTextEditCommand_Down, PrTextEditSelectionMove_Collapse);
+            prTextViewRun(b.view, PrTextEditCommand_Down, PrTextSelectionMove_Collapse);
             b.frame();
-            prTextViewRun(b.view, PrTextEditCommand_Up, PrTextEditSelectionMove_Collapse);
+            prTextViewRun(b.view, PrTextEditCommand_Up, PrTextSelectionMove_Collapse);
             b.frame();
         }));
         b.blink(true);

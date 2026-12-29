@@ -13,6 +13,8 @@
 #include "pr/vec.h"
 
 #include "font/src/sfnt.h"
+#include "tools/harness/harness_files.h"
+#include "tools/harness/test_files.h"
 
 #include "tools/harness/test.h"
 
@@ -214,7 +216,7 @@ Array<uint8_t> withSbixRecords(Array<uint8_t> font, uint16_t glyphCount, Span<co
 
 // Returns the system's Apple Color Emoji, holding a reference that the caller releases, or null if the system has none.
 const PrFont* PR_NULLABLE systemEmoji() {
-    PrFontSystem* system = prFontSystemCreate(PrFontSystemBackend_Default);
+    PrFontSystem* system = prFontSystemCreate(PrFontSystemBackend_Default, systemFiles());
     PrFontSet* set = prFontSetCreate(nullptr);
     prFontSetSetSystem(set, system);
     PrFontStyle style = prFontStyleDefault();
@@ -233,8 +235,9 @@ const PrFont* PR_NULLABLE systemEmoji() {
 Array<uint8_t> decodeGlyphImage(PrImageCodecSet* codec, const PrFontGlyphImage& image) {
     PrImageDecoder* decoder = prImageDecoderCreate(codec);
     Array<uint8_t> pixels;
-    PrImageSource source{};
-    source.memory = image.bytes;
+    const PrBlob* blob = prBlobCopy(image.bytes);
+    const PrBlobSource* source = prBlobSourceCreateBlob(blob);
+    prBlobRelease(blob);
     if (prImageDecoderOpen(decoder, source, nullptr) == PrStatus_Ok) {
         const PrUVec2 extent = prImageDecoderInfo(decoder)->extent;
         pixels.resize(extent.x * extent.y * 4);
@@ -244,6 +247,7 @@ Array<uint8_t> decodeGlyphImage(PrImageCodecSet* codec, const PrFontGlyphImage& 
             pixels.clear();
     }
     prImageDecoderDestroy(decoder);
+    prBlobSourceRelease(source);
     return pixels;
 }
 
@@ -493,6 +497,60 @@ TEST_CASE("a font reads its names, metrics and glyphs") {
     prFontRelease(bolder);
     prPathDestroy(path);
     prFontRelease(font);
+}
+
+TEST_CASE("a TrueType font whose glyphs are all empty has an empty glyf table") {
+    // Arimo with its glyf table emptied and every loca offset zero: each glyph is empty but keeps its advance.
+    Array<uint8_t> bytes = fontFile("Arimo-Regular.ttf");
+    Sfnt sfnt{};
+    REQUIRE(sfntOpen(bytes.data(), bytes.count(), 0, &sfnt));
+    SfntTable loca = sfntTable(sfnt, PR_FONT_TAG('l', 'o', 'c', 'a'));
+    REQUIRE(loca.size != 0);
+    uint32_t locaAt = uint32_t(loca.data - bytes.data());
+    for (uint32_t i = 0; i < loca.size; ++i)
+        bytes[locaAt + i] = 0;
+    uint32_t count = uint32_t(bytes[4]) << 8 | bytes[5];
+    bool emptied = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t record = 12 + 16 * i;
+        if (bytes[record] == 'g' && bytes[record + 1] == 'l' && bytes[record + 2] == 'y' && bytes[record + 3] == 'f') {
+            for (uint32_t b = 12; b < 16; ++b)
+                bytes[record + b] = 0;
+            emptied = true;
+        }
+    }
+    REQUIRE(emptied);
+    const PrFont* font = fromBytes(bytes);
+    uint16_t h = prFontCodePointGlyph(font, 'H');
+    CHECK(h != 0);
+    CHECK(prFontGlyphAdvance(font, h, 0) > 0.5f);
+    PrPath* path = prPathCreate();
+    CHECK_FALSE(prFontGlyphOutline(font, h, 0, prAffine2Identity(), path));
+    prPathDestroy(path);
+    prFontRelease(font);
+}
+
+TEST_CASE("a font whose units per em are outside 16 to 16384 does not load") {
+    // A damaged program reads as a head table of any value, which FreeType and OpenType's sanitizer turn away.
+    Array<uint8_t> bytes = fontFile("Arimo-Regular.ttf");
+    Sfnt sfnt{};
+    REQUIRE(sfntOpen(bytes.data(), bytes.count(), 0, &sfnt));
+    SfntTable head = sfntTable(sfnt, PR_FONT_TAG('h', 'e', 'a', 'd'));
+    REQUIRE(head.size >= 54);
+    uint32_t unitsAt = uint32_t(head.data - bytes.data()) + 18;
+    auto loads = [&](uint16_t units) {
+        bytes[unitsAt] = uint8_t(units >> 8);
+        bytes[unitsAt + 1] = uint8_t(units);
+        const PrFont* font = nullptr;
+        PrStatus status = prFontCreate(BlobRef::adopt(prBlobCopy(bytes)), 0, nullptr, &font);
+        prFontRelease(font);
+        return status == PrStatus_Ok;
+    };
+    CHECK(loads(16));
+    CHECK(loads(16384));
+    CHECK_FALSE(loads(14));
+    CHECK_FALSE(loads(0));
+    CHECK_FALSE(loads(16385));
 }
 
 TEST_CASE("a variation is a font of its own, sharing the bytes") {
@@ -801,7 +859,82 @@ TEST_CASE("vertical metrics place an ideograph in its em box") {
     CHECK(prFontGlyphVerticalAdvance(font, kan) == doctest::Approx(1));
     PrVec2 origin = prFontGlyphVerticalOrigin(font, kan);
     CHECK(origin.x == doctest::Approx(0.5));
-    CHECK(origin.y == doctest::Approx(-0.88).epsilon(0.01));
+    CHECK(origin.y == doctest::Approx(-0.88));
+    // The ideograph's outline grows with its weight, and its origin stays where VORG has it.
+    const PrFont* black = derive(font, [](PrFontDerivation& d) {
+        static const PrFontVariation kBlack = {PR_FONT_TAG('w', 'g', 'h', 't'), 900};
+        d.variations = &kBlack;
+        d.variationCount = 1;
+    });
+    CHECK(prFontGlyphVerticalOrigin(black, kan).y == doctest::Approx(-0.88));
+    prFontRelease(black);
+    prFontRelease(font);
+}
+
+TEST_CASE("a bitmap glyph with no outline hangs from the ascender, centered on its advance") {
+    const PrFont* font = load("TwemojiSmileySbix.ttf");
+    constexpr uint16_t kSmiley = 2;
+    PrFontGlyphImage image{};
+    REQUIRE(prFontGlyphImage(font, kSmiley, 20, &image));
+    PrVec2 origin = prFontGlyphVerticalOrigin(font, kSmiley);
+    CHECK(origin.x == doctest::Approx(prFontGlyphAdvance(font, kSmiley, 0) / 2));
+    CHECK(origin.y == doctest::Approx(-prFontMetrics(font).ascent).epsilon(0.01));
+    prFontRelease(font);
+}
+
+TEST_CASE("an axis moves the axes that avar's second version drives by it") {
+    const PrFont* font = load("avar2_kern_test.ttf");
+    // The first axis moves the other two, which stay at their defaults, a quarter turn around a circle.
+    const PrFont* turned = derive(font, [](PrFontDerivation& d) {
+        static const PrFontVariation kTurn{PR_FONT_TAG('C', 'K', 'R', 'N'), 1.0f};
+        d.variations = &kTurn;
+        d.variationCount = 1;
+    });
+    REQUIRE(prFontAxisCount(turned) == 3);
+    CHECK(prFontAxisCoordinate(font, 1) == 0);
+    CHECK(prFontAxisCoordinate(turned, 0) == doctest::Approx(1));
+    CHECK(prFontAxisCoordinate(turned, 1) == doctest::Approx(1).epsilon(0.001));
+    CHECK(prFontAxisCoordinate(turned, 2) == doctest::Approx(1).epsilon(0.001));
+    prFontRelease(turned);
+    prFontRelease(font);
+}
+
+TEST_CASE("a table's bytes are those of the file, and a font without the table has none") {
+    const PrFont* font = load("NotoSans[wdth,wght].ttf");
+    PrByteView data = prFontData(font);
+    PrByteView head = prFontTable(font, PR_FONT_TAG('h', 'e', 'a', 'd'));
+    REQUIRE(head.size == 54);
+    CHECK(head.data > data.data);
+    CHECK(head.data + head.size <= data.data + data.size);
+    CHECK((head.data[18] << 8 | head.data[19]) == int(prFontMetrics(font).unitsPerEm));
+    CHECK(prFontTable(font, PR_FONT_TAG('n', 'o', 'n', 'e')).size == 0);
+    prFontRelease(font);
+}
+
+TEST_CASE("a variation store's delta is zero at the default instance and past the store's data") {
+    const PrFont* font = load("NotoSans[wdth,wght].ttf");
+    const PrFont* black = derive(font, [](PrFontDerivation& d) {
+        static const PrFontVariation kBlack{PR_FONT_TAG('w', 'g', 'h', 't'), 900.0f};
+        d.variations = &kBlack;
+        d.variationCount = 1;
+    });
+    // HVAR's store of advances, whose offset is at byte 4.
+    PrByteView table = prFontTable(font, PR_FONT_TAG('H', 'V', 'A', 'R'));
+    REQUIRE(table.size > 8);
+    uint32_t offset = uint32_t(table.data[4]) << 24 | uint32_t(table.data[5]) << 16 | uint32_t(table.data[6]) << 8 |
+        table.data[7];
+    PrByteView store{table.data + offset, table.size - offset};
+    bool varies = false;
+    uint32_t outerCount = uint32_t(store.data[6]) << 8 | store.data[7];
+    for (uint16_t outer = 0; outer < outerCount; ++outer) {
+        CHECK(prFontVariationDelta(font, store, outer, 0) == 0);
+        varies = varies || prFontVariationDelta(black, store, outer, 0) != 0;
+    }
+    CHECK(varies);
+    CHECK(prFontVariationDelta(black, store, 0xfffe, 0) == 0);
+    CHECK(prFontVariationDelta(black, store, 0, 0xffff) == 0);
+    CHECK(prFontVariationDelta(black, PrByteView{}, 0, 0) == 0);
+    prFontRelease(black);
     prFontRelease(font);
 }
 
@@ -1069,7 +1202,7 @@ TEST_CASE("Apple Color Emoji's emjc images on iOS decode to the pixels of its PN
         MESSAGE("skipped: the system's Apple Color Emoji is not iOS's");
         return;
     }
-    BlobRef macFile = BlobRef::adopt(prFileOpen("/System/Library/Fonts/Apple Color Emoji.ttc"));
+    BlobRef macFile = BlobRef::adopt(prFileOpen(systemFiles(), "/System/Library/Fonts/Apple Color Emoji.ttc"));
     const PrFont* mac = nullptr;
     REQUIRE(macFile.get() != nullptr);
     REQUIRE(prFontCreate(macFile, 0, nullptr, &mac) == PrStatus_Ok);

@@ -102,6 +102,11 @@ struct DomElementState {
     PrRawString prefix;                      // dom/#concept-element-namespace-prefix, or the null string for none
     PrRawString returnValue;                 // html/#dom-dialog-returnvalue
     bool modal;                              // html/#is-modal
+
+    // The element that the element remembers as focused before it showed (html/#previously-focused-element), and the
+    // elements that remember this one so. Each side forgets the other as either is freed (domRememberFocus).
+    PrDomElement* PR_NULLABLE previouslyFocused;
+    RawArray<PrDomElement*> rememberedBy;
     bool clicking;                           // html/#click-in-progress-flag
 
     // The counted references to what the element owns outside its tree, which reach its count across an edge that no
@@ -147,6 +152,10 @@ struct DomElementState {
     // property.
     const PrTextureSource* PR_NULLABLE picture;
 
+    // The timeline that `picture` plays on if it changes, as a video's frames do (PrLayoutContent::timeline), or a zero
+    // id for the texture cache's own.
+    PrTextureTimeline timeline;
+
     // What draws a canvas's bitmap at the size shown, in place of `picture`, and the revision of what it draws
     // (PrLayoutContent::revision).
     PrLayoutPainter vector;
@@ -160,6 +169,10 @@ struct DomElementState {
                                                         // (PrLayoutContentKind_Embed), or zero
     PrLayoutNaturalSize embedNatural;                   // the natural dimensions of that content, while there is some
 
+    // Whether the browsing context that an iframe holds has shown a document other than its initial about:blank, in a
+    // page that the iframe held before the one that it holds, so that the page's document replaces that one.
+    bool embedShowedDocument;
+
     // An svg element's magnification and panning transform, which applies while it is an outermost svg element
     // (SVG2/struct.html#__svg__SVGSVGElement__currentScale): its scale, or 0 for a scale of 1, and its translation.
     float svgZoom;
@@ -171,6 +184,14 @@ struct DomElementState {
     uint8_t script;                                     // the DomScriptFlags of a script element
     uint8_t linkEvent;                                  // the event that a link has yet to fire (html_link.h)
     void* PR_NULLABLE detailsToggle;                    // a details element's queued toggle (html_forms.h), or null
+
+    // The element's last remembered size (css-sizing-4/#last-remembered), in each logical axis that it remembers: the
+    // inline and block sizes of the content box of its principal box, in CSS px, as a rendering update last recorded
+    // them.
+    bool remembersInline;
+    bool remembersBlock;
+    double rememberedInline;
+    double rememberedBlock;
 };
 
 // ---------------------------------------------------------------------------------------------------------------------

@@ -23,6 +23,14 @@ pr_dependency(zstd
     SOURCE_SUBDIR none
 )
 
+# FreeType 2.14.3, whose readers lib/font's are compared with, built as Prax's FreeType hinter builds it.
+pr_dependency(freetype
+    URL https://github.com/freetype/freetype/archive/refs/tags/VER-2-14-3.tar.gz
+    URL_HASH SHA256=dc49de6b01a266eef4876a4dd34d9842c475d3e28ff2eff63bd2fb760ab56261
+    EXCLUDE_FROM_ALL
+    SYSTEM
+)
+
 # Yoga v3.2.1 and Taffy v0.14.0, flex layouts.
 pr_dependency(yoga
     URL https://github.com/facebook/yoga/archive/042f5013152eb81c1552dec945b88f7b95ca350f.tar.gz
@@ -70,6 +78,13 @@ pr_dependency(libdeflate
     SOURCE_SUBDIR none
 )
 
+# SQLite 3.55.0, as its amalgamation: the library in one C file.
+pr_dependency(sqlite
+    URL https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip
+    URL_HASH SHA256=c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782
+    SOURCE_SUBDIR none
+)
+
 # rlottie, a Lottie player, at the commit of the rlottie suite's corpus.
 pr_dependency(rlottie
     URL https://github.com/Samsung/rlottie/archive/683bbaa39dd0d366cf6b4bc300b4dfbee677ea6b.tar.gz
@@ -90,5 +105,25 @@ pr_dependency(cmark_gfm
 pr_dependency(icu
     URL https://github.com/unicode-org/icu/releases/download/release-78.1/icu4c-78.1-sources.tgz
     URL_HASH SHA256=6217f58ca39b23127605cfc6c7e0d3475fe4b0d63157011383d716cb41617886
+    SOURCE_SUBDIR none
+)
+
+# dav1d 1.5.5, VideoLAN's AV1 decoder, and libavif v1.4.2, the AVIF reference library, which decodes with dav1d.
+pr_dependency(dav1d
+    URL https://downloads.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz
+    URL_HASH SHA256=ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e
+    SOURCE_SUBDIR none
+)
+pr_dependency(libavif
+    URL https://github.com/AOMediaCodec/libavif/archive/refs/tags/v1.4.2.tar.gz
+    URL_HASH SHA256=2b645287340ba5a631d268b551dc2d72bd73ac33335962dd36dcdb6d8366921d
+    DOWNLOAD_NAME libavif-1.4.2.tar.gz
+    SOURCE_SUBDIR none
+)
+
+# NASM 3.02, the assembler of dav1d's x86-64 assembly, for Windows, where no package manager installs it for the build.
+pr_dependency(nasm_windows
+    URL https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip
+    URL_HASH SHA256=161d0bfaff53c2f9e9f3e69fd0672323ebabafd1268976a5cec11be92a19aee7
     SOURCE_SUBDIR none
 )

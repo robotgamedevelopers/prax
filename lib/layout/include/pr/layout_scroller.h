@@ -14,14 +14,18 @@
 // A smooth scroll takes √d / 60 seconds over a distance of d px along its longer axis, at most
 // kPrLayoutSmoothScrollMaxTime, eased as CSS's `ease`. A longer scroll takes longer, but less than in proportion, so
 // that a short one is quick and a long one is still followed. A scroll that starts while another of the same container
-// runs starts from where that one is, toward its own target, over the time of its own distance. cssom-view-1 leaves the
-// timing to the user agent (cssom-view-1/#concept-smooth-scroll).
+// runs starts from where that one is, toward its own target, over the time of its own distance. Each step goes on from
+// where the container is, so that what else moves it, as scroll anchoring does, moves the target as far, and a scroll
+// to an edge of the range keeps to that edge as the range changes, as the content grows. cssom-view-1 leaves the timing
+// to the user agent (cssom-view-1/#concept-smooth-scroll).
 //
-// Times are in milliseconds, on any clock that the caller keeps to.
+// Times are on the clock that the caller keeps to. A smooth scroll that starts at the absent time starts at the next
+// step (prLayoutScrollerStep), as one that a host starts before it has a frame's time does.
 
 #pragma once
 
 #include "pr/base.h"
+#include "pr/clock.h"
 #include "pr/layout_query.h"
 #include "pr/layout_scrollbars.h"
 #include "pr/layout_tree.h"
@@ -38,7 +42,7 @@ extern "C" {
 PR_CONSTANT double kPrLayoutSmoothScrollMaxTime = 1500;
 
 // Returns the time, in milliseconds, that a smooth scroll from `from` to `to` takes.
-double prLayoutSmoothScrollTime(PrLayoutVec from, PrLayoutVec to);
+double prLayoutSmoothScrollTime(PrLayoutScrollVec from, PrLayoutScrollVec to);
 
 // A link of a scroll's chain: a node of an owner, which the host knows them by. A scroll container's node is
 // kPrLayoutNodeNone for its owner's viewport.
@@ -63,8 +67,8 @@ typedef struct PrLayoutScrollLinkInfo {
     PrLayoutScrollLinkKind kind;
     PrLayoutScrollFlags userAxes;
     PrLayoutScrollFlags chainAxes;
-    PrLayoutVec offset;
-    PrLayoutRect range;
+    PrLayoutScrollVec offset;
+    PrLayoutScrollRange range;
     PrLayoutVec port;
 } PrLayoutScrollLinkInfo;
 
@@ -76,7 +80,7 @@ typedef struct PrLayoutScrollerHost {
     bool (*describe)(void* PR_NULLABLE context, PrLayoutScrollLink link, PrLayoutScrollLinkInfo* out);
 
     // Moves the container `link` to `offset`, which is within its range.
-    void (*move)(void* PR_NULLABLE context, PrLayoutScrollLink link, PrLayoutVec offset);
+    void (*move)(void* PR_NULLABLE context, PrLayoutScrollLink link, PrLayoutScrollVec offset);
 
     // Gives the taker `link` `delta` of a user's scroll, and returns what it took of it. Null for a host without
     // takers.
@@ -90,8 +94,8 @@ typedef struct PrLayoutScrollerHost {
     // does: starts a smooth scroll of the container `link` to `offset`, within its range, from where it is, and writes
     // where `link` is heading to `out`. With these, the scroller decides only where its scrolls go. Null for a host
     // whose smooth scrolls the scroller runs.
-    void (*PR_NULLABLE glide)(void* PR_NULLABLE context, PrLayoutScrollLink link, PrLayoutVec offset);
-    void (*PR_NULLABLE heading)(void* PR_NULLABLE context, PrLayoutScrollLink link, PrLayoutVec* out);
+    void (*PR_NULLABLE glide)(void* PR_NULLABLE context, PrLayoutScrollLink link, PrLayoutScrollVec offset);
+    void (*PR_NULLABLE heading)(void* PR_NULLABLE context, PrLayoutScrollLink link, PrLayoutScrollVec* out);
 } PrLayoutScrollerHost;
 
 // What moves the containers of a host's chains.
@@ -119,13 +123,13 @@ typedef struct PrLayoutScrolled {
 // within its range along the axes that a user may scroll it, from where a smooth scroll of it is heading if it moves
 // smoothly, so that scrolls in quick succession add up. A container that moves at once stops its smooth scroll.
 PrLayoutScrolled prLayoutScrollerScrollBy(PrLayoutScroller* scroller, const PrLayoutScrollLink* chain, uint32_t count,
-    PrLayoutVec delta, PrLayoutScrollerFlags flags, double time);
+    PrLayoutVec delta, PrLayoutScrollerFlags flags, PrClockTime time);
 
 // Scrolls by a user's wheel of `phase` at `point` and `time`, as prLayoutScrollerScrollBy does, chaining. Wheels form
 // sequences (prLayoutWheelSequenceNext): the first link that a sequence moves takes the rest of the sequence alone, and
 // stops at its end, so that a gesture scrolls one container. The next sequence starts from `chain` again.
 PrLayoutScrolled prLayoutScrollerWheel(PrLayoutScroller* scroller, const PrLayoutScrollLink* chain, uint32_t count,
-    PrLayoutVec point, PrLayoutVec delta, PrLayoutWheelPhase phase, PrLayoutScrollerFlags flags, double time);
+    PrLayoutVec point, PrLayoutVec delta, PrLayoutWheelPhase phase, PrLayoutScrollerFlags flags, PrClockTime time);
 
 // How far a key scrolls.
 enum {
@@ -140,26 +144,27 @@ typedef uint8_t PrLayoutScrollKey;
 // allows, measured from where it is heading. A container without room whose overscroll behavior contains the axis keeps
 // the key from the containers after it (css-overscroll-1/#scroll-chaining). Returns true if a container moves.
 bool prLayoutScrollerKey(PrLayoutScroller* scroller, const PrLayoutScrollLink* chain, uint32_t count,
-    PrLayoutScrollKey key, PrVec2 direction, PrLayoutUnit line, PrLayoutScrollerFlags flags, double time);
+    PrLayoutScrollKey key, PrVec2 direction, PrLayoutUnit line, PrLayoutScrollerFlags flags, PrClockTime time);
 
 // Scrolls the container `link` to `offset`, within its range, as a program does: smoothly from where it is if `smooth`,
 // and otherwise at once, which stops a smooth scroll of it.
-void prLayoutScrollerScrollTo(PrLayoutScroller* scroller, PrLayoutScrollLink link, PrLayoutVec offset, bool smooth,
-    double time);
+void prLayoutScrollerScrollTo(PrLayoutScroller* scroller, PrLayoutScrollLink link, PrLayoutScrollVec offset, bool smooth,
+    PrClockTime time);
 
 // Returns where the container `link` is heading: the target of its smooth scroll, or its offset. Writes it to `out`,
 // and returns false if the container is not there.
-bool prLayoutScrollerTarget(const PrLayoutScroller* scroller, PrLayoutScrollLink link, PrLayoutVec* out);
+bool prLayoutScrollerTarget(const PrLayoutScroller* scroller, PrLayoutScrollLink link, PrLayoutScrollVec* out);
 
 // Stops the smooth scroll of `link`, if one runs, where it is, as a user's scroll of the container does
 // (cssom-view-1/#smooth-scroll-aborted).
 void prLayoutScrollerCancel(PrLayoutScroller* scroller, PrLayoutScrollLink link);
 
 // Moves each container that scrolls smoothly to its offset at `time`, through the host. Calls `arrived`, if not null,
-// with each container that reaches its target then, which no longer scrolls. Returns true if any still scrolls, so that
-// the caller makes another frame.
+// with each container that reaches its target then, which no longer scrolls. A link that is gone stops its scroll, and
+// one that has become a taker since its scroll started is given the rest of the scroll (PrLayoutScrollerHost::take) and
+// stops; `arrived` is called with each. Returns true if any still scrolls, so that the caller makes another frame.
 typedef void (*PrLayoutScrollArrivedFn)(void* PR_NULLABLE context, PrLayoutScrollLink link);
-bool prLayoutScrollerStep(PrLayoutScroller* scroller, double time, PrLayoutScrollArrivedFn PR_NULLABLE arrived,
+bool prLayoutScrollerStep(PrLayoutScroller* scroller, PrClockTime time, PrLayoutScrollArrivedFn PR_NULLABLE arrived,
     void* PR_NULLABLE context);
 
 // Presses the scrollbar of the container `link` that `hit` found at `point`, and holds its thumb for a drag
@@ -167,10 +172,10 @@ bool prLayoutScrollerStep(PrLayoutScroller* scroller, double time, PrLayoutScrol
 // space that the hit test took it in. Returns true if it holds a thumb, which a press on the scrollbars' corner, or on
 // a scrollbar of a container that cannot move, does not.
 bool prLayoutScrollerPressScrollbar(PrLayoutScroller* scroller, PrLayoutScrollLink link, const PrLayoutScrollbarHit* hit,
-    PrVec2 point, double time);
+    PrVec2 point, PrClockTime time);
 
 // Moves the held thumb with the pointer at `point`, as its press measured it, scrolling its container at once.
-void prLayoutScrollerDragScrollbar(PrLayoutScroller* scroller, PrVec2 point, double time);
+void prLayoutScrollerDragScrollbar(PrLayoutScroller* scroller, PrVec2 point, PrClockTime time);
 
 // Lets go of the held thumb, if one is held.
 void prLayoutScrollerReleaseScrollbar(PrLayoutScroller* scroller);

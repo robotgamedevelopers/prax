@@ -22,7 +22,7 @@ void x11SetHidden(PrApp* base, bool hidden);
 void x11RunDueFrames(X11App* app);
 
 // The earliest time that a window's frame is due without a refresh, or a negative time if none is.
-double x11FrameDeadline(const X11App* app);
+PrClockTime x11FrameDeadline(const X11App* app);
 
 // Handles a Present event, the window's configuration, its mapping, its exposure, its properties and the window
 // manager's messages.

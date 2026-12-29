@@ -6,7 +6,7 @@ int prTestFontAndroidCApi(void);
 // The public headers compile as C, and the build has the backend by its name. Creating the system would read /system,
 // outside the tests' directory, so the tests create it over trees of their own instead.
 int prTestFontAndroidCApi(void) {
-    PrFontSystem* (*create)(void) = prFontAndroidCreate;
+    PrFontSystem* (*create)(PrFileSystem* fs) = prFontAndroidCreate;
     const PrBackendInterface* iface = prFontSystemSelectInterface();
     if (create == NULL || !prBackendIsBuilt(iface, PrFontSystemBackend_Android))
         return 1;

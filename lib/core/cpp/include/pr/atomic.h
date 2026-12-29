@@ -5,7 +5,7 @@
 #include "pr/base.h"
 #include "pr/type_traits.h"
 
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__)
 #include "pr/atomic_msvc.h"
 #endif
 
@@ -51,7 +51,7 @@ private:
 
     template <bool Relaxed>
     PR_FORCE_INLINE T loadImpl() const {
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__)
         const Word value = atomicMsvcLoad<Relaxed>(&bits);
 #else
         const Word value = __atomic_load_n(&bits, Relaxed ? __ATOMIC_RELAXED : __ATOMIC_ACQUIRE);
@@ -62,7 +62,7 @@ private:
     template <bool Relaxed>
     PR_FORCE_INLINE void storeImpl(T value) {
         const Word word = __builtin_bit_cast(Word, value);
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__)
         atomicMsvcStore<Relaxed>(&bits, word);
 #else
         __atomic_store_n(&bits, word, Relaxed ? __ATOMIC_RELAXED : __ATOMIC_RELEASE);
@@ -72,7 +72,7 @@ private:
     template <bool Relaxed>
     PR_FORCE_INLINE T exchangeImpl(T value) {
         const Word word = __builtin_bit_cast(Word, value);
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__)
         const Word previous = atomicMsvcExchange<Relaxed>(&bits, word);
 #else
         const Word previous = __atomic_exchange_n(&bits, word, Relaxed ? __ATOMIC_RELAXED : __ATOMIC_ACQ_REL);
@@ -83,7 +83,7 @@ private:
     template <bool Relaxed>
     PR_FORCE_INLINE T addImpl(Word operand) requires(isIntegral<T>)
     {
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__)
         const Word previous = atomicMsvcExchangeAdd<Relaxed>(&bits, operand);
 #else
         const Word previous = __atomic_fetch_add(&bits, operand, Relaxed ? __ATOMIC_RELAXED : __ATOMIC_ACQ_REL);
@@ -95,7 +95,7 @@ private:
     PR_FORCE_INLINE bool casImpl(T& expected, T desired) {
         const Word word = __builtin_bit_cast(Word, desired);
         Word observed = __builtin_bit_cast(Word, expected);
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__)
         const Word previous = atomicMsvcCompareExchange<Relaxed>(&bits, observed, word);
         const bool matched = previous == observed;
         observed = previous;
@@ -172,6 +172,17 @@ public:
         return addImpl<true>(operand);
     }
 };
+
+// Orders every load and store before it ahead of every load and store after it, as seen by every thread, as a
+// sequentially consistent fence does. Two threads that each store and then, after a fence, load what the other stored
+// see at least one of the stores, which acquire and release do not promise.
+PR_FORCE_INLINE void atomicFence() {
+#if defined(_MSC_VER)
+    atomicMsvcFence();
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
 
 } // namespace pr
 

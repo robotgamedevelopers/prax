@@ -3,6 +3,7 @@
 
 #include "draw/backends/shared/src/draw_shared_writer.h"
 
+#include "pr/assert.h"
 #include "pr/draw_glyph.h"
 #include "pr/draw_list.h"
 #include "pr/draw_lower.h"
@@ -115,7 +116,8 @@ PrRect rasterize(DrawSharedWalker& w, const PrDrawList* list, uint32_t first, ui
     PrAffine2 placement{scale, 0, 0, scale, -float(area.left), -float(area.top)};
     PrDrawPart part{.first = first, .count = count, .transform = placedTransform(w, placement)};
     size_t stride = size_t(extent.x) * 4;
-    w.pixels.resizeZeroed(uint32_t(stride * extent.y));
+    w.pixels.resize(uint32_t(stride * extent.y));
+    prMemZero(w.pixels.data, w.pixels.count);
     PrPixels pixels{w.pixels.data, stride, extent};
     if (w.rasterizer == nullptr ||
             prDrawRendererRenderPartPixels(w.rasterizer, list, &part, pixels, PrPixelFormat_Rgba8) != PrStatus_Ok)
@@ -217,18 +219,19 @@ bool borderIsNative(const DrawSharedWalker& w, const PrDrawBorder* border) {
 }
 
 // Writes to `out` the image of the whole texels that the rect of a Texture source touches, and to `texels` the source's
-// rect relative to that image. Returns false if the walker's device does not hold the texture's texels in memory, or if
-// the rect touches no texel.
+// rect relative to that image. Returns false if the walker has no rasterizer, whose device holds the texture's texels
+// in memory, or if the rect touches no texel.
 bool textureImage(const DrawSharedWalker& w, const PrDrawSource& source, DrawSharedImage* out, PrRect* texels) {
     PrGpuNativeTexture held{};
     PrPixelFormat format{};
-    if (source.kind != PrDrawSourceKind_Texture || source.texture.id == 0 || w.rasterizer == nullptr ||
-            !prGpuTextureNative(prDrawRendererDevice(w.rasterizer), source.texture, PrGpuNativeTextureKind_Pixels, &held) ||
+    PrDrawSampled sampled{};
+    if (source.kind != PrDrawSourceKind_Texture || w.rasterizer == nullptr || !prDrawSourceSampled(source, &sampled) ||
+            !prGpuTextureNative(prDrawRendererDevice(w.rasterizer), sampled.view.texture, PrGpuNativeTextureKind_Pixels, &held) ||
             !prGpuFormatToPixelFormat(prGpuFormatPlain(held.pixels.format), &format))
         return false;
     const PrGpuNativePixels& native = held.pixels;
     PrIRect whole{0, 0, int32_t(native.pixels.extent.x), int32_t(native.pixels.extent.y)};
-    const PrRect& r = source.rect;
+    const PrRect& r = sampled.rect;
     PrIRect touched = prIRectIntersect(PrIRect{
         int32_t(prF32Floor(r.left)), int32_t(prF32Floor(r.top)), int32_t(prF32Ceil(r.right)),
         int32_t(prF32Ceil(r.bottom)),
@@ -237,13 +240,13 @@ bool textureImage(const DrawSharedWalker& w, const PrDrawSource& source, DrawSha
         return false;
     uint32_t bytes = prPixelFormatSize(format);
     *out = DrawSharedImage{
-        .key = DrawSharedImageKey{.texture = source.texture, .rect = touched, .alpha = source.alpha},
+        .key = DrawSharedImageKey{.texture = sampled.view.texture, .rect = touched, .alpha = sampled.view.alpha},
         .pixels = PrPixelView{
             native.pixels.data + size_t(touched.top) * native.pixels.stride + size_t(touched.left) * bytes,
             native.pixels.stride, {uint32_t(prIRectWidth(touched)), uint32_t(prIRectHeight(touched))},
         },
         .format = format,
-        .alpha = source.alpha,
+        .alpha = sampled.view.alpha,
     };
     *texels = PrRect{
         r.left - float(touched.left), r.top - float(touched.top), r.right - float(touched.left),
@@ -647,6 +650,7 @@ void drawSharedGradientStops(const PrDrawBrush* brush, PrColor color, RawArray<D
 
 void drawSharedWalkerInit(DrawSharedWalker& walker, const DrawSharedWriterOps& ops,
         PrDrawRenderer* PR_NULLABLE rasterizer, float rasterScale) {
+    PR_ASSERT(rasterizer == nullptr || prDrawRendererRendersInMemory(rasterizer));
     walker = DrawSharedWalker{};
     walker.ops = ops;
     walker.rasterizer = rasterizer;

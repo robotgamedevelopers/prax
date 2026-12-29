@@ -1,6 +1,7 @@
 # HTML: its elements, parsing, and the Window, which runs documents' scripts in its lib/js layer.
 pr_library(html INCLUDE include
     src/html_page.cpp
+    src/html_print.cpp
     src/html_browsing_context.cpp
     src/html_pointer.cpp
     src/html.cpp
@@ -11,6 +12,7 @@ pr_library(html INCLUDE include
     src/html_document.cpp
     src/html_error.cpp
     src/html_focus.cpp
+    src/html_form_submission.cpp
     src/html_forms.cpp
     src/html_message.cpp
     src/html_performance.cpp
@@ -19,8 +21,10 @@ pr_library(html INCLUDE include
     src/html_image.cpp
     src/html_image_source.cpp
     src/html_link.cpp
+    src/html_mail.cpp
     src/html_markdown.cpp
     src/html_parser.cpp
+    src/html_pdf.cpp
     src/html_render_blocking.cpp
     src/html_serialize.cpp
     src/html_storage.cpp
@@ -36,11 +40,12 @@ pr_library(html INCLUDE include
     GENERATED html
     src/html_adjust.cpp
 )
-target_link_libraries(pr_html PUBLIC prax::texture prax::text_edit prax::unicode prax::audio
+target_link_libraries(pr_html PUBLIC prax::file prax::texture prax::text_edit prax::unicode prax::audio
                                       prax::app prax::color prax::canvas prax::gpu prax::charset prax::css prax::dom
                                       prax::fetch prax::svg prax::url prax::image prax::media prax::draw prax::layout
-                                     prax::markdown prax::semantic prax::storage prax::task
-                              PRIVATE prax::core_cpp prax::mathml prax::net prax::html_entity prax::text prax::locale prax::mime
+                                     prax::markdown prax::mime prax::net prax::pdf prax::semantic prax::storage
+                                     prax::task
+                              PRIVATE prax::core_cpp prax::mathml prax::html_entity prax::text prax::locale
                                       prax::structured_field)
 
 # The scripts of HTML documents, run by lib/js.
@@ -59,7 +64,7 @@ pr_library(html_js INCLUDE js/include
     js/src/html_js.cpp
 )
 target_link_libraries(pr_html_js PUBLIC prax::html prax::js
-                                 PRIVATE prax::canvas_js prax::charset_js prax::css_js prax::dom_js prax::fetch_js
+                                 PRIVATE prax::clock prax::canvas_js prax::charset_js prax::css_js prax::dom_js prax::fetch_js
                                          prax::intl_js prax::mathml_js prax::svg_js prax::url_js prax::wasm_js
                                          prax::xhr_js
                                          prax::webidl_js prax::webidl_js_cpp
@@ -69,23 +74,27 @@ if (PR_DEVELOP)
         js/tests/test_html_js.cpp
         js/tests/test_windows_js.cpp
     )
-    target_link_libraries(html_js_tests PRIVATE prax::dom prax::font prax::html prax::js prax::text)
+    target_link_libraries(html_js_tests PRIVATE prax::compress_select prax::dom prax::font prax::html
+                                                prax::image_select prax::js prax::text)
     target_link_libraries(html_js_tests PRIVATE prax::text_select)
+    target_link_libraries(html_js_tests PRIVATE test_files)
     target_compile_definitions(html_js_tests PRIVATE PR_FONTS_DIR="${PR_TEST_FONTS_DIR}")
 
     # What the tests of lib/html host without a script engine: a fetcher that they answer, and modules that they parse.
     add_library(html_test_fetch STATIC tests/support/html_test_fetch.cpp)
     target_link_libraries(html_test_fetch PUBLIC prax::dom prax::html
-                                          PRIVATE prax::core_cpp pr_warnings prax::url)
+                                          PRIVATE harness_clock prax::core_cpp pr_warnings prax::url)
     target_link_libraries(html_test_fetch PUBLIC prax::net_null)
     target_link_libraries(html_test_fetch PUBLIC prax::fetch)
     pr_module_tests(html
         tests/test_html_page.cpp
+        tests/test_html_print.cpp
         tests/test_html_browsing_context.cpp
         tests/test_html_c.c
         tests/test_html_charset.cpp
         tests/test_html_forms.cpp
         tests/test_html_hit.cpp
+        tests/test_html_mail.cpp
         tests/test_html_markdown.cpp
         tests/test_fonts.cpp
         tests/test_parser.cpp
@@ -102,16 +111,18 @@ if (PR_DEVELOP)
         target_sources(html_tests PRIVATE tests/test_html_fetch_thread.cpp)
         target_link_libraries(html_tests PRIVATE prax::net_sockets)
     endif()
-    # Rendering shapes text with HarfBuzz, using the fonts in the checkout.
+    # Rendering shapes text with the built-in shaper, using the fonts in the checkout.
     target_link_libraries(html_tests PRIVATE prax::texture prax::compress_select prax::image_select prax::app
                                      prax::css prax::image prax::compress prax::draw prax::dom prax::font
                                      prax::layout prax::markdown html_test_fetch prax::task prax::locale prax::fetch
-                                     prax::svg prax::url)
-    target_link_libraries(html_tests PRIVATE prax::text_harfbuzz)
+                                     prax::mime prax::svg prax::url)
+    target_link_libraries(html_tests PRIVATE prax::text_builtin)
     target_link_libraries(html_tests PRIVATE prax::task_builtin prax::task_select)
     target_link_libraries(html_tests PRIVATE harness_textures)
-    target_link_libraries(html_tests PRIVATE prax::draw_cpu prax::fetch)
+    target_link_libraries(html_tests PRIVATE prax::draw_cpu prax::draw_select prax::fetch prax::pdf)
+    target_link_libraries(html_tests PRIVATE harness_files test_files)
     target_link_libraries(html_tests PRIVATE prax::semantic)
+    target_link_libraries(html_tests PRIVATE prax::file)
     target_compile_definitions(html_tests PRIVATE
         PR_FONTS_DIR="${PR_TEST_FONTS_DIR}"
         PR_HTML5LIB_DIR="${PR_TEST_HTML5LIB_DIR}"
@@ -137,25 +148,29 @@ if (PR_DEVELOP)
     # The style benchmark's cases through the C API, which ./dev.sh bench restyle runs beside the shell's.
     pr_harness(style_bench prax::html tests/style_bench.cpp)
     target_link_libraries(style_bench PRIVATE prax::css prax::layout)
-    target_link_libraries(style_bench PRIVATE prax::text_harfbuzz)
+    target_link_libraries(style_bench PRIVATE prax::text_builtin)
+    target_link_libraries(style_bench PRIVATE prax::file harness_files)
     target_compile_definitions(style_bench PRIVATE PR_FONTS_DIR="${PROJECT_SOURCE_DIR}/third_party/fonts")
 
     # What a frame costs after each kind of change, and loading a page in pieces, which ./dev.sh bench frame runs.
     pr_harness(frame_bench prax::html tests/frame_bench.cpp)
     target_link_libraries(frame_bench PRIVATE prax::css  prax::layout)
-    target_link_libraries(frame_bench PRIVATE prax::text_harfbuzz)
+    target_link_libraries(frame_bench PRIVATE prax::text_builtin)
+    target_link_libraries(frame_bench PRIVATE prax::file harness_files)
     target_compile_definitions(frame_bench PRIVATE PR_FONTS_DIR="${PROJECT_SOURCE_DIR}/third_party/fonts")
     pr_harness(list_bench prax::html tests/list_bench.cpp)
     target_link_libraries(list_bench PRIVATE prax::css prax::layout)
-    target_link_libraries(list_bench PRIVATE prax::text_harfbuzz)
+    target_link_libraries(list_bench PRIVATE prax::text_builtin)
+    target_link_libraries(list_bench PRIVATE prax::file harness_files)
     target_compile_definitions(list_bench PRIVATE PR_FONTS_DIR="${PROJECT_SOURCE_DIR}/third_party/fonts")
 
     # Printing a long generated document and writing it as PDF and SVG, which ./dev.sh bench print runs.
     pr_harness(print_bench prax::html tests/print_bench.cpp)
     target_link_libraries(print_bench PRIVATE prax::compress_select prax::draw prax::draw_select
                                               prax::compress prax::layout)
-    target_link_libraries(print_bench PRIVATE prax::text_harfbuzz)
+    target_link_libraries(print_bench PRIVATE prax::text_builtin)
     target_link_libraries(print_bench PRIVATE prax::semantic)
+    target_link_libraries(print_bench PRIVATE prax::file harness_files)
     target_compile_definitions(print_bench PRIVATE PR_FONTS_DIR="${PROJECT_SOURCE_DIR}/third_party/fonts")
 
     # The selector benchmark's cases through the C API, which ./dev.sh bench selectors runs beside the shell's.

@@ -15,6 +15,8 @@
 #include "pr/task_builtin.h"
 #include "pr/thread.h"
 
+#include "tools/harness/harness_clock.h"
+#include "tools/harness/harness_files.h"
 #include "tools/harness/net_peer.h"
 
 #include "tools/harness/test.h"
@@ -45,7 +47,7 @@ bool open(Fixture* fixture, PrStorage* PR_NULLABLE cache = nullptr) {
         FAIL("the tests of lib/fetch need tools/harness/net_peer.py's servers: ./dev.sh test fetch");
         return false;
     }
-    fixture->net = prNetSocketsCreate();
+    fixture->net = prNetSocketsCreate(manualClock());
     PrHttpDesc http{.net = fixture->net};
     fixture->http = prHttpCreate(PrHttpBackend_Default, &http);
     fixture->compress = prCompressCodecSetCreateDefault();
@@ -255,6 +257,24 @@ Delivery load(Fixture* fixture, OwnerQueue* owner, PrStringView url, uint64_t ma
 
 void nothing(void* PR_NULLABLE) {}
 
+// Removes the contents of the directory at `path`, including subdirectories, which the tests make and hold no links.
+void removeWithin(const String& path) {
+    struct Found {
+        Array<String> files;
+        Array<String> directories;
+    } found;
+    prFileDirectoryEachEntry(systemFiles(), path, [](void* PR_NULLABLE context, const PrFileDirectoryEntry* entry) {
+        Found& f = *static_cast<Found*>(context);
+        (entry->info.kind == PrFileKind_Directory ? f.directories : f.files).push(String(entry->name));
+    }, &found);
+    for (const String& file : found.files)
+        REQUIRE(prFileRemove(systemFiles(), format("{}/{}", path, file)));
+    for (const String& directory : found.directories) {
+        removeWithin(format("{}/{}", path, directory));
+        REQUIRE(prFileRemove(systemFiles(), format("{}/{}", path, directory)));
+    }
+}
+
 } // namespace
 
 } // namespace pr_impl
@@ -333,14 +353,14 @@ TEST_CASE("fetch: a status that is not ok is a response, not a network error") {
     reset(&fixture);
 }
 
-TEST_CASE("fetch: a file: URL is read from the disk, with the type that its bytes and name identify, and http: needs an "
-        "HTTP source") {
+TEST_CASE("fetch: a file: URL is read from the file system, with the type that its bytes and name identify, and http: "
+        "needs an HTTP source") {
     String directory = format("{}/files", PR_FETCH_TEST_DIR);
-    REQUIRE(prFileCreateDirectory(directory));
+    REQUIRE(prFileDirectoryCreate(systemFiles(), directory, PrFileDirectoryMode_Shared));
     String page = format("{}/page one.html", directory);
     String empty = format("{}/empty.css", directory);
-    REQUIRE(prFileWrite(page, PrByteView{reinterpret_cast<const uint8_t*>("<p>file"), 7}));
-    REQUIRE(prFileWrite(empty, PrByteView{nullptr, 0}));
+    REQUIRE(prFileWrite(systemFiles(), page, PrByteView{reinterpret_cast<const uint8_t*>("<p>file"), 7}));
+    REQUIRE(prFileWrite(systemFiles(), empty, PrByteView{nullptr, 0}));
     // XHTML keeps its own type, source code and plain text are text/plain, and text that looks like HTML in a .txt file
     // is plain text.
     struct Typed {
@@ -354,9 +374,9 @@ TEST_CASE("fetch: a file: URL is read from the disk, with the type that its byte
         {"notes.txt", "<p>notes\n", "text/plain"},
     };
     for (const Typed& typed : kTyped)
-        REQUIRE(prFileWrite(format("{}/{}", directory, typed.name), prStringBytes(typed.content)));
-    PrNet* net = prNetNullCreate();
-    PrFetchNetworkDesc desc{.net = net};
+        REQUIRE(prFileWrite(systemFiles(), format("{}/{}", directory, typed.name), prStringBytes(typed.content)));
+    PrNet* net = prNetNullCreate(manualClock());
+    PrFetchNetworkDesc desc{.net = net, .fs = systemFiles()};
     PrFetchNetwork* fetcher = prFetchNetworkCreate(PrFetchNetworkBackend_Default, &desc);
     Probe file{};
     runOn(net, fetcher, &file, format("file://{}/page%20one.html#part", directory));
@@ -378,6 +398,14 @@ TEST_CASE("fetch: a file: URL is read from the disk, with the type that its byte
     runOn(net, fetcher, &missing, format("file://{}/missing.html", directory));
     CHECK(missing.events.last() == PrFetchEvent_Fail);
     CHECK(missing.error == PrNetError_Io);
+    // A source without a file system reads no file.
+    PrFetchNetworkDesc fileless{.net = net};
+    PrFetchNetwork* without = prFetchNetworkCreate(PrFetchNetworkBackend_Default, &fileless);
+    Probe refused{};
+    runOn(net, without, &refused, format("file://{}/page%20one.html", directory));
+    CHECK(refused.events.last() == PrFetchEvent_Fail);
+    CHECK(refused.error == PrNetError_Io);
+    prFetchNetworkDestroy(without);
     Probe http{};
     runOn(net, fetcher, &http, "http://example.com/");
     CHECK(http.events.last() == PrFetchEvent_Fail);
@@ -409,7 +437,7 @@ TEST_CASE("fetch: data: and about:blank are answered by the fetcher, and other s
 
 TEST_CASE("fetch: a fresh response is answered from the cache, and one that it must not keep is fetched again") {
     Fixture fixture{};
-    if (!open(&fixture, prStorageMemoryCreate(1 << 20, PrStorageEviction_LeastRecentlyUsed)))
+    if (!open(&fixture, prStorageMemoryCreate(1 << 20, PrStorageEviction_LeastRecentlyUsed, manualClock())))
         return;
     Probe first{};
     run(&fixture, &first, urlOf(fixture, "/cache/fresh"));
@@ -439,7 +467,7 @@ TEST_CASE("fetch: a fresh response is answered from the cache, and one that it m
 
 TEST_CASE("fetch: a response that must be revalidated is answered with its body when the server answers 304") {
     Fixture fixture{};
-    if (!open(&fixture, prStorageMemoryCreate(1 << 20, PrStorageEviction_LeastRecentlyUsed)))
+    if (!open(&fixture, prStorageMemoryCreate(1 << 20, PrStorageEviction_LeastRecentlyUsed, manualClock())))
         return;
     Probe first{};
     run(&fixture, &first, urlOf(fixture, "/cache/validated"));
@@ -452,7 +480,7 @@ TEST_CASE("fetch: a response that must be revalidated is answered with its body 
 
 TEST_CASE("fetch: a cached response answers only the requests that match what its Vary names") {
     Fixture fixture{};
-    if (!open(&fixture, prStorageMemoryCreate(1 << 20, PrStorageEviction_LeastRecentlyUsed)))
+    if (!open(&fixture, prStorageMemoryCreate(1 << 20, PrStorageEviction_LeastRecentlyUsed, manualClock())))
         return;
     Probe a{};
     a.headers.push(PrFetchHeader{"X-Variant", "a"});
@@ -471,7 +499,7 @@ TEST_CASE("fetch: a cached response answers only the requests that match what it
 
 TEST_CASE("fetch: a request that may change a resource invalidates what the cache has of it") {
     Fixture fixture{};
-    if (!open(&fixture, prStorageMemoryCreate(1 << 20, PrStorageEviction_LeastRecentlyUsed)))
+    if (!open(&fixture, prStorageMemoryCreate(1 << 20, PrStorageEviction_LeastRecentlyUsed, manualClock())))
         return;
     Probe first{};
     run(&fixture, &first, urlOf(fixture, "/cache/fresh"));
@@ -485,13 +513,15 @@ TEST_CASE("fetch: a request that may change a resource invalidates what the cach
 }
 
 TEST_CASE("fetch: a cache on disk answers a fetcher made after the one that stored the response") {
+    // The store starts in an empty directory, rather than in one that an earlier run, of another build, left.
     String directory = format("{}/cache", PR_FETCH_TEST_DIR);
+    removeWithin(directory);
     // The pool that writes the store's files, which outlives every store that the test opens.
     struct Pool {
         PrTaskPool* pool = prTaskBuiltinCreate(1);
         ~Pool() { prTaskPoolDestroy(pool); }
     } writer;
-    PrStorageDiskDesc desc{.directory = directory, .limitBytes = 1 << 20, .pool = writer.pool};
+    PrStorageDiskDesc desc{.directory = directory, .limitBytes = 1 << 20, .pool = writer.pool, .fs = systemFiles()};
     PrStorage* store = nullptr;
     REQUIRE(prStorageDiskCreate(&desc, &store) == PrStatus_Ok);
     prStorageClear(store);
@@ -727,13 +757,13 @@ TEST_CASE("fetch: a fetcher measures a fetch in order, and a body's size") {
     Probe probe{.origin = originOf(fixture)};
     run(&fixture, &probe, urlOf(fixture, "/cors?origin=null"));
     PrFetchTiming timing = probe.timing;
-    CHECK(timing.startTime > 0);
+    CHECK(!prClockTimeIsNone(timing.startTime));
     CHECK(timing.postRedirectStart >= timing.startTime);
     CHECK(timing.requestStart >= timing.postRedirectStart);
     CHECK(timing.responseStart >= timing.requestStart);
     CHECK(timing.endTime >= timing.responseStart);
     CHECK(timing.redirectCount == 0);
-    CHECK(timing.redirectStart == 0);
+    CHECK(prClockTimeIsNone(timing.redirectStart));
     CHECK(timing.cacheState == PrFetchCacheState_None);
     CHECK(timing.timingAllowPassed);
     CHECK_FALSE(timing.crossOriginRedirect);
@@ -896,6 +926,15 @@ TEST_CASE("a response opts out of sniffing if its first X-Content-Type-Options v
     CHECK_FALSE(prFetchIsNoSniff(PrStringView{nullptr, 0}));
     // A quoted comma belongs to the first value.
     CHECK_FALSE(prFetchIsNoSniff("\"nosniff,\" x"));
+}
+
+TEST_CASE("the fetch schemes are the local schemes, file and HTTP(S)") {
+    const char* fetched[] = {"about", "blob", "data", "file", "http", "https"};
+    for (const char* scheme : fetched)
+        CHECK(prFetchSchemeIsFetch(scheme));
+    const char* others[] = {"javascript", "mailto", "ftp", "ws", ""};
+    for (const char* scheme : others)
+        CHECK_FALSE(prFetchSchemeIsFetch(scheme));
 }
 
 TEST_CASE("getting a header combines the values of every header of its name") {

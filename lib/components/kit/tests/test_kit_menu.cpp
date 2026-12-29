@@ -231,22 +231,22 @@ TEST_CASE("a select's list longer than its room scrolls by the wheel, and its sc
     f.move(at);
     f.push(PrAppEvent{.kind = PrAppEventKind_Scroll, .scroll = {.position = at, .delta = PrVec2{0, 60}}});
     f.frame();
-    CHECK(prLayoutUnitToPx(prLayoutNodeScroll(f.tree, list).y) == 60);
+    CHECK(prLayoutScrollVecToPxFloat(prLayoutNodeScroll(f.tree, list)).y == 60);
     // While the list shows, it holds the wheel: the page beside it does not scroll away from under it.
     PrRect pageBox = f.bounds(page);
     PrVec2 beside{pageBox.right - 10, pageBox.top + 10};
     f.move(beside);
-    f.push(PrAppEvent{.kind = PrAppEventKind_Scroll, .time = 1, .scroll = {.position = beside, .delta = PrVec2{0, 60}}});
+    f.push(PrAppEvent{.kind = PrAppEventKind_Scroll, .scroll = {.position = beside, .delta = PrVec2{0, 60}}});
     f.frame();
-    CHECK(prLayoutUnitToPx(prLayoutNodeScroll(f.tree, page).y) == 0);
+    CHECK(prLayoutScrollVecToPxFloat(prLayoutNodeScroll(f.tree, page)).y == 0);
     // Once it closes, the same wheel scrolls the page.
     f.key(PrAppKey_Escape);
     f.frame();
     f.frame();
     REQUIRE(menu == kPrLayoutNodeNone);
-    f.push(PrAppEvent{.kind = PrAppEventKind_Scroll, .time = 2, .scroll = {.position = beside, .delta = PrVec2{0, 60}}});
+    f.push(PrAppEvent{.kind = PrAppEventKind_Scroll, .scroll = {.position = beside, .delta = PrVec2{0, 60}}});
     f.frame();
-    CHECK(prLayoutUnitToPx(prLayoutNodeScroll(f.tree, page).y) == 60);
+    CHECK(prLayoutScrollVecToPxFloat(prLayoutNodeScroll(f.tree, page)).y == 60);
     CHECK(kitVerified(f.tree));
 }
 
@@ -407,6 +407,60 @@ TEST_CASE("a popover that does not fit below its trigger opens above it, inside 
     CHECK(inside(PrRect{0, 0, 800, 600}, box));
 }
 
+TEST_CASE("a popover stays open while a select in it is chosen from, and closes on a press outside both") {
+    KitFixture f;
+    uint32_t chosen = 0;
+    PrLayoutNode trigger = kPrLayoutNodeNone;
+    PrLayoutNode other = kPrLayoutNodeNone;
+    PrLayoutNode popover = kPrLayoutNodeNone;
+    PrLayoutNode field = kPrLayoutNodeNone;
+    PrLayoutNode options[3] = {};
+    f.build = [&](PrLayoutNode root) {
+        const PrStringView names[] = {"Screen", "Print", "Paged"};
+        PrLayoutNode row = prKitBox(f.kit, root, {}, {.direction = PrKitDirection_Row, .gap = kPrKitSpace4});
+        trigger = prKitButton(f.kit, row, {.text = "Pane"}, {});
+        if (prKitActivated(f.kit, trigger))
+            prKitToggleOpen(f.kit, trigger);
+        other = prKitButton(f.kit, row, {.text = "Other"}, {});
+        popover = prKitPopover(f.kit, trigger, {}, {.minWidth = 200});
+        field = kPrLayoutNodeNone;
+        for (PrLayoutNode& option : options)
+            option = kPrLayoutNodeNone;
+        if (popover == kPrLayoutNodeNone)
+            return;
+        field = prKitSelect(f.kit, popover, {.label = names[chosen]}, {});
+        PrLayoutNode menu = prKitSelectMenu(f.kit, field);
+        if (menu == kPrLayoutNodeNone)
+            return;
+        for (uint32_t i = 0; i < 3; ++i) {
+            options[i] = prKitMenuItem(f.kit, menu, {.text = names[i], .checked = chosen == i}, {});
+            if (prKitActivated(f.kit, options[i]))
+                chosen = i;
+        }
+    };
+    f.frame();
+    f.click(f.center(trigger));
+    f.frame();
+    f.frame();
+    REQUIRE(field != kPrLayoutNodeNone);
+    f.click(f.center(field));
+    f.frame();
+    f.frame();
+    REQUIRE(options[2] != kPrLayoutNodeNone);
+    // The select's list floats out of the popover, and a press in it is a press in the popover.
+    CHECK_FALSE(inside(f.bounds(popover), f.bounds(options[2])));
+    f.click(f.center(options[2]));
+    f.frame();
+    f.frame();
+    CHECK(chosen == 2);
+    CHECK(prKitIsOpen(f.kit, trigger));
+    CHECK_FALSE(prKitIsOpen(f.kit, field));
+    f.click(f.center(other));
+    f.frame();
+    CHECK_FALSE(prKitIsOpen(f.kit, trigger));
+    CHECK(kitVerified(f.tree));
+}
+
 TEST_CASE("triggers keep their own open state") {
     KitFixture f;
     PrLayoutNode a = kPrLayoutNodeNone;
@@ -541,18 +595,46 @@ TEST_CASE("a tooltip shows once the pointer has rested on its anchor for the del
     };
     f.frame();
     f.move(f.center(anchor));
-    f.frame(0.1);
+    f.frame(100);
     CHECK(tip == kPrLayoutNodeNone);
     CHECK(prUiOutput(f.ui).wantsFrame);
-    f.frame(0.2);
+    f.frame(200);
     CHECK(tip == kPrLayoutNodeNone);
-    f.frame(0.4);
+    f.frame(400);
     REQUIRE(tip != kPrLayoutNodeNone);
     f.frame();
     CHECK(f.bounds(tip).top > f.bounds(anchor).bottom);
     f.move(PrVec2{700, 500});
     f.frame();
     CHECK(tip == kPrLayoutNodeNone);
+}
+
+TEST_CASE("a tooltip without text holds only the content that its caller lays out in it") {
+    KitFixture f;
+    PrLayoutNode anchor = kPrLayoutNodeNone;
+    PrLayoutNode tip = kPrLayoutNodeNone;
+    PrLayoutNode content = kPrLayoutNodeNone;
+    f.build = [&](PrLayoutNode root) {
+        anchor = prKitButton(f.kit, root, {.text = "Details"}, {});
+        tip = prKitTooltip(f.kit, anchor, {});
+        content = kPrLayoutNodeNone;
+        if (tip != kPrLayoutNodeNone) {
+            content = prKitBox(f.kit, tip, {}, {.place = {.width = prKitPx(200), .height = prKitPx(60)}});
+            prKitLabel(f.kit, content, {.text = "First"}, {});
+            prKitLabel(f.kit, content, {.text = "Second"}, {});
+        }
+    };
+    f.frame();
+    f.move(f.center(anchor));
+    f.frame();
+    f.frame(600);
+    f.frame();
+    REQUIRE(tip != kPrLayoutNodeNone);
+    REQUIRE(content != kPrLayoutNodeNone);
+    // Nothing precedes the content: it starts at the panel's padding.
+    CHECK(f.bounds(content).left - f.bounds(tip).left <= kPrKitSpace3 + 1);
+    CHECK(f.bounds(content).right - f.bounds(content).left == doctest::Approx(200));
+    CHECK(f.bounds(tip).bottom - f.bounds(tip).top >= 60);
 }
 
 TEST_CASE("a modal holds focus in its content: Tab cycles its buttons") {
@@ -571,6 +653,17 @@ TEST_CASE("a modal holds focus in its content: Tab cycles its buttons") {
     f.frame();
     CHECK_FALSE(scene.open);
     CHECK(kitVerified(f.tree));
+}
+
+TEST_CASE("a modal that Escape closes gives focus back to its trigger") {
+    KitFixture f;
+    ModalScene scene(f);
+    scene.openModal();
+    CHECK(prUiFocus(f.ui) == scene.buttons[0]);
+    f.key(PrAppKey_Escape);
+    f.frame();
+    CHECK_FALSE(scene.open);
+    CHECK(prUiFocus(f.ui) == scene.trigger);
 }
 
 TEST_CASE("a modal's scrim takes presses from what is under it, and a press on it closes the modal") {
@@ -643,7 +736,7 @@ TEST_CASE("a dialog opens with focus on the node that its autofocus names, and f
         PrLayoutNode footer = prKitDialogFooter(f.kit, body);
         cancel = prKitButton(f.kit, footer, {.text = "Cancel"}, {});
         ok = prKitButton(f.kit, footer, {.text = "OK"}, {.variant = PrKitButtonVariant_Primary});
-        prKitModalAutofocus(f.kit, ok);
+        prUiAddFlags(f.ui, ok, PrUiFlag_FocusDefault);
     };
     f.frame();
     f.click(f.center(trigger));
@@ -748,8 +841,8 @@ TEST_CASE("a frame with an open menu that changes nothing lays nothing out and m
     scene.openMenu();
     // The trigger's hover fades out over frames of its own.
     f.move(f.center(scene.items[0]));
-    f.frame(0.5);
-    f.frame(0.5);
+    f.frame(500);
+    f.frame(500);
     f.frame();
     PrLayoutTreeStats stats = prLayoutTreeStats(f.tree);
     CHECK(stats.frameNodesMade == 0);
@@ -776,7 +869,7 @@ TEST_CASE("a frame with an open palette and a shown tooltip that changes nothing
     f.frame();
     f.move(f.center(anchor));
     f.frame();
-    f.frame(1.0);
+    f.frame(1000);
     f.frame();
     prKitSetOpen(f.kit, f.root, true);
     f.frame();
@@ -786,4 +879,26 @@ TEST_CASE("a frame with an open palette and a shown tooltip that changes nothing
     CHECK(stats.frameNodesMade == 0);
     CHECK(stats.blocksLaidOut == 0);
     CHECK(kitVerified(f.tree));
+}
+
+TEST_CASE("the Menu key opens the context menu of the host around the focus") {
+    KitFixture f;
+    PrLayoutNode host = kPrLayoutNodeNone;
+    PrLayoutNode button = kPrLayoutNodeNone;
+    PrLayoutNode menu = kPrLayoutNodeNone;
+    f.build = [&](PrLayoutNode root) {
+        PrKitBoxStyle box{.place = {.flex = PrKitFlex_Fill}};
+        host = prKitBox(f.kit, root, {}, box);
+        button = prKitButton(f.kit, host, {.text = "File"}, {});
+        menu = prKitContextMenu(f.kit, host, {}, {});
+        if (menu != kPrLayoutNodeNone)
+            prKitMenuItem(f.kit, menu, {.text = "Rename"}, {});
+    };
+    f.frame();
+    prUiSetFocus(f.ui, button);
+    f.frame();
+    f.key(PrAppKey_ContextMenu);
+    f.frame();
+    f.frame();
+    CHECK(menu != kPrLayoutNodeNone);
 }

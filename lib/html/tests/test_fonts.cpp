@@ -11,11 +11,15 @@
 #include "pr/layout_style.h"
 #include "pr/layout_tree.h"
 #include "pr/string_ops.h"
-#include "pr/text_harfbuzz.h"
+#include "pr/text_builtin.h"
 
 #include "css/src/css_presentation.h"
 #include "css/src/css_root.h"
 #include "html/tests/support/html_test_fetch.h"
+#include "tools/harness/harness_clock.h"
+#include "tools/harness/harness_files.h"
+#include "tools/harness/html_host.h"
+#include "tools/harness/test_files.h"
 
 #include "tools/harness/test.h"
 
@@ -29,7 +33,7 @@ namespace {
 Array<uint8_t> readFont(PrStringView name) {
     String path = format("{}/{}", PR_FONTS_DIR, name);
     Array<uint8_t> bytes;
-    PrBlob* file = prFileOpen(path);
+    const PrBlob* file = prFileOpen(systemFiles(), path);
     if (file != nullptr) {
         bytes.append(prBlobBytes(file).data, uint32_t(prBlobBytes(file).size));
         prBlobRelease(file);
@@ -93,12 +97,12 @@ PrDomEventListener recorder(Heard* heard) {
 // set with Tinos as serif and as the default, and Arimo as sans-serif.
 struct Served {
     PrFontSet* fonts = prFontSetCreate(nullptr);
-    PrTextShaper* shaper = prTextHarfBuzzCreate();
+    PrTextShaper* shaper = prTextBuiltinCreate();
     PrCompressCodecSet* compress = prCompressCodecSetCreateDefault();
     PrTextFont* defaultFont = nullptr;
     Array<String> fetched;      // the files fetched, in order
     bool hold = false;          // if true, fetches wait until release() answers them
-    TestFetcher fetcher;
+    TestFetcher fetcher{manualClock()};
 
     Served() {
         gServedNet = fetcher.net;
@@ -162,7 +166,7 @@ struct Served {
     // Creates a browsing context that has loaded `html`. If `decompress` is false, the host gives no codec. If
     // `presentation` is false, it gives no font or shaper, so the document has no presentation.
     PrHtmlPage* load(PrStringView html, bool decompress = true, bool presentation = true) {
-        PrHtmlHost host = prHtmlHostDefault();
+        PrHtmlHost host = prHtmlHostDefault(manualClock());
         host.context = this;
         host.font = presentation ? defaultFont : nullptr;
         host.shaper = presentation ? shaper : nullptr;
@@ -195,7 +199,31 @@ float widthOf(PrHtmlPage* page, const char* id) {
     return bounds.right - bounds.left;
 }
 
-// Spans of the same text in the family `web`, in serif and in sans-serif.
+// Spans of the same text in the family `web`, in serif and in sans-serif. Returns the element of the shadow tree of the
+// element with `host` that `selector` finds.
+PrDomElement* inShadowOf(PrHtmlPage* page, const char* host, const char* selector) {
+    PrDomDocument* document = prHtmlWindowDocument(prHtmlPageWindow(page));
+    PrDomElement* element = prDomNodeGetElementById(prDomDocumentAsNode(document), host);
+    REQUIRE(element != nullptr);
+    PrDomShadowRoot* shadow = prDomElementShadowRoot(element);
+    REQUIRE(shadow != nullptr);
+    PrDomElement* found = nullptr;
+    REQUIRE(prCssNodeQuerySelector(prDomShadowRootAsNode(shadow), selector, &found) == PrStatus_Ok);
+    REQUIRE(found != nullptr);
+    return found;
+}
+
+// Returns the width of an element, in CSS px.
+float widthOfElement(PrHtmlPage* page, PrDomElement* element) {
+    PrCssPresentation* presentation = prHtmlPagePresentation(page);
+    PrRect bounds = prLayoutRectToPx(prLayoutNodeBounds(prCssPresentationTree(presentation),
+        prCssPresentationLayoutNode(presentation, prDomElementAsNode(element)), PrLayoutCoordinates_Viewport));
+    return bounds.right - bounds.left;
+}
+
+constexpr const char kFamilies[] = "<span id=serif style='font-family: serif'>Hamburgefonstiv</span>"
+    "<span id=sans style='font-family: sans-serif'>Hamburgefonstiv</span>";
+
 constexpr const char kSpans[] = "<style>span { display: inline-block }</style>"
     "<span id=web style='font-family: Web, serif'>Hamburgefonstiv</span>"
     "<span id=serif style='font-family: serif'>Hamburgefonstiv</span>"
@@ -268,25 +296,27 @@ void verifyUpdate(PrHtmlPage* page) {
 using namespace pr_impl;
 
 TEST_CASE("a style sheet's @font-face rules are the document's faces, before those added") {
-    PrHtmlPage* page = prHtmlPageCreate(nullptr);
+    PrHtmlPage* page = prHtmlPageCreate(defaultHost());
     String source = format("<style>@font-face {{ font-family: A; src: {}; }} @layer x {{ @font-face {{ font-family: B; "
-        "src: url(b) }} }} @media print {{ @font-face {{ font-family: C; src: url(c) }} }}</style>", fontUrl());
+        "src: url(b) }} }} @media print {{ @font-face {{ font-family: C; src: url(c) }} }} @container (width > 9999px) "
+        "{{ @font-face {{ font-family: E; src: url(e) }} }}</style>", fontUrl());
     CHECK(prHtmlPageLoad(page, source, "about:blank", nullptr) == PrStatus_Ok);
     PrCssFontFaceSet* fonts = prCssDocumentFonts(prHtmlWindowDocument(prHtmlPageWindow(page)));
-    // A face in a conditional group rule is left to the cascade.
-    REQUIRE(prCssFontFaceSetSize(fonts) == 2);
+    // A face in @media or @supports is left to the cascade. A container query does not constrain one.
+    REQUIRE(prCssFontFaceSetSize(fonts) == 3);
     PrCssFontFace* first = prCssFontFaceSetAt(fonts, 0);
     CHECK(prCssFontFaceIsCssConnected(first));
     CHECK(take(prCssFontFaceDescriptor(first, PrCssFontFaceDescriptor_Family)) == "A");
     CHECK(take(prCssFontFaceDescriptor(prCssFontFaceSetAt(fonts, 1), PrCssFontFaceDescriptor_Family)) == "B");
+    CHECK(take(prCssFontFaceDescriptor(prCssFontFaceSetAt(fonts, 2), PrCssFontFaceDescriptor_Family)) == "E");
 
     PrCssFontFace* added = prCssFontFaceCreate("D", "url(d)", nullptr);
     CHECK(prCssFontFaceSetAdd(fonts, added) == PrStatus_Ok);
-    CHECK(prCssFontFaceSetAt(fonts, 2) == added);
+    CHECK(prCssFontFaceSetAt(fonts, 3) == added);
     CHECK(prCssFontFaceSetAdd(fonts, first) == PrStatus_NotAllowed);
     CHECK_FALSE(prCssFontFaceSetDelete(fonts, first));
     prCssFontFaceSetClear(fonts);
-    CHECK(prCssFontFaceSetSize(fonts) == 2);
+    CHECK(prCssFontFaceSetSize(fonts) == 3);
     CHECK_FALSE(prCssFontFaceSetHas(fonts, added));
     prCssFontFaceRelease(added);
     prHtmlPageDestroy(page);
@@ -305,7 +335,7 @@ TEST_CASE("a face loads in a task, and its set switches to loading and back") {
         },
         &heard,
     };
-    PrHtmlPage* page = prHtmlPageCreate(nullptr);
+    PrHtmlPage* page = prHtmlPageCreate(defaultHost());
     CHECK(prHtmlPageLoad(page, "<p>text", "about:blank", nullptr) == PrStatus_Ok);
     PrDomDocument* document = prHtmlWindowDocument(prHtmlPageWindow(page));
     prCssDocumentSetFontCallback(document, &callback);
@@ -355,6 +385,7 @@ TEST_CASE("a family that is no name as written is a string") {
 TEST_CASE("a FontFaceSetLoadEvent holds the faces it names") {
     PrCssFontFace* face = prCssFontFaceCreate("A", "url(a)", nullptr);
     PrCssFontFaceSetLoadEventInit init = prCssFontFaceSetLoadEventInitDefault();
+    init.event.timeStamp = manualTime(0);
     init.fontfaces = &face;
     init.count = 1;
     PrCssFontFaceSetLoadEvent* event = prCssFontFaceSetLoadEventCreate("loadingdone", &init);
@@ -414,6 +445,103 @@ TEST_CASE("a WOFF face loads with the host's codec, and fails without one") {
     CHECK(prCssFontFaceStatus(prCssFontFaceSetAt(fonts, 0)) == PrCssFontFaceStatus_Error);
     prHtmlPageDestroy(undecoded);
     prHtmlPageDestroy(decoded);
+}
+
+TEST_CASE("a shadow tree's faces set the text whose family a declaration of the tree names, and no other") {
+    Served served;
+    PrHtmlPage* page = served.load(format("<style>span {{ display: inline-block }} #out {{ font-family: Web, serif }}"
+        "</style><div id=h><template shadowrootmode=open><style>@font-face {{ font-family: Web; src: "
+        "url(Arimo-Regular.ttf) }} span {{ display: inline-block }} #in {{ font-family: Web, serif }}</style>"
+        "<span id=in>Hamburgefonstiv</span><slot></slot></template><span id=out>Hamburgefonstiv</span></div>{}",
+        kFamilies));
+    settle(page);
+    PrDomElement* in = inShadowOf(page, "h", "#in");
+    CHECK(widthOfElement(page, in) == widthOf(page, "sans"));
+    CHECK(widthOf(page, "out") == widthOf(page, "serif"));
+    // The tree that a family is found in is no part of the family's serialization.
+    PrCssDeclarationName name = prCssDeclarationNameFromProperty(PrCssProperty_FontFamily);
+    PrRawString family = prCssStyleDeclarationGetPropertyValue(
+        prCssStylePropertiesAsCssStyleDeclaration(prCssElementComputedStyle(in, "")), &name);
+    CHECK(take(family) == "Web, serif");
+    // Once the tree defines the family no longer, its text takes the next family.
+    PrDomElement* style = inShadowOf(page, "h", "style");
+    prDomNodeSetTextContent(prDomElementAsNode(style), "span { display: inline-block } #in { font-family: Web, serif }");
+    settle(page);
+    CHECK(widthOfElement(page, in) == widthOf(page, "serif"));
+    prHtmlPageDestroy(page);
+}
+
+TEST_CASE("a shadow tree's keyframes animate the text to a family that the tree defines") {
+    Served served;
+    PrHtmlPage* page = served.load(format("<div id=h><template shadowrootmode=open><style>@font-face {{ font-family: "
+        "Web; src: url(Arimo-Regular.ttf) }} @keyframes web {{ to {{ font-family: Web, serif }} }} span {{ display: "
+        "inline-block; font-family: serif; animation: web 10s step-start }}</style><span id=in>Hamburgefonstiv</span>"
+        "</template></div>{}", kFamilies));
+    prCssPresentationSetTime(prHtmlPagePresentation(page), 10);
+    settle(page);
+    CHECK(widthOfElement(page, inShadowOf(page, "h", "#in")) == widthOf(page, "sans"));
+    prHtmlPageDestroy(page);
+}
+
+TEST_CASE("a shadow tree's family is found from the trees in it, and not from a tree whose sheet shares its text") {
+    Served served;
+    // Both trees hold one sheet, whose declarations each tree computes for itself, whichever is first.
+    const char* rules = "<style>span { display: inline-block; font-family: Web, serif }</style>";
+    const char* face = "<style>@font-face { font-family: Web; src: url(Arimo-Regular.ttf) }</style>";
+    for (int order = 0; order < 2; ++order) {
+        bool definingFirst = order == 0;
+        CAPTURE(definingFirst);
+        String defining = format("<div id=d><template shadowrootmode=open>{}{}<span id=t>Hamburgefonstiv</span>"
+            "<div id=inner><template shadowrootmode=open>{}<span id=t>Hamburgefonstiv</span></template></div>"
+            "</template></div>", rules, face, rules);
+        String plain = format("<div id=p><template shadowrootmode=open>{}<span id=t>Hamburgefonstiv</span>"
+            "</template></div>", rules);
+        PrHtmlPage* page = served.load(format("{}{}{}", definingFirst ? defining : plain,
+            definingFirst ? plain : defining, kFamilies));
+        settle(page);
+        CHECK(widthOfElement(page, inShadowOf(page, "d", "#t")) == widthOf(page, "sans"));
+        CHECK(widthOfElement(page, inShadowOf(page, "p", "#t")) == widthOf(page, "serif"));
+        PrDomElement* inner = inShadowOf(page, "d", "#inner");
+        PrDomElement* nested = nullptr;
+        REQUIRE(prCssNodeQuerySelector(prDomShadowRootAsNode(prDomElementShadowRoot(inner)), "#t", &nested) ==
+            PrStatus_Ok);
+        CHECK(widthOfElement(page, nested) == widthOf(page, "sans"));
+        prHtmlPageDestroy(page);
+    }
+}
+
+TEST_CASE("a face of a shadow tree in a conditional group rule leaves its family to the trees outside") {
+    Served served;
+    PrHtmlPage* page = served.load(format("<style>@font-face {{ font-family: Web; src: url(Arimo-Regular.ttf) }}"
+        "</style><div id=h><template shadowrootmode=open><style>@media all {{ @font-face {{ font-family: Web; "
+        "src: url(Cousine-Regular.ttf) }} }} span {{ display: inline-block; font-family: Web, serif }}</style>"
+        "<span id=t>Hamburgefonstiv</span></template></div>{}", kFamilies));
+    settle(page);
+    CHECK(widthOfElement(page, inShadowOf(page, "h", "#t")) == widthOf(page, "sans"));
+    prHtmlPageDestroy(page);
+}
+
+TEST_CASE("a shadow tree's face that loads once the document is complete holds the document's set loading") {
+    Served served;
+    PrHtmlPage* page = served.load(format("<div id=h></div>{}", kFamilies));
+    settle(page);
+    PrDomDocument* document = prHtmlWindowDocument(prHtmlPageWindow(page));
+    PrCssFontFaceSet* fonts = prCssDocumentFonts(document);
+    CHECK(prCssFontFaceSetStatus(fonts) == PrCssFontFaceSetLoadStatus_Loaded);
+    PrDomShadowRootInit init = prDomShadowRootInitDefault(PrDomShadowRootMode_Open);
+    PrDomShadowRoot* shadow = nullptr;
+    REQUIRE(prDomElementAttachShadow(prDomNodeGetElementById(prDomDocumentAsNode(document), "h"), &init, &shadow) ==
+        PrStatus_Ok);
+    prHtmlSetInnerHtml(prDomShadowRootAsNode(shadow), "<style>@font-face { font-family: Web; src: url(Arimo-Regular.ttf) }"
+        "span { display: inline-block; font-family: Web, serif }</style><span id=t>Hamburgefonstiv</span>");
+    prHtmlPresentationUpdate(prHtmlPagePresentation(page), prLayoutVecFromPx(PrVec2{800, 600}));
+    // The set holds none of the tree's faces, and is pending on the environment while the face loads.
+    CHECK(prCssFontFaceSetSize(fonts) == 0);
+    CHECK(prCssFontFaceSetStatus(fonts) == PrCssFontFaceSetLoadStatus_Loading);
+    settle(page);
+    CHECK(prCssFontFaceSetStatus(fonts) == PrCssFontFaceSetLoadStatus_Loaded);
+    CHECK(widthOfElement(page, inShadowOf(page, "h", "#t")) == widthOf(page, "sans"));
+    prHtmlPageDestroy(page);
 }
 
 TEST_CASE("a document's faces set only its own text") {

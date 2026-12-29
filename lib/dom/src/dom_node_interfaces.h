@@ -79,12 +79,15 @@ typedef uint8_t DomQuirks;
 // The purpose of a fetched resource (fetch/#concept-request-destination).
 enum {
     DomFetchDestination_Document,
+    DomFetchDestination_Frame,      // the document of a frame element
+    DomFetchDestination_Iframe,     // the document of an iframe element
     DomFetchDestination_Script,
     DomFetchDestination_Style,
     DomFetchDestination_Image,
     DomFetchDestination_Font,
     DomFetchDestination_Media,
     DomFetchDestination_Object,
+    DomFetchDestination_Embed,
     DomFetchDestination_Empty,      // a script's fetch()
     DomFetchDestination_Json,       // a JSON module script
 };
@@ -121,11 +124,12 @@ struct DomFetchRequest {
 struct DomFetchResult {
     PrStatus status;
     uint16_t responseStatus;        // the response's status (fetch/#concept-response-status), or 0 for a network error
-    PrBlob* PR_NULLABLE body;
+    const PrBlob* PR_NULLABLE body;
     PrStringView contentType;       // the MIME type that the Content-Type headers give, or the null view for none
     PrStringView contentLanguage;   // the Content-Language header, or the null view for none
     PrStringView url;               // the response's URL after redirects, without its fragment, or the null view
     bool opaque;                    // true for an opaque response (fetch/#concept-filtered-response-opaque)
+    bool sameOrigin;                // the response's URL has the origin of the document that fetched it
     PrMimeSniffFlags sniffFlags;    // the flags of the response's metadata (mimesniff/#handling-a-resource)
 };
 
@@ -172,6 +176,10 @@ struct DomActivationSaved {
 struct DomDocumentHost {
     void* PR_NULLABLE context;
 
+    // The agent whose event loop runs the document's tasks and microtasks (html/#relevant-agent), or null for a host
+    // with no event loop, whose documents queue no microtasks.
+    PrDomAgent* PR_NULLABLE agent;
+
     // Fetches what `request` asks for, and calls `done` with `data` and the result. The call to `done` happens during
     // this call if the result is already available, and otherwise in a task once it arrives. The document's load event
     // waits for the fetch, except for a font or media. If the browsing context drops the fetch first, it calls `drop`
@@ -188,6 +196,11 @@ struct DomDocumentHost {
     // may lack. Returns false if the bytes are not an image that the browsing context decodes. Null if the browsing
     // context decodes no images.
     bool (*PR_NULLABLE decodeImage)(void* PR_NULLABLE context, PrByteView bytes, PrStringView url, DomDecodedImage* out);
+
+    // Returns true if decodeImage decodes images of the MIME type `type`, a string that a style names, as an
+    // image-set()'s type() does (css-images-4/#image-set-notation). False for a string that is not a valid MIME type.
+    // Null if the browsing context decodes no images.
+    bool (*PR_NULLABLE decodesImageType)(void* PR_NULLABLE context, PrStringView type);
 
     // Brings the document's presentation up to date, as a read of its layout needs: its styles and boxes, the content
     // that the browsing context draws in them, such as that of svg elements, and their layout. Null if the
@@ -218,12 +231,6 @@ struct DomDocumentHost {
     // (html/#delay-the-load-event).
     void (*PR_NONNULL queueDelayingTask)(void* PR_NULLABLE context, void (*PR_NONNULL run)(void* data), void* data,
         void (*PR_NULLABLE drop)(void* data));
-
-    // Runs `run` with `data` in a microtask (html/#queue-a-microtask), or `drop` with `data` if the microtask never
-    // runs, as its script engine goes first. Returns false, and leaves `data` with the caller, if the host runs no
-    // microtasks.
-    bool (*PR_NONNULL queueMicrotask)(void* PR_NULLABLE context, void (*PR_NONNULL run)(void* data),
-        void (*PR_NONNULL drop)(void* data), void* data);
 
     // Compiles `body` into the callback of the event handler `handler` of `target`
     // (html/#getting-the-current-value-of-the-event-handler). `body` is the text of the event handler content attribute
@@ -302,7 +309,7 @@ struct DomDocumentSubscriber {
 constexpr uint32_t kDomDocumentSubscribers = 7;
 
 // The number of entries of DomDocumentHooks (DomHook_Count).
-constexpr uint32_t kDomDocumentHooks = 24;
+constexpr uint32_t kDomDocumentHooks = 26;
 
 // The document that a node was made in, while the node belongs to another. Script finds the node's realm by it
 // (html/#concept-relevant-realm), which adoption does not change.
@@ -361,6 +368,11 @@ struct DomDocument : PrDomNode {
     // The Window of the document. An event reaches the Window after the document (html/#the-window-object).
     PrDomEventTarget* PR_NULLABLE global;
 
+    // The clock of the document's relevant global, whose times the events that the engine creates for the document
+    // carry (dom/#dom-event-timestamp), or null for a document that takes its global's from another (domDocumentNow). A
+    // discarded document keeps it, as script still reaches the document through its former window.
+    const PrClock* PR_NULLABLE clock;
+
     // For a document that DOMImplementation or DOMParser made, the document whose origin it has
     // (html/#concept-document-origin), or null. The document holds a reference to it.
     PrDomDocument* PR_NULLABLE originDocument;
@@ -403,6 +415,12 @@ struct DomDocument : PrDomNode {
     // document gathers the candidates of its frames' documents with its own.
     RawArray<PrDomElement* PR_NONNULL> autofocusCandidates;
 
+    // The top layer (css-position-4/#document-top-layer), last on top, and those of its elements that are pending
+    // removal (css-position-4/#pending-top-layer-removals), in the order of their requests. Each is connected
+    // (dom_top_layer.h).
+    RawArray<PrDomElement* PR_NONNULL> topLayer;
+    RawArray<PrDomElement* PR_NONNULL> topLayerRemovals;
+
     PrDomElement* PR_NULLABLE hovered;  // connected element that the user designates (html/#selector-hover)
     PrDomElement* PR_NULLABLE active;   // connected element being activated (html/#selector-active)
     PrDomElement* PR_NULLABLE target;   // connected element that the URL's fragment indicates (html/#target-element)
@@ -416,6 +434,7 @@ struct DomDocument : PrDomNode {
     DomReadiness readiness;
     PrCharset charset;                      // dom/#concept-document-encoding
     uint32_t throwOnDynamicMarkupInsertion; // html/#throw-on-dynamic-markup-insertion-counter
+    uint32_t unloadCounter;                 // html/#unload-counter
     uint32_t baseElements;                  // number of connected HTML base elements, including those in shadow trees
 
     // True if the focused element shows that it has the focus (selectors-4/#the-focus-visible-pseudo).
@@ -425,6 +444,8 @@ struct DomDocument : PrDomNode {
     bool pressInput;
 
     bool autofocusProcessed;    // html/#autofocus-processed-flag, for a top-level document
+    bool pageShowing;           // html/#page-showing
+    bool unloadHidden;          // unloading hid the document (html/#unload-a-document), whatever its context shows
     bool navigationStartAfter;  // the starting point is just after `navigationStart`, where a removed node was
 
     // True if the document has created an HTML option or selectedcontent element. From then on, changes to its trees

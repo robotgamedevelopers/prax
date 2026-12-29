@@ -16,8 +16,8 @@ namespace pr_impl {
 
 namespace {
 
-// How long a transfer waits for the owner, in seconds, before the read answers without content.
-constexpr double kTransferTimeout = 1.0;
+// How long a transfer waits for the owner, in milliseconds, before the read answers without content.
+constexpr double kTransferTimeout = 1000;
 
 // The most that one property holds of a transfer, in 32-bit units, which a transfer reads in one request.
 constexpr uint32_t kPropertyLength = 1u << 22;
@@ -198,7 +198,7 @@ void startRead(X11App* app) {
     transfer.fallback = 0;
     transfer.incremental = false;
     transfer.bytes.clear();
-    transfer.started = appLinuxSecondsNow();
+    transfer.started = appLinuxNow();
     xcb_atom_t targets[4];
     targetsOf(app, read, targets);
     transfer.target = read.kind == PrAppDataReadKind_Custom ? atomOf(app, prRawStringView(&read.type)) : targets[0];
@@ -384,7 +384,7 @@ void x11SelectionNotify(X11App* app, const xcb_selection_notify_event_t* event) 
         if (read.kind != PrAppDataReadKind_Custom && transfer.fallback < 4 &&
                 targets[transfer.fallback] != XCB_ATOM_NONE) {
             transfer.target = targets[transfer.fallback];
-            transfer.started = appLinuxSecondsNow();
+            transfer.started = appLinuxNow();
             requestConversion(app, read);
             return;
         }
@@ -397,7 +397,7 @@ void x11SelectionNotify(X11App* app, const xcb_selection_notify_event_t* event) 
     if (found && type == app->atoms[X11Atom_Incr]) {
         // An incremental transfer sends its parts as the property is deleted, until an empty one ends it.
         transfer.incremental = true;
-        transfer.started = appLinuxSecondsNow();
+        transfer.started = appLinuxNow();
         bytes.reset();
         xcb_flush(app->connection);
         return;
@@ -429,7 +429,7 @@ void x11SelectionProperty(X11App* app, const xcb_property_notify_event_t* event)
     xcb_atom_t type = XCB_ATOM_NONE;
     RawArray<uint8_t> bytes;
     readProperty(app, &type, bytes);
-    transfer.started = appLinuxSecondsNow();
+    transfer.started = appLinuxNow();
     if (bytes.count == 0) {
         bytes.reset();
         finishRead(app, true);
@@ -447,7 +447,7 @@ void x11SelectionOwner(X11App* app, const xcb_generic_event_t* event) {
         appLinuxDeliverKind(app, PrAppEventKind_ClipboardChanged);
 }
 
-void x11TransferService(X11App* app, double now) {
+void x11TransferService(X11App* app, PrClockTime now) {
     if (app->connection == nullptr)
         return;
     if (app->transfer.active && now >= app->transfer.started + kTransferTimeout)

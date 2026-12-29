@@ -39,6 +39,9 @@ struct TextureRead {
     PrGpuTexture texture;
     PrIVec2 origin;
 
+    // The texture that a provider of textures completed the read with, on `desc.device`, until the reader takes it.
+    PrGpuTexture provided;
+
     Atomic<bool> done;
     PrStatus status;
 };
@@ -67,7 +70,8 @@ struct TextureOpen {
 
 // Returns a source of `blob`, which holds the bytes of `open`, or the first of them if `partial` is set. The source
 // comes from the first format of the set that reads the media type of the blob and does not refuse the blob.
-PrStatus textureOpen(const TextureOpen& open, PrBlob* blob, bool partial, const PrTextureSource* PR_NULLABLE* PR_NONNULL out) {
+PrStatus textureOpen(const TextureOpen& open, const PrBlob* blob, bool partial,
+        const PrTextureSource* PR_NULLABLE* PR_NONNULL out) {
     PrByteView all = prBlobBytes(blob);
     PrByteView prefix{all.data, all.size < kPrMimeFormatMaxBytes ? all.size : size_t(kPrMimeFormatMaxBytes)};
     PrStringView type = prMimeFormatInfo(prMimeFormatFromBytes(prefix, PrStringView{open.name, open.nameSize})).type;
@@ -586,7 +590,7 @@ void convertDone(void* PR_NULLABLE context, PrTextureRead* inner) {
 
 void convertRead(void* PR_NULLABLE context, PrTextureRead* read) {
     const ConvertSource* source = static_cast<const ConvertSource*>(context);
-    ConvertRead* held = static_cast<ConvertRead*>(prMemoryAlloc(sizeof(ConvertRead)));
+    ConvertRead* held = alloc<ConvertRead>();
     *held = ConvertRead{source, read};
     PrTextureReadDesc inner = *prTextureReadInfo(read);
     // A relabel reads its source into the storage of the outer read. So does a conversion that keeps its bytes in
@@ -756,7 +760,7 @@ void mipsRead(void* PR_NULLABLE context, PrTextureRead* read) {
         prTextureReadCreate(source->inner, &inner);
         return;
     }
-    MipsRead* held = static_cast<MipsRead*>(prMemoryAlloc(sizeof(MipsRead)));
+    MipsRead* held = alloc<MipsRead>();
     uint32_t firstInner = asked.firstLevel < innerLast ? asked.firstLevel : innerLast;
     *held = MipsRead{source, read, firstInner};
     inner.firstLevel = firstInner;
@@ -964,7 +968,7 @@ void tryArrived(void* PR_NULLABLE context) {
     PrStatus status = progress.status;
     const PrTextureSource* source = nullptr;
     if (status == PrStatus_Ok) {
-        PrBlob* blob = nullptr;
+        const PrBlob* blob = nullptr;
         PrBlobRange range{0, progress.complete ? kPrBlobSizeUnknown : progress.available};
         status = prBlobSourceRead(open->bytes, range, &blob);
         if (status == PrStatus_Ok)
@@ -986,6 +990,16 @@ using namespace pr_impl;
 
 // C opaque types
 struct PrTextureRead : TextureRead {};
+
+// A texture that its owner keeps current. `lock` guards the view and the device of its GPU texture, which the texture
+// holds a reference to.
+struct PrTexture {
+    Atomic<uint32_t> references;
+    PrMutex lock;
+    PrGpuDevice* PR_NULLABLE device;
+    PrTextureView view;
+    Atomic<PrTextureFlags> flags;
+};
 struct PrTextureFormatSet : TextureFormatSet {};
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1062,26 +1076,28 @@ bool prTextureNeedTakesBlocks(const PrTextureNeed* need, PrGpuFormat format, PrT
 // ---------------------------------------------------------------------------------------------------------------------
 // Timelines
 
-PrTextureTimeline prTextureTimelineCreate(double hostTime) {
+PrTextureTimeline prTextureTimelineCreate(PrClockTime hostTime) {
     return PrTextureTimeline{.id = gNextTimelineId.fetchAdd(1) + 1, .hostTime = hostTime, .rate = 1};
 }
 
-double prTextureTimelineAt(const PrTextureTimeline* timeline, double hostTime) {
-    return timeline->time + (hostTime - timeline->hostTime) * timeline->rate;
+double prTextureTimelineAt(const PrTextureTimeline* timeline, PrClockTime hostTime) {
+    if (prClockTimeIsNone(timeline->hostTime) || prClockTimeIsNone(hostTime))
+        return timeline->time;
+    return timeline->time + (hostTime - timeline->hostTime) / 1000 * timeline->rate;
 }
 
-double prTextureTimelineHostTime(const PrTextureTimeline* timeline, double time) {
-    if (timeline->rate <= 0)
-        return time <= timeline->time ? timeline->hostTime : kPrF64Infinity;
-    return timeline->hostTime + (time - timeline->time) / timeline->rate;
+PrClockTime prTextureTimelineHostTime(const PrTextureTimeline* timeline, double time) {
+    if (prClockTimeIsNone(timeline->hostTime) || timeline->rate <= 0)
+        return time <= timeline->time ? timeline->hostTime : prClockTimeNone();
+    return timeline->hostTime + (time - timeline->time) / timeline->rate * 1000;
 }
 
-void prTextureTimelineSeek(PrTextureTimeline* timeline, double hostTime, double time) {
+void prTextureTimelineSeek(PrTextureTimeline* timeline, PrClockTime hostTime, double time) {
     timeline->hostTime = hostTime;
     timeline->time = time;
 }
 
-void prTextureTimelineSetRate(PrTextureTimeline* timeline, double hostTime, double rate) {
+void prTextureTimelineSetRate(PrTextureTimeline* timeline, PrClockTime hostTime, double rate) {
     timeline->time = prTextureTimelineAt(timeline, hostTime);
     timeline->hostTime = hostTime;
     timeline->rate = rate;
@@ -1099,6 +1115,11 @@ const PrTextureSource* prTextureSourceCreate(const PrTextureSourceDesc* desc) {
     PR_ASSERT(desc->texture.layerCount >= 1);
     PR_ASSERT(desc->previewCount <= kPrTextureSourceMaxPreviews);
     PR_ASSERT(desc->usage == 0 || (desc->flags & PrTextureSourceFlag_FillsTextures) != 0);
+    PrTextureSourceFlags onDevice = PrTextureSourceFlag_FillsTextures | PrTextureSourceFlag_ProvidesTextures;
+    PR_ASSERT((desc->flags & onDevice) != onDevice);
+    PR_ASSERT(prGpuFormatFamily(desc->texture.format) != PrGpuFormatFamily_Planar ||
+        ((desc->flags & onDevice) != 0 && desc->texture.kind == PrGpuTextureKind_2d && desc->texture.layerCount == 1 &&
+            desc->texture.levelCount == 1 && desc->texture.alpha == PrTextureAlpha_None));
     PrTextureSource* source = allocZeroed<PrTextureSource>();
     source->references.storeRelaxed(1);
     source->id = gNextSourceId.fetchAdd(1) + 1;
@@ -1284,11 +1305,18 @@ PrTextureRead* prTextureReadCreate(const PrTextureSource* source, const PrTextur
     PR_ASSERT(desc->levelCount >= 1 && desc->firstLevel + desc->levelCount <= texture.levelCount);
     PR_ASSERT(desc->layerCount >= 1 && desc->firstLayer + desc->layerCount <= texture.layerCount);
     PR_ASSERT(desc->device == nullptr || desc->storage == nullptr);
+    PR_ASSERT(desc->device != nullptr || prGpuFormatFamily(texture.format) != PrGpuFormatFamily_Planar);
     PrTextureRead* read = allocZeroed<PrTextureRead>();
     prTextureSourceRetain(source);
     read->source = source;
     read->desc = *desc;
-    bool fills = desc->device != nullptr && (source->desc.flags & PrTextureSourceFlag_FillsTextures) != 0;
+    // A provider of textures makes the texture of a read into one, and a provider that fills textures writes it. The
+    // library serves every other read into a texture.
+    PrTextureSourceFlags onDevice = PrTextureSourceFlag_FillsTextures | PrTextureSourceFlag_ProvidesTextures;
+    bool fills = desc->device != nullptr && (source->desc.flags & onDevice) != 0;
+    PR_ASSERT(!fills || (source->desc.flags & PrTextureSourceFlag_ProvidesTextures) == 0 ||
+        (desc->texture.id == 0 && desc->firstLevel == 0 && desc->levelCount == texture.levelCount &&
+            desc->firstLayer == 0 && desc->layerCount == texture.layerCount));
     if (desc->device != nullptr && !fills) {
         // The provider reads into memory, and the completion uploads the result.
         read->device = desc->device;
@@ -1321,12 +1349,21 @@ uint8_t* PR_NULLABLE prTextureReadStorage(const PrTextureRead* read) {
     return read->desc.storage;
 }
 
+PrGpuTexture prTextureReadTakeTexture(PrTextureRead* read) {
+    PR_ASSERT(read->done.load());
+    PrGpuTexture texture = read->provided;
+    read->provided = PrGpuTexture{};
+    return texture;
+}
+
 void prTextureReadDestroy(PrTextureRead* PR_NULLABLE read) {
     if (read == nullptr)
         return;
     PR_ASSERT(read->done.load());
     if (read->ownsStorage)
         prMemoryFree(read->desc.storage);
+    if (read->provided.id != 0)
+        prGpuTextureRelease(read->desc.device, read->provided);
     prTextureSourceRelease(read->source);
     prMemoryFree(read);
 }
@@ -1360,6 +1397,13 @@ void prTextureReadComplete(PrTextureRead* read, PrStatus status) {
     read->done.store(true);
     if (done != nullptr)
         done(context, read);
+}
+
+void prTextureReadCompleteTexture(PrTextureRead* read, PrGpuTexture texture) {
+    PR_ASSERT((read->source->desc.flags & PrTextureSourceFlag_ProvidesTextures) != 0 && read->desc.device != nullptr);
+    PR_ASSERT(texture.id != 0);
+    read->provided = texture;
+    prTextureReadComplete(read, PrStatus_Ok);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1563,19 +1607,86 @@ void prTextureFormatSetOpen(const PrTextureFormatSet* set, const PrBlobSource* b
 // ---------------------------------------------------------------------------------------------------------------------
 // Textures
 
-PrRect prTextureRegionRect(const PrTextureRegion* region, PrRect rect, PrTextureOrientationFlags orientation) {
-    PrVec2 at{region->rect.left, region->rect.top};
+PrTextureView prTextureViewWhole(const PrGpuDevice* device, PrGpuTexture texture, PrTextureAlpha alpha) {
+    PrGpuTextureDesc desc = prGpuTextureDesc(device, texture);
+    return PrTextureView{
+        .texture = texture,
+        .format = desc.format,
+        .alpha = alpha,
+        .extent = PrUVec2{desc.extent.width, desc.extent.height},
+        .levelCount = desc.levels,
+        .rect = PrRect{0, 0, float(desc.extent.width), float(desc.extent.height)},
+    };
+}
+
+PrRect prTextureViewRect(const PrTextureView* view, PrRect rect, PrTextureOrientationFlags orientation) {
+    PrVec2 at{view->rect.left, view->rect.top};
     // The scale of each stored axis, and then of each displayed axis. A transposed picture swaps the two axes.
     PrVec2 scale{1, 1};
-    if (region->source.x != 0 && region->source.y != 0) {
-        scale.x = (region->rect.right - region->rect.left) / float(region->source.x);
-        scale.y = (region->rect.bottom - region->rect.top) / float(region->source.y);
+    if (view->source.x != 0 && view->source.y != 0) {
+        scale.x = (view->rect.right - view->rect.left) / float(view->source.x);
+        scale.y = (view->rect.bottom - view->rect.top) / float(view->source.y);
     }
     if ((orientation & PrTextureOrientationFlag_Transpose) != 0)
         scale = PrVec2{scale.y, scale.x};
     return PrRect{
         at.x + rect.left * scale.x, at.y + rect.top * scale.y, at.x + rect.right * scale.x, at.y + rect.bottom * scale.y,
     };
+}
+
+PrTexture* prTextureCreate(PrGpuDevice* PR_NULLABLE device, const PrTextureView* view, PrTextureFlags flags) {
+    PrTexture* texture = allocZeroed<PrTexture>();
+    texture->references.storeRelaxed(1);
+    texture->flags.storeRelaxed(flags);
+    prMutexInit(&texture->lock);
+    texture->device = device;
+    texture->view = *view;
+    if (device != nullptr && view->texture.id != 0)
+        prGpuTextureRetain(device, view->texture);
+    return texture;
+}
+
+void prTextureRetain(const PrTexture* texture) {
+    const_cast<PrTexture*>(texture)->references.fetchAdd(1);
+}
+
+void prTextureRelease(const PrTexture* PR_NULLABLE texture) {
+    PrTexture* t = const_cast<PrTexture*>(texture);
+    if (t == nullptr || t->references.fetchSub(1) != 1)
+        return;
+    if (t->device != nullptr && t->view.texture.id != 0)
+        prGpuTextureRelease(t->device, t->view.texture);
+    prMutexReset(&t->lock);
+    prMemoryFree(t);
+}
+
+uint32_t prTextureReferences(const PrTexture* texture) {
+    return const_cast<PrTexture*>(texture)->references.load();
+}
+
+void prTextureSet(PrTexture* texture, PrGpuDevice* PR_NULLABLE device, const PrTextureView* view, PrTextureFlags flags) {
+    if (device != nullptr && view->texture.id != 0)
+        prGpuTextureRetain(device, view->texture);
+    prMutexLock(&texture->lock);
+    PrGpuDevice* oldDevice = texture->device;
+    PrGpuTexture old = texture->view.texture;
+    texture->device = device;
+    texture->view = *view;
+    texture->flags.store(flags);
+    prMutexUnlock(&texture->lock);
+    if (oldDevice != nullptr && old.id != 0)
+        prGpuTextureRelease(oldDevice, old);
+}
+
+void prTextureView(const PrTexture* texture, PrTextureView* out) {
+    PrMutex* lock = const_cast<PrMutex*>(&texture->lock);
+    prMutexLock(lock);
+    *out = texture->view;
+    prMutexUnlock(lock);
+}
+
+PrTextureFlags prTextureFlags(const PrTexture* texture) {
+    return const_cast<PrTexture*>(texture)->flags.load();
 }
 
 void prTextureUpload(PrGpuDevice* device, const PrTextureSource* source, PrTextureUploadFlags flags, PrStringView name,
@@ -1587,7 +1698,9 @@ void prTextureUpload(PrGpuDevice* device, const PrTextureSource* source, PrTextu
         status = PrStatus_Lost;
     else if (!prGpuDeviceSupportsFormat(device, desc.format, PrGpuTextureUsageFlag_Sampled | source->desc.usage))
         status = PrStatus_NotSupported;
-    PrGpuTextureDesc gpu = uploadDesc(device, desc, flags);
+    // A source that provides textures makes its own, as they are.
+    bool provides = (source->desc.flags & PrTextureSourceFlag_ProvidesTextures) != 0;
+    PrGpuTextureDesc gpu = uploadDesc(device, desc, provides ? 0 : flags);
     gpu.usage |= source->desc.usage;
     char label[64] = {};
     size_t length = name.size < sizeof(label) - 1 ? name.size : sizeof(label) - 1;
@@ -1595,10 +1708,11 @@ void prTextureUpload(PrGpuDevice* device, const PrTextureSource* source, PrTextu
         prMemCopy(label, name.data, length);
     gpu.name = label;
     PrGpuTexture texture{};
-    if (status == PrStatus_Ok)
+    if (status == PrStatus_Ok && !provides)
         status = prGpuTextureCreate(device, &gpu, &texture);
     if (status != PrStatus_Ok) {
-        done(context, status, PrTexture{});
+        PrTextureView none{};
+        done(context, status, &none);
         return;
     }
     TextureUpload* upload = allocZeroed<TextureUpload>();
@@ -1609,22 +1723,29 @@ void prTextureUpload(PrGpuDevice* device, const PrTextureSource* source, PrTextu
     read.done = [](void* PR_NULLABLE held, PrTextureRead* read) {
         TextureUpload* upload = static_cast<TextureUpload*>(held);
         PrStatus status = prTextureReadStatus(read);
+        if (upload->texture.id == 0)
+            upload->texture = prTextureReadTakeTexture(read);
         prTextureReadDestroy(read);
-        PrGpuCommands* commands = nullptr;
-        if (status == PrStatus_Ok && upload->gpu.levels > upload->desc.levelCount &&
-                prGpuCommandsBegin(upload->device, nullptr, &commands)) {
-            prGpuCommandsGenerateMipmaps(commands, upload->texture, PrGpuAccessFlag_ShaderRead);
-            prGpuCommandsSubmit(commands);
+        if (status == PrStatus_Ok && upload->gpu.levels > upload->desc.levelCount) {
+            if (PrGpuCommands* commands = prGpuCommandsBeginDeviceWork(upload->device)) {
+                prGpuCommandsGenerateMipmaps(commands, upload->texture, PrGpuAccessFlag_ShaderRead);
+                prGpuCommandsEndDeviceWork(commands);
+            }
         }
-        PrTexture made{.texture = upload->texture, .alpha = upload->desc.alpha};
-        if (status != PrStatus_Ok) {
+        PrTextureView made{};
+        if (status == PrStatus_Ok) {
+            // A provided texture larger than the source holds the picture in its top left.
+            made = prTextureViewWhole(upload->device, upload->texture, upload->desc.alpha);
+            made.format = upload->desc.format;
+            made.ycbcr = upload->desc.ycbcr;
+            made.rect = PrRect{0, 0, float(upload->desc.extent.x), float(upload->desc.extent.y)};
+        } else if (upload->texture.id != 0) {
             prGpuTextureRelease(upload->device, upload->texture);
-            made = PrTexture{};
         }
         PrTextureUploadFn finished = upload->done;
         void* context = upload->context;
         prMemoryFree(upload);
-        finished(context, status, made);
+        finished(context, status, &made);
     };
     read.context = upload;
     prTextureReadCreate(source, &read);

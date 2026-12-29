@@ -7,6 +7,7 @@
 #pragma once
 
 #include "pr/base.h"
+#include "pr/file.h"
 #include "pr/html.h"
 #include "pr/raw_string.h"
 #include "pr/status.h"
@@ -39,6 +40,9 @@ typedef struct PrHtmlStorageProvider PrHtmlStorageProvider;
 
 // Where a provider keeps its areas, and how much each may hold.
 typedef struct PrHtmlStorageProviderDesc {
+    // The file system of `directory`, which a provider on disk must have, and which must outlive the provider.
+    PrFileSystem* PR_NULLABLE fs;
+
     // The UTF-8 path of the directory in which the provider keeps each origin's area across the runs of the program, in
     // a directory of its own. An empty view keeps the areas in memory, for as long as the provider lives.
     PrStringView directory;
@@ -60,6 +64,11 @@ void prHtmlStorageProviderDestroy(PrHtmlStorageProvider* PR_NULLABLE provider);
 // Removes every item of every origin's area, including the areas that earlier runs left in the provider's directory, as
 // when the user deletes the sites' data. A window whose area is open finds it empty. No storage event fires.
 void prHtmlStorageProviderClear(PrHtmlStorageProvider* provider);
+
+// Returns Ok while every area that the provider has open keeps what pages store in it, or the failure that stopped one
+// (prStorageStatus): what pages store in that area from then on is lost when the provider is destroyed, which the host
+// tells the user.
+PrStatus prHtmlStorageProviderStatus(PrHtmlStorageProvider* provider);
 
 // A window's Storage object of one kind (html/#storage-2): the area of its document's origin. The window owns it.
 typedef struct PrHtmlStorage PrHtmlStorage;
