@@ -281,12 +281,13 @@ PrGpuSwapChainInfo gpuSharedSwapChainInfo(const PrGpuSwapChain* swapChain) {
     PrGpuSwapChainInfo info = sc->info;
     info.intent = sc->desc.intent;
     info.sync = sc->sync;
-    // What a linear 1 is (PrGpuSwapChainInfo's unitNits): scRGB's 80 cd/m², PQ's 10000, and on Apple's platforms
-    // extended sRGB's SDR white, which EDR keeps colors relative to.
+    // What a linear 1 is (PrGpuSwapChainInfo's unitNits): scRGB's 80 cd/m², PQ's 10000, on Apple's platforms extended
+    // sRGB's SDR white, which EDR keeps colors relative to, and on Android linear scRGB's SDR white, which
+    // SurfaceFlinger keeps extended range relative to (ASurfaceTransaction_setExtendedRangeBrightness).
     info.unitNits = 0.0f;
     if (info.space == PrColorSpace_Rec2100Pq)
         info.unitNits = 10000.0f;
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) && !defined(__ANDROID__)
     else if (info.space == PrColorSpace_SrgbLinear)
         info.unitNits = 80.0f;
 #endif

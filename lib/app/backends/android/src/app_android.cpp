@@ -15,6 +15,7 @@
 #include "pr/raw_string.h"
 #include "pr/time.h"
 
+#include "app/backends/android/src/android_hdr.h"
 #include "app/backends/android/src/android_input.h"
 #include "app/backends/android/src/android_lifecycle.h"
 #include "app/backends/shared/src/app_shared_data.h"
@@ -78,8 +79,10 @@ struct AndroidApp : PrApp {
     bool inCallback;                        // a callback is running, and no other may start
     AndroidWindow* PR_NULLABLE window;
 
-    // The activity's native window while the backend hands out its surface, which the backend keeps acquired.
+    // The window's surface while the backend hands one out, which the backend keeps acquired: the surface of its own
+    // that shows HDR (android_hdr.h), or the activity's native window where that cannot be made.
     ANativeWindow* PR_NULLABLE native;
+    AndroidHdr hdr;
 
     AndroidConfig config;
     float refreshRate;
@@ -190,11 +193,14 @@ AndroidConfig configOf(AConfiguration* configuration) {
     return config;
 }
 
-// Returns the native window's extent in its pixels, or zero without one.
+// Returns the extent of the window's surface in its pixels, or zero without one. The backend's own surface takes the
+// size of the activity's native window, which is the window's.
 PrVec2 nativeExtent(const AndroidApp* app) {
     if (app->native == nullptr)
         return PrVec2{0, 0};
-    return PrVec2{float(ANativeWindow_getWidth(app->native)), float(ANativeWindow_getHeight(app->native))};
+    bool presents = app->hdr.window != nullptr && app->activity->window != nullptr;
+    ANativeWindow* sized = presents ? app->activity->window : app->native;
+    return PrVec2{float(ANativeWindow_getWidth(sized)), float(ANativeWindow_getHeight(sized))};
 }
 
 PrAppDisplayInfo screenInfo(const AndroidApp* app) {
@@ -203,6 +209,7 @@ PrAppDisplayInfo screenInfo(const AndroidApp* app) {
     info.name = "Screen";
     info.display = prAppDisplayDefault();
     info.display.pixelRatio = app->config.pixelRatio;
+    androidHdrColor(app->hdr, info.display.color);
     PrVec2 extent = app->config.screen;
     if (extent.x <= 0 || extent.y <= 0) {
         PrVec2 pixels = nativeExtent(app);
@@ -221,6 +228,7 @@ PrAppDisplayInfo screenInfo(const AndroidApp* app) {
 
 void endCallback(AndroidApp* app);
 void command(AndroidApp* app, AndroidCommand command);
+void syncSurface(AndroidApp* app);
 
 // Returns the frame as the window is now. The safe area and the keyboard are the insets that the activity reported
 // (androidFrameInsets), and until it reports any, the safe area is the content rect that the glue reports, which the
@@ -236,6 +244,7 @@ PrAppFrame frameNow(AndroidWindow* window) {
     frame.extent = PrVec2{pixels.x / ratio, pixels.y / ratio};
     frame.display = prAppDisplayDefault();
     frame.display.pixelRatio = ratio;
+    androidHdrColor(app->hdr, frame.display.color);
     frame.preferences = prAppUserPreferencesDefault();
     frame.preferences.colorScheme = app->config.dark ? PrAppColorScheme_Dark : PrAppColorScheme_Light;
     frame.hardwareKeyboard = app->hardwareKeyboard;
@@ -380,7 +389,15 @@ void runFrame(AndroidApp* app) {
     AndroidWindow* window = app->window;
     if (window == nullptr || app->inCallback)
         return;
+    // The backend's surface follows the window's size as a new surface. The frame's image is said to be drawn for the
+    // headroom that the frame reports.
+    if (androidHdrResized(app->hdr, app->activity->window)) {
+        androidHdrClose(app->hdr);
+        app->native = nullptr;
+        syncSurface(app);
+    }
     PrAppFrame frame = frameNow(window);
+    androidHdrDrawing(app->hdr, frame.display.color.headroom);
     window->lastFrame = frame.time;
     PrAppOutput output{};
     app->inCallback = true;
@@ -390,16 +407,26 @@ void runFrame(AndroidApp* app) {
         applyOutput(window, output);
     else
         window->destroyFn(window);
+    // After the next frame is asked for: work before that could end past the next refresh, and the frame would miss it.
+    androidHdrPresent(app->hdr);
+    androidHdrUpdate(app->hdr, now());
     endCallback(app);
 }
 
-// Holds the activity's native window while the lifecycle hands out its surface, and lets it go once it does not.
+// Holds the window's surface while the lifecycle hands it out, and lets it go once it does not: the backend's own
+// surface over the activity's native window, which shows HDR, or the native window itself.
 void syncSurface(AndroidApp* app) {
     if (app->lifecycle.surface && app->native == nullptr && app->activity->window != nullptr) {
-        app->native = app->activity->window;
-        ANativeWindow_acquire(app->native);
+        app->native = androidHdrOpen(app->hdr, app->activity->window);
+        if (app->native == nullptr) {
+            app->native = app->activity->window;
+            ANativeWindow_acquire(app->native);
+        }
     } else if (!app->lifecycle.surface && app->native != nullptr) {
-        ANativeWindow_release(app->native);
+        if (app->native == app->hdr.window)
+            androidHdrClose(app->hdr);
+        else
+            ANativeWindow_release(app->native);
         app->native = nullptr;
     }
 }
@@ -651,6 +678,7 @@ void service(AndroidApp* app) {
         deliverKind(app, PrAppEventKind_Wake);
     if (app->lifecycle.running)
         serviceTimers(app);
+    androidHdrPresent(app->hdr);
     AndroidWindow* window = app->window;
     if (window != nullptr && !prClockTimeIsNone(window->frameAt) && window->frameAt <= now()) {
         window->frameAt = prClockTimeNone();
@@ -698,6 +726,7 @@ void run(PrApp* base, PrAppHandler handler) {
     app->choreographer = AChoreographer_getInstance();
     if (app->choreographer != nullptr)
         AChoreographer_registerRefreshRateCallback(app->choreographer, refreshRateChanged, app);
+    androidHdrStart(app->hdr, activity->activity);
     app->inCallback = true;
     if (!handler.start(handler.context, app))
         stop(app);
@@ -715,6 +744,7 @@ void run(PrApp* base, PrAppHandler handler) {
     app->timers.reset();
     discardSoon(app);
     syncSurface(app);
+    androidHdrEnd(app->hdr);
     if (app->choreographer != nullptr)
         AChoreographer_unregisterRefreshRateCallback(app->choreographer, refreshRateChanged, app);
     app->choreographer = nullptr;
@@ -1011,6 +1041,22 @@ void prAppAndroidSetInsets(PrApp* app, int32_t left, int32_t top, int32_t right,
     android->insetsHanded = true;
     prMutexUnlock(&android->soonLock);
     ALooper_wake(android->activity->looper);
+}
+
+void prAppAndroidSetHeadroom(PrApp* app, float headroom) {
+    appOf(app)->hdr.limit = headroom;
+}
+
+bool prAppAndroidSetFrameRate(PrApp* app, float rate) {
+    AndroidApp* android = appOf(app);
+    if (android->native == nullptr)
+        return false;
+    if (android->native == android->hdr.window) {
+        androidHdrFrameRate(android->hdr, rate);
+        return true;
+    }
+    return ANativeWindow_setFrameRateWithChangeStrategy(android->native, rate,
+        ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT, ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS) == 0;
 }
 
 void prAppAndroidSetHardwareKeyboard(PrApp* app, bool attached) {

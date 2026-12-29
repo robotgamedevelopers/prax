@@ -31,7 +31,14 @@
 // LowMemory.
 //
 // The one display is the device's screen, at the configuration's density. Its refresh rate is the choreographer's, or
-// 60 Hz until it reports one.
+// 60 Hz until it reports one. Its headroom is the display's HDR/SDR ratio (Display.getHdrSdrRatio), read again while
+// frames run, and its potential headroom the highest it can be. Where the display reports a ratio (Android 14 and
+// later), the window's surface is not the activity's native window but an image reader's, whose images the backend
+// hands to a layer of its own under the window's, which asks the compositor for the display's highest ratio and says
+// that each frame is drawn for the headroom that the frame reported: a NativeActivity's own layer shows nothing past
+// SDR white. A change of the window's size makes a new surface. A swap chain in linear scRGB then shows values above 1
+// as brighter than SDR white, up to the headroom; SDR white is 1. Elsewhere the surface is the native window, and the
+// headroom 1.
 //
 // Fingers, pens and the mouse are pointers, and the mouse's wheel scrolls in lines. Keys report their position and
 // their meaning on a US layout, without text, since the NDK has no keyboard layouts. Text comes from the input method
@@ -92,6 +99,18 @@ void prAppAndroidTextInput(PrApp* app, PrAppEventKind kind, PrStringView text, P
 // `bottom`, and what the content keeps clear at the bottom is the larger of the two, never their sum. Any thread may
 // call it, and a change arrives on the application's thread and requests a frame.
 void prAppAndroidSetInsets(PrApp* app, int32_t left, int32_t top, int32_t right, int32_t bottom, int32_t ime);
+
+// Asks the display for no more than `headroom` times SDR white for the window, or for all that it has, which it asks
+// for until this is called, if `headroom` is 0. A bright panel costs heat, so a program asks for what its picture uses.
+// The frames' headroom follows as the display answers. The application's thread calls it.
+void prAppAndroidSetHeadroom(PrApp* app, float headroom);
+
+// Asks the system to run the display at `rate` frames per second for the window, if it can change without a visible
+// break, or leaves the rate to the system if `rate` is 0 (ANativeWindow_setFrameRateWithChangeStrategy). A program asks
+// here and not through the surface's ANativeWindow, which may be an image reader's, whose rate reaches no display. The
+// request holds for the surface that the window has now. The application's thread calls it. Returns false if the window
+// has no surface or the system refuses.
+bool prAppAndroidSetFrameRate(PrApp* app, float rate);
 
 // Whether a hardware keyboard is attached, which the activity reads from its Configuration's keyboard and
 // hardKeyboardHidden. The backend keeps it for the program, as each frame's hardwareKeyboard (PrAppFrame) and as

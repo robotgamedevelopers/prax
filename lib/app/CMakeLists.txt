@@ -149,6 +149,7 @@ endif()
 # The Android backend: a NativeActivity's window, input and lifecycle, over the NDK's native_app_glue, whose source it
 # builds.
 pr_backend(app android SHARED shared INCLUDE backends/android/include SOURCES
+    backends/android/src/android_hdr.cpp
     backends/android/src/android_input.cpp
     backends/android/src/android_lifecycle.cpp
     backends/android/src/app_android.cpp
