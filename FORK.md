@@ -38,6 +38,7 @@ opened on upstream, if one was. Unit tests are Prax's own, run on Linux, macOS, 
 | D3D: no software adapters (#173) | 6306c357 | `lib/gpu/backends/shared/src/gpu_shared_adapter.h`, `gpu_shared_dxgi.*` | A machine without a GPU driver got WARP, by an adapter that is not flagged as software, and its window showed nothing. | Unit test | |
 | Surface: depth range names (#172) | 88cbaf53 | `lib/surface` | `windows.h` defines `near` and `far` away, which emptied the fields. | Unit test, and visionOS builds | |
 | Vulkan: vertex stores optional (#174) | 83c67231 | `lib/gpu/backends/vulkan/src/vulkan_pipeline.*`, `gpu.slang` | Mobile GPUs lack stores from the vertex stage, and had no device at all. | Unit test | |
+| Vulkan: a lost surface is made again | 8b2b98a1 | `lib/gpu/backends/vulkan/src/vulkan_swap_chain.cpp` | A lost `VkSurfaceKHR` read as a window that takes no images now, for ever. It is made again once, and is Lost if that fails. | Builds for Linux and Android | |
 | Draw: Wayland presents the newest frame | e33c3b72 | `lib/draw/src/draw_display.*` | A FIFO swap chain blocks for ever over a hidden Wayland surface. | Unit test | Linux windows |
 | Draw: a presenter follows its surface | d270d583 | `lib/draw/src/draw_display.*`, `pr/draw_display.h` | A window's surface can be replaced while it lives. `prDrawPresenterSetSurface` is new. | Unit test | |
 | UIKit: display link rate | 91fac67a | `lib/app/backends/uikit/src/app_uikit.mm` | A 120 Hz iPad stayed at 60 Hz. | On an iPad, before the last update | |
@@ -73,6 +74,7 @@ opened on upstream, if one was. Unit tests are Prax's own, run on Linux, macOS, 
 | Surface (#180) | 8e11820f | `vulkan_platform.cpp`, `pr/surface.h` | Vulkan presents to an `ANativeWindow`. | Builds with NDK r29 | |
 | Fonts (#181) | 32f68288, f9a80e1d | `lib/font/backends/android` | The system's fonts, from `/system/etc/fonts.xml`. | Unit tests, on Linux too | |
 | Application | afe99f7b, 41e807c2 | `lib/app/backends/android` | A NativeActivity's window, input, insets and lifecycle. `AndroidLifecycle.tla` models the lifecycle. | Unit tests of the lifecycle, on every platform | Surface |
+| A frame as the window goes | 0be9f818 | `lib/app/backends/android/src/app_android.cpp` | The host gets one frame, without a surface, while the native window is still held, so that it destroys its swap chain first. | Builds with NDK r29 | Application |
 | HDR | c6720c81 | `lib/app/backends/android/src/android_hdr.*`, `vulkan_swap_chain.cpp` | A NativeActivity's own layer shows nothing past SDR white, and the display's headroom moves. | On a Galaxy tablet before the last update, and it builds since | Application |
 | AAudio output (#182) | 27ee0de6, 1bfde482 | `lib/audio/backends/aaudio` | Android's sound. | Unit tests of its decisions, on Linux too | |
 | A game's sound | 7ef7cc4b | `lib/audio/select`, `pr/audio.h`, `lib/audio/backends/aaudio` | `prAudioOutputCreateWithUsage`. An interface's sounds, the default, follow the ringer, so a game's were silent on vibrate. | Unit tests | AAudio output |
