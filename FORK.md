@@ -33,6 +33,8 @@ opened on upstream, if one was. Unit tests are Prax's own, run on Linux, macOS, 
 | --- | --- | --- | --- | --- | --- |
 | Layout: a moved node's placement (#288) | fc0500f0 | `lib/layout/src/layout_query.cpp` | A text moved into a new box that took its old box's slot made a query before the next layout read a null fragment. | Two unit tests | |
 | AppKit: modifiers do not repeat (#137) | 8e8d2e2d | `lib/app/backends/appkit/src/app_appkit_window.mm` | AppKit throws when `flagsChanged` is asked whether it repeats. | Unit test | |
+| clang-cl: `atomicFence` | 3683e0c1 | `lib/core/cpp/include/pr/atomic.h` | It called MSVC's fence, whose header clang-cl does not include, so nothing built with clang-cl. | Nova Stella's Windows build | |
+| D3D12: `dxguid` | 3b06013a | `lib/gpu/CMakeLists.txt` | The video decoder's profile GUIDs did not link in a build without the Direct3D 11 backend. | Nova Stella's Windows build | |
 | D3D: no software adapters (#173) | 6306c357 | `lib/gpu/backends/shared/src/gpu_shared_adapter.h`, `gpu_shared_dxgi.*` | A machine without a GPU driver got WARP, by an adapter that is not flagged as software, and its window showed nothing. | Unit test | |
 | Surface: depth range names (#172) | 88cbaf53 | `lib/surface` | `windows.h` defines `near` and `far` away, which emptied the fields. | Unit test, and visionOS builds | |
 | Vulkan: vertex stores optional (#174) | 83c67231 | `lib/gpu/backends/vulkan/src/vulkan_pipeline.*`, `gpu.slang` | Mobile GPUs lack stores from the vertex stage, and had no device at all. | Unit test | |
