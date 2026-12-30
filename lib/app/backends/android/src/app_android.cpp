@@ -433,8 +433,28 @@ void syncSurface(AndroidApp* app) {
 
 // Applies a command to the lifecycle, and does what it says. The window's CloseRequested comes as the activity ends,
 // before the run does, if the window opened.
+// The lifecycle clears the surface flag before syncSurface releases the native window.
+// One frame in that gap is the host's chance to destroy its swap chain while the window is still acquired.
+// prAppWindowSurface is already empty, so the host forgets the address and the next window is new.
+void endSurfaceWhileHeld(AndroidApp* app) {
+    AndroidWindow* window = app->window;
+    if (window == nullptr || app->inCallback || app->native == nullptr || !window->delivery.opened)
+        return;
+    PrAppFrame frame = frameNow(window);
+    window->lastFrame = frame.time;
+    PrAppOutput output{};
+    app->inCallback = true;
+    bool open = appWindowDeliverFrame(window->delivery, window, &frame, &output);
+    app->inCallback = false;
+    if (!open)
+        window->destroyFn(window);
+}
+
 void command(AndroidApp* app, AndroidCommand which) {
+    const bool heldSurface = app->lifecycle.surface && app->native != nullptr;
     AndroidLifecycleEffects effects = androidLifecycleApply(app->lifecycle, which);
+    if (heldSurface && !app->lifecycle.surface)
+        endSurfaceWhileHeld(app);
     syncSurface(app);
     if (effects.scheduleFrame && app->choreographer != nullptr)
         AChoreographer_postFrameCallback64(app->choreographer, vsync, nullptr);
